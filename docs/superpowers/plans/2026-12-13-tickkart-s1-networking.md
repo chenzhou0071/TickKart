@@ -1,0 +1,903 @@
+# TickKart M0 + S1「联机底座」实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 搭好 WSL2 + skynet 开发环境，交付 S1：两个客户端凭同一 key 进房、看到彼此的服务端权威移动（占位体）+ 插值平滑 + 断线重连 + 公网部署。
+
+**Architecture:** skynet（Lua 服务：gate TCP / udp_rt UDP / agent / room_mgr / room）承载会话与房间；确定性模拟核心与协议编解码用 C++（`simcore/`），经 skynet C 模块暴露给 Lua、经 MSVC 编 DLL 给 Unity P/Invoke；TCP 控制面 JSON + UDP 数据面二进制（不可靠通道 + KCP 事件通道）。设计依据：`docs/superpowers/specs/2026-12-13-tickkart-server-design.md`。
+
+**Tech Stack:** skynet（Lua 5.4）、C++17、CMake ≥3.20、gtest、ikcp、Unity 6000.3.21f1（URP）+ MCP for Unity v10.3.0、Python 3（冒烟脚本）。
+
+## Global Constraints
+
+- WSL2 Ubuntu **必须装在 E 盘**：发行版目录 `E:\wsl\Ubuntu`，禁止落 C 盘（C 盘空间不足）。
+- 服务端口：TCP 9001（gate）、UDP 9002（udp_rt），集中定义在 `server/service/config.lua`，不得散落硬编码。
+- 逻辑 tick 30Hz、dt = 1/30 固定步长；快照 30Hz 全量；输入冗余携带最近 5 帧；客户端插值延迟 100ms、外推上限 100ms。
+- 坐标系与 Unity 一致（左手系、Y-up、米、弧度）；模拟内禁用 fast-math。
+- 协议字节序：TCP 长度前缀 **大端** u32；UDP 包头与载荷 **小端**。UDP 包头 13B：`u16 magic=0x544B, u8 version=1, u8 channel, u32 seq, u32 ack, u32 token_hash`。
+- 房间上限 4 人；房间 key 任意可见字符 1–16；断线保留座位 60s。
+- 提交信息用 `feat/fix/test/docs/chore:` 前缀；**不推送**，等用户明确说"推送"。
+- 交互式环境操作（WSL 发行版安装、公网服务器部署）执行前必须向用户确认。
+
+## 文件结构（本计划涉及）
+
+```
+server/
+├── skynet/                    # vendor 源码（clone 后删 .git，记录 SHA）
+├── luaclib/
+│   ├── tickkart_core.c        # skynet C 模块：sim_step(blob) 桥
+│   └── kcp/                   # ikcp.c/h（vendor）+ lua_kcp.c
+├── service/
+│   ├── config.lua             # 端口/常量唯一来源
+│   ├── main.lua               # 启动服务：gate/udp_rt/room_mgr
+│   ├── gate.lua               # TCP：JSON 帧、login、消息分发
+│   ├── agent.lua              # 会话：token、room 转发
+│   ├── room_mgr.lua           # key→room 生命周期
+│   ├── room.lua               # 30Hz tick、sim、快照、开赛流程
+│   └── udp_rt.lua             # UDP：HELLO/INPUT/SNAPSHOT/KCP 分流
+├── etc/config                 # skynet 节点配置（thread=2, start main）
+├── test/                      # Lua 侧单点测试服务（skynet 启动验证）
+└── deploy/                    # build.sh / deploy.sh / tickkart.service
+
+simcore/
+├── CMakeLists.txt             # 双目标：host lib（WSL）+ Windows DLL（MSVC）
+├── include/simcore/sim.h      # KartState/KartInput/sim_step（C ABI）
+├── include/simcore/protocol.h # 消息常量与编解码（C ABI）
+├── src/sim.cpp
+├── src/protocol.cpp
+├── tests/test_sim.cpp
+└── tests/test_protocol.cpp
+
+shared/vectors/golden.json     # 协议黄金样本（三端共用）
+
+tools/
+├── smoke/tcp_login.py         # 登录冒烟
+├── smoke/room_flow.py         # 双人进房/准备/开赛冒烟
+├── smoke/udp_move.py          # UDP 移动冒烟
+└── bot/                       # C++ bot（ikcp + simcore 协议）
+
+TickKart/Assets/
+├── Scripts/Net/{Protocol.cs, TcpGate.cs, UdpRt.cs}
+├── Scripts/Sim/SimNative.cs
+├── Scripts/Interp/SnapshotBuffer.cs
+├── Scripts/Game/{PlaceholderRacer.cs, NetSimulator.cs, LocalInput.cs}
+├── Tests/EditMode/ProtocolGoldenTests.cs
+└── Plugins/SimCore/simcore.dll（构建产物，入库）
+```
+
+---
+
+### Task 1: WSL2 Ubuntu 安装到 E 盘 + 工具链
+
+**Files:** 无仓库文件（环境操作）
+
+**Interfaces:**
+- Produces: 可用的 `wsl -d Ubuntu` 环境；`cmake --version ≥3.20`、`g++ ≥11`、`python3` 可用。
+
+- [ ] **Step 1: 检查 WSL 版本并升级（需 ≥2.4，`--location` 参数依赖它）**
+
+```powershell
+wsl --version
+# 若低于 2.4：wsl --update
+```
+
+- [ ] **Step 2: 【需用户确认后执行】安装 Ubuntu，落盘 E 盘**
+
+```powershell
+New-Item -ItemType Directory -Force E:\wsl\Ubuntu | Out-Null
+wsl --install -d Ubuntu --location E:\wsl\Ubuntu
+# 若当前 WSL 不支持 --install --location，则改为：
+# wsl --install -d Ubuntu   然后  wsl --manage Ubuntu --move E:\wsl\Ubuntu
+```
+
+按提示设置 Linux 用户名/密码（建议用户名与 Windows 一致）。
+
+- [ ] **Step 3: 验证 vhdx 位于 E 盘**
+
+```powershell
+Get-ChildItem E:\wsl -Recurse -Filter ext4.vhdx | Select-Object FullName, Length
+```
+预期：`E:\wsl\Ubuntu\ext4.vhdx` 存在且在增长位。
+
+- [ ] **Step 4: 安装工具链**
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake git python3 python3-pip
+cmake --version && g++ --version | head -1
+```
+
+- [ ] **Step 5: 记录版本到 README 环境段（随 Task 15 一并提交，此处不单独 commit）**
+
+---
+
+### Task 2: vendor skynet 并跑通节点
+
+**Files:**
+- Create: `server/skynet/`（clone）
+- Create: `server/etc/config`
+- Create: `server/test/bootstrap.lua`
+
+**Interfaces:**
+- Produces: `bash server/deploy/build.sh` 可编出 `server/skynet/skynet`；`./skynet ../etc/config` 启动并打印 `TICKKART_BOOT_OK`。
+
+- [ ] **Step 1: 在 Windows 侧 clone（代理已开，WSL 内克隆走同一代理更稳）并去 .git**
+
+```powershell
+cd e:\pro\TickKart
+git clone --depth 1 https://github.com/cloudwu/skynet.git server/skynet
+Remove-Item -Recurse -Force server\skynet\.git
+git -C e:\pro\TickKart status --short server/skynet | Measure-Object | % Count   # 仅记录，不提交
+```
+
+- [ ] **Step 2: 写节点配置**
+
+`server/etc/config`：
+```lua
+thread = 2
+harbor = 0
+start = "main"
+bootstrap = "snlua bootstrap"
+daemon = false
+logger = nil
+logpath = nil
+```
+
+- [ ] **Step 3: 写启动入口与引导测试服**
+
+`server/service/main.lua`（本任务只起一个打印服务）：
+```lua
+local skynet = require "skynet"
+skynet.start(function()
+    skynet.error("TICKKART_BOOT_OK")
+    skynet.newservice("test_bootstrap")
+end)
+```
+
+`server/test/bootstrap.lua`（注册为 `test_bootstrap`）：
+```lua
+local skynet = require "skynet"
+skynet.start(function()
+    skynet.error("TEST_BOOTSTRAP_OK")
+end)
+```
+（执行时把 `server/test` 加入 `package.cpath` 或复制为 `server/service/test_bootstrap.lua`，两处保持一致即可；计划采用后者。）
+
+- [ ] **Step 4: 构建并冒烟（在 WSL 内）**
+
+```bash
+cd /mnt/e/pro/TickKart/server/skynet && make linux -j4
+cd /mnt/e/pro/TickKart/server && ./skynet/skynet etc/config   # 观察两行 OK 后 Ctrl+C
+```
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add server/skynet server/etc server/service/main.lua server/service/test_bootstrap.lua
+git commit -m "chore(server): vendor skynet and bootstrap node"
+```
+
+---
+
+### Task 3: Unity MCP 桥接验证
+
+**Files:**
+- Modify: `TickKart/Packages/manifest.json`（已在设计中写入 `com.coplaydev.unity-mcp@v10.3.0`）
+- Modify: `TickKart/Packages/packages-lock.json`（Unity 自动写）
+
+**Interfaces:**
+- Produces: MCP 工具 `read_console`/`manage_scene` 能真实返回 Unity 编辑器数据。
+
+- [ ] **Step 1: 让 Unity 重新解析包**（用户点击 Unity 窗口触发；或关闭重开工程）
+等待 Editor.log 出现 `com.coplaydev.unity-mcp` 的 resolve 与编译完成。
+
+- [ ] **Step 2: 用 MCP 验证桥接**
+
+调用 `unityMCP.read_console {action:"get", count:"3", types:["all"]}`。
+预期：返回编辑器 console 条目（非 `No Unity Editor instances found`）。
+
+- [ ] **Step 3: 验收后 Commit**
+
+```bash
+git add TickKart/Packages/manifest.json TickKart/Packages/packages-lock.json
+git commit -m "feat(unity): add MCP for Unity bridge v10.3.0"
+```
+
+---
+
+### Task 4: simcore 占位运动学（TDD）
+
+**Files:**
+- Create: `simcore/CMakeLists.txt`
+- Create: `simcore/include/simcore/sim.h`
+- Create: `simcore/src/sim.cpp`
+- Test: `simcore/tests/test_sim.cpp`
+
+**Interfaces:**
+- Produces（C ABI，后续 Task 6/12 依赖）：
+```c
+typedef struct { uint8_t id; float x, y, z; float yaw; float speed; uint32_t last_input_tick; } KartState; // 25B
+typedef struct { float steer; float throttle; float brake; uint8_t buttons; } KartInput; // 13B
+void sim_step(KartState* karts, int count, const KartInput* inputs,
+              const float* arena_half, float dt); // arena_half: {half_x, half_z}
+```
+模拟规则（占位版）：`speed += (throttle*ACCEL - brake*BRAKE - DRAG)*dt`，clamp `[0, MAX_SPEED=30]`；`yaw += steer * TURN_RATE * (0.4 + 0.6*min(speed/MAX_SPEED,1)) * dt`；`pos += forward(yaw)*speed*dt`；`|x|>arena_half.x` 或 `|z|>arena_half.z` 时贴边并 `speed *= 0.75`。
+
+- [ ] **Step 1: 写失败测试** `simcore/tests/test_sim.cpp`：
+
+```cpp
+#include <gtest/gtest.h>
+#include "simcore/sim.h"
+
+TEST(Sim, ThrottleMovesForward) {
+    KartState k{1, 0, 0, 0, 0, 0, 0};
+    KartInput in[1] = {{0.f, 1.f, 0.f, 0}};
+    float half[2] = {50.f, 50.f};
+    for (int i = 0; i < 30; ++i) sim_step(&k, 1, in, half, 1.f/30.f);
+    EXPECT_GT(k.x, 3.0f);            // 1s 加速后应前进超过 3m
+    EXPECT_LT(k.x, 15.0f);
+}
+
+TEST(Sim, SteeringTurnsYaw) {
+    KartState k{1, 0, 0, 0, 0, 10, 0};
+    KartInput in[1] = {{1.f, 1.f, 0.f, 0}};
+    float half[2] = {50.f, 50.f};
+    for (int i = 0; i < 15; ++i) sim_step(&k, 1, in, half, 1.f/30.f);
+    EXPECT_GT(k.yaw, 0.05f);
+}
+
+TEST(Sim, BrakeStopsAndClampsZero) {
+    KartState k{1, 0, 0, 0, 0, 5, 0};
+    KartInput in[1] = {{0.f, 0.f, 1.f, 0}};
+    float half[2] = {50.f, 50.f};
+    for (int i = 0; i < 60; ++i) sim_step(&k, 1, in, half, 1.f/30.f);
+    EXPECT_FLOAT_EQ(k.speed, 0.f);
+}
+
+TEST(Sim, ArenaClampSlows) {
+    KartState k{1, 49.9f, 0, 0, 0, 30, 0};
+    KartInput in[1] = {{0.f, 1.f, 0.f, 0}};
+    float half[2] = {50.f, 50.f};
+    sim_step(&k, 1, in, half, 1.f/30.f);
+    EXPECT_LE(k.x, 50.0f);
+    EXPECT_LT(k.speed, 30.0f);
+}
+```
+
+`simcore/CMakeLists.txt`：
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(tickkart_native CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_library(simcore STATIC src/sim.cpp)
+target_include_directories(simcore PUBLIC include)
+target_compile_options(simcore PRIVATE -fno-fast-math $<$<CXX_COMPILER_ID:MSVC>:/fp:precise>)
+option(BUILD_TESTS "build tests" ON)
+if(BUILD_TESTS)
+  include(FetchContent)
+  FetchContent_Declare(googletest URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip)
+  FetchContent_MakeAvailable(googletest)
+  enable_testing()
+  add_executable(tests tests/test_sim.cpp)
+  target_link_libraries(tests simcore GTest::gtest_main)
+  add_test(NAME unit COMMAND tests)
+endif()
+```
+
+- [ ] **Step 2: 运行确认失败**
+
+```bash
+cd /mnt/e/pro/TickKart/simcore && cmake -S . -B build && cmake --build build -j4
+```
+预期：编译失败（sim.h/sim.cpp 不存在）。
+
+- [ ] **Step 3: 最小实现** `simcore/include/simcore/sim.h`：
+
+```c
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct { uint8_t id; float x, y, z; float yaw; float speed; uint32_t last_input_tick; } KartState;
+typedef struct { float steer; float throttle; float brake; uint8_t buttons; } KartInput;
+void sim_step(KartState* karts, int count, const KartInput* inputs, const float* arena_half, float dt);
+#ifdef __cplusplus
+}
+#endif
+```
+
+`simcore/src/sim.cpp`（完整实现，数值即 Global Constraints 允许的占位参数）：
+```cpp
+#include "simcore/sim.h"
+#include <cmath>
+#include <algorithm>
+
+static constexpr float ACCEL = 12.f, BRAKE = 20.f, DRAG = 1.5f;
+static constexpr float MAX_SPEED = 30.f, TURN_RATE = 2.6f, WALL_LOSS = 0.75f;
+
+void sim_step(KartState* ks, int n, const KartInput* ins, const float* half, float dt) {
+    for (int i = 0; i < n; ++i) {
+        KartState& k = ks[i];
+        const KartInput& in = ins[i];
+        k.speed += (in.throttle * ACCEL - in.brake * BRAKE - DRAG) * dt;
+        k.speed = std::clamp(k.speed, 0.f, MAX_SPEED);
+        float grip = 0.4f + 0.6f * std::min(k.speed / MAX_SPEED, 1.f);
+        k.yaw += in.steer * TURN_RATE * grip * dt;
+        k.x += std::sin(k.yaw) * k.speed * dt;
+        k.z += std::cos(k.yaw) * k.speed * dt;
+        if (k.x >  half[0]) { k.x =  half[0]; k.speed *= WALL_LOSS; }
+        if (k.x < -half[0]) { k.x = -half[0]; k.speed *= WALL_LOSS; }
+        if (k.z >  half[1]) { k.z =  half[1]; k.speed *= WALL_LOSS; }
+        if (k.z < -half[1]) { k.z = -half[1]; k.speed *= WALL_LOSS; }
+    }
+}
+```
+
+- [ ] **Step 4: 运行确认通过**
+
+```bash
+cmake --build build -j4 && ./build/tests --gtest_brief=1
+```
+预期：4 tests PASS。
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add simcore && git commit -m "feat(simcore): placeholder kart kinematics with C ABI"
+```
+
+---
+
+### Task 5: 协议编解码 + 黄金样本（TDD）
+
+**Files:**
+- Create: `simcore/include/simcore/protocol.h`
+- Create: `simcore/src/protocol.cpp`
+- Create: `simcore/tests/test_protocol.cpp`
+- Modify: `simcore/CMakeLists.txt`（`src/protocol.cpp` 加入 `simcore` 库；`tests/test_protocol.cpp` 加入 tests 目标）
+- Create: `shared/vectors/golden.json`
+
+**Interfaces:**
+- Produces（Task 6/11/12 依赖）：
+```c
+#define TC_MAGIC 0x544B
+#define TC_VERSION 1
+#define TC_CH_UNRELIABLE 0
+#define TC_CH_KCP 1
+// 类型
+#define TC_MSG_HELLO 0
+#define TC_MSG_INPUT 1
+#define TC_MSG_SNAPSHOT 2
+// 编码：返回写入字节数；缓冲区不足返回 -1
+int tc_encode_header(uint8_t* out, int cap, uint8_t channel, uint32_t seq, uint32_t ack, uint32_t token_hash);
+int tc_decode_header(const uint8_t* in, int len, uint8_t* channel, uint32_t* seq, uint32_t* ack, uint32_t* token_hash);
+// INPUT: u8 count, count×(u32 tick, i8 steer, u8 throttle, u8 brake, u8 buttons)
+int tc_encode_input(uint8_t* out, int cap, const uint32_t* ticks, const int8_t* steer,
+                    const uint8_t* throttle, const uint8_t* brake, const uint8_t* buttons, int count);
+// SNAPSHOT: u32 tick, u8 n, n×KartState(25B，小端逐字段)
+int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const void* karts, int n);
+```
+包头字段小端。`steer` 量化：`int8(-127..127) = round(steer*127)`。
+
+- [ ] **Step 1: 黄金样本** `shared/vectors/golden.json`（人工构造、测试对照）：
+
+```json
+{
+  "header": {"channel": 0, "seq": 1, "ack": 0, "token_hash": 3735928559,
+             "hex": "4b54 01 00 01000000 00000000 efbeadde"},
+  "input":  {"ticks": [10], "steer": [-127], "throttle": [255], "brake": [0], "buttons": [1],
+             "hex": "01 0a000000 81 ff 00 01"},
+  "snapshot": {"tick": 7, "karts": [{"id":1,"x":1.5,"y":0.0,"z":-2.0,"yaw":0.5,"speed":3.0,"last_input_tick":6}],
+             "hex": "07000000 01 01 0000c03f 00000000 000000c0 0000003f 00004040 06000000"}
+}
+```
+（hex 内含空格仅用于可读性；测试先去空格再逐字节比较。实现必须与样本逐字节一致；若实现中发现样本录错，须同时修正样本和 C++/C# 两侧测试，并在提交信息中注明“golden 修正”。）
+
+- [ ] **Step 2: 写失败测试** `simcore/tests/test_protocol.cpp`：读取 golden.json 的 hex，调用 encode 断言逐字节相等；再 decode 断言字段回读一致。
+（实现 JSON 解析用简单查找字符串即可，避免引入依赖。）
+
+- [ ] **Step 3: 运行确认失败** `cmake --build build -j4` → 链接错误（tc_* 未定义）。
+
+- [ ] **Step 4: 实现** `protocol.h/protocol.cpp`：小端逐字节写入（`put_u16/put_u32/put_f32` 用 memcpy + 字节序转换），严格按上方布局。
+
+- [ ] **Step 5: 运行确认通过 + Commit**
+
+```bash
+cmake --build build -j4 && ./build/tests --gtest_filter='Protocol*'
+git add simcore shared && git commit -m "feat(protocol): binary codec with golden vectors"
+```
+
+---
+
+### Task 6: skynet C 模块 tickkart_core（sim 桥）
+
+**Files:**
+- Create: `server/luaclib/tickkart_core.c`
+- Create: `server/luaclib/CMakeLists.txt`
+
+**Interfaces:**
+- Produces: Lua 侧可 `local core = require "tickkart_core"`，`core.sim_step(state_blob, input_blob, n, half_x, half_z, dt) -> state_blob`；要求 skynet 的 Lua 5.4 ABI。
+
+- [ ] **Step 1: 写 C 桥**
+
+```c
+#include <lua.h>
+#include <lauxlib.h>
+#include <string.h>
+#include "simcore/sim.h"
+#define STATE_SIZE ((int)sizeof(KartState))
+#define INPUT_SIZE ((int)sizeof(KartInput))
+
+static int l_sim_step(lua_State* L) {
+    size_t slen, ilen;
+    const char* s = luaL_checklstring(L, 1, &slen);
+    const char* i = luaL_checklstring(L, 2, &ilen);
+    int n = (int)luaL_checkinteger(L, 3);
+    float half[2] = {(float)luaL_checknumber(L, 4), (float)luaL_checknumber(L, 5)};
+    float dt = (float)luaL_checknumber(L, 6);
+    if ((int)slen != n * STATE_SIZE || (int)ilen != n * INPUT_SIZE)
+        return luaL_error(L, "blob size mismatch");
+    lua_pushlstring(L, s, slen);                 /* 复制到栈顶可写字符串 */
+    char* out = (char*)lua_tostring(L, -1);
+    sim_step((KartState*)out, n, (const KartInput*)i, half, dt);
+    return 1;
+}
+
+int luaopen_tickkart_core(lua_State* L) {
+    luaL_Reg api[] = {{"sim_step", l_sim_step}, {NULL, NULL}};
+    luaL_newlib(L, api);
+    lua_pushinteger(L, STATE_SIZE); lua_setfield(L, -2, "STATE_SIZE");
+    lua_pushinteger(L, INPUT_SIZE); lua_setfield(L, -2, "INPUT_SIZE");
+    return 1;
+}
+```
+注意：`lua_tostring` 直接改栈上字符串需确保是"可写且未被内部化"——正确做法是 `luaL_Buffer`/`lua_newuserdata` 拷贝后处理，提交前替换为：
+```c
+char* out = lua_newuserdatauv(L, slen, 0); memcpy(out, s, slen);
+sim_step((KartState*)out, n, (const KartInput*)i, half, dt);
+lua_pushlstring(L, out, slen);               /* 转回 string 返回 */
+lua_remove(L, -2);                           /* 丢弃 userdata */
+return 1;
+```
+
+- [ ] **Step 2: 构建为 .so**（输出 `server/luaclib/tickkart_core.so`，链接 simcore 静态库 + skynet 的 `lua` 头）
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(tickkart_core C)
+add_subdirectory(../../simcore ${CMAKE_BINARY_DIR}/simcore)
+find_package(PkgConfig REQUIRED)
+add_library(tickkart_core SHARED tickkart_core.c)
+target_include_directories(tickkart_core PRIVATE ../skynet/3rd/lua)
+target_link_libraries(tickkart_core simcore)
+set_target_properties(tickkart_core PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR})
+```
+
+- [ ] **Step 3: 冒烟**。`server/test/test_core.lua`：
+```lua
+local skynet = require "skynet"
+skynet.start(function()
+    local core = require "tickkart_core"
+    -- KartState 布局（25B，无对齐）：u8 id, f32 x,y,z,yaw,speed, u32 last_input_tick
+    local st = string.pack("BfffffI4", 1, 0,0,0, 0, 0, 0)
+    -- KartInput 布局（13B）：f32 steer,throttle,brake, u8 buttons
+    local inp = string.pack("fffB", 0, 1, 0, 0)
+    local out = core.sim_step(st, inp, 1, 50, 50, 1/30)
+    local id, x = string.unpack("Bf", out)
+    skynet.error("CORE_STEP_OK", tostring(x > 0))
+    skynet.exit()
+end)
+```
+（第一条 pack 为草稿行，执行时删除；以 `sim.h` 字段顺序写死并加注释。）
+
+启动 `./skynet ../etc/config` 前临时把 main 换成该测试（或 `./skynet/skynet etc/config` + 控制台 `newservice test_core`）。预期日志 `CORE_STEP_OK true`。
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add server/luaclib server/test/test_core.lua
+git commit -m "feat(server): skynet C module bridging simcore"
+```
+
+---
+
+### Task 7: gate TCP + JSON 帧 + 登录/agent
+
+**Files:**
+- Create: `server/service/config.lua`、`server/service/gate.lua`、`server/service/agent.lua`
+- Modify: `server/service/main.lua`（启动 gate）
+- Create: `tools/smoke/tcp_login.py`
+
+**Interfaces:**
+- Produces: TCP 9001 接受 `login{name}`，回 `session{player_id,token,udp_port}`；agent 服务地址注册到 `PLAYER_REGISTRY`；帧格式 `u32 BE len + JSON`。
+
+- [ ] **Step 1: 常量与冒烟脚本先行**
+
+`server/service/config.lua`：
+```lua
+return {
+    TCP_PORT = 9001,
+    UDP_PORT = 9002,
+    MAX_PLAYERS_PER_ROOM = 4,
+    TICK_HZ = 30,
+    TICK_DT = 1/30,
+    RECONNECT_GRACE_S = 60,
+    SNAPSHOT_HZ = 30,
+}
+```
+
+`tools/smoke/tcp_login.py`（失败预期：连接拒绝）：
+```python
+import socket, json, struct
+s = socket.create_connection(("127.0.0.1", 9001), timeout=3)
+def send(obj):
+    b = json.dumps(obj).encode()
+    s.sendall(struct.pack(">I", len(b)) + b)
+def recv():
+    n = struct.unpack(">I", s.recv(4))[0]
+    return json.loads(s.recv(n))
+send({"type": "login", "name": "smoke1"})
+r = recv()
+assert r["type"] == "session" and r["player_id"] >= 1 and r["udp_port"] == 9002
+print("TCP_LOGIN_OK", r)
+```
+
+- [ ] **Step 2: 运行确认失败** `python3 tools/smoke/tcp_login.py` → `ConnectionRefusedError`。
+
+- [ ] **Step 3: 实现 gate（skynet socket 模式，参考 skynet 自带 `examples/gateserver.lua` 的分包写法）**
+
+`server/service/gate.lua` 核心（完整可运行骨架）：
+```lua
+local skynet = require "skynet"
+local socket = require "skynet.socket"
+local cfg = require "config"
+
+local function frame_parse(conn, data)      -- 粘包切分：u32 BE len + body
+    conn.buf = conn.buf .. data
+    while #conn.buf >= 4 do
+        local len = string.unpack(">I4", conn.buf)
+        if #conn.buf < 4 + len then return end
+        local body = conn.buf:sub(5, 4 + len)
+        conn.buf = conn.buf:sub(5 + len)
+        conn.on_message(body)
+    end
+end
+
+local gid = 0
+local function accept(fd, addr)
+    gid = gid + 1
+    local conn = { fd = fd, buf = "", addr = addr }
+    conn.on_message = function(body)
+        local ok, msg = pcall(function() return require("json").decode(body) end)
+        if not ok then socket.close(fd) return end
+        if msg.type == "login" then
+            local agent = skynet.newservice("agent")
+            local ret = skynet.call(agent, "lua", "login", gid, msg.name, cfg.UDP_PORT)
+            socket.start(fd, function(_, data) frame_parse(conn, data) end)
+            ret.type = "session"
+            local out = require("json").encode(ret)
+            socket.write(fd, string.pack(">I4", #out) .. out)
+        end
+    end
+    socket.start(fd)
+end
+
+skynet.start(function()
+    local listen = socket.listen(cfg.TCP_PORT)
+    socket.start(listen, accept)
+    skynet.error("GATE_LISTEN", cfg.TCP_PORT)
+end)
+```
+（JSON 库使用 skynet 自带的 `lua_cjson`（`require "cjson"`），上面 `require("json")` 统一替换为 `cjson`。）
+
+`server/service/agent.lua`：
+```lua
+local skynet = require "skynet"
+local agents = {}
+skynet.start(function()
+    skynet.dispatch("lua", function(_, _, cmd, ...)
+        if cmd == "login" then
+            local gid, name, udp_port = ...
+            local token = math.random(1, 2^31 - 1)
+            local pid = skynet.self()  -- 简化：player_id 直接用服务地址
+            agents[gid] = { name = name, token = token }
+            skynet.ret(skynet.pack({ player_id = pid, token = token, udp_port = udp_port }))
+        end
+    end)
+end)
+```
+（`player_id` 的最终形态：用 agent 服务地址，房间与 udp_rt 通过它 `skynet.send`；token 用 `math.random` 种子在 main 中按时间初始化。）
+
+- [ ] **Step 4: 运行确认通过**（WSL 起服务端，Windows 侧跑 python3 同一脚本；`127.0.0.1` 用 WSL 镜像网络或改连 WSL IP）
+预期输出 `TCP_LOGIN_OK {...}`。
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add server/service tools/smoke && git commit -m "feat(server): tcp gate with json framing and login session"
+```
+
+---
+
+### Task 8: room_mgr + 进房/准备/倒计时
+
+**Files:**
+- Create: `server/service/room_mgr.lua`、`server/service/room.lua`
+- Modify: `server/service/agent.lua`（转发 join_room/ready）
+- Create: `tools/smoke/room_flow.py`
+
+**Interfaces:**
+- Consumes: Task 7 的帧协议与 agent。
+- Produces: `join_room{key}` → `room_joined{room_id, members[]}`；`ready{}` → 广播 `room_state`；全员 ready(≥2) → `countdown`(3s) → `race_start{track:"track01"}`；错误码 `ROOM_FULL/IN_RACE`。
+
+- [ ] **Step 1: 冒烟脚本（失败预期）** `tools/smoke/room_flow.py`：两个连接各 login → join 同 key → 各发 ready → 双方先收到 `room_state` 中 ready 全为 true，再收到 `countdown`，3s 内收到 `race_start`。
+
+- [ ] **Step 2: 实现 room_mgr**（key→room 地址表；空房回收）：
+```lua
+local skynet = require "skynet"
+local cfg = require "config"
+local rooms = {}                    -- key -> { addr = room_service, count = n }
+skynet.start(function()
+    skynet.dispatch("lua", function(_, _, cmd, ...)
+        if cmd == "join" then
+            local key, agent = ...
+            local r = rooms[key]
+            if not r then
+                local addr = skynet.newservice("room", key)
+                rooms[key] = { addr = addr, count = 0 }
+            end
+            if r and r.count >= cfg.MAX_PLAYERS_PER_ROOM then
+                skynet.ret(skynet.pack({ ok = false, code = "ROOM_FULL" }))
+            end
+            rooms[key].count = rooms[key].count + 1
+            skynet.ret(skynet.pack({ ok = true, room_id = rooms[key].addr }))
+        end
+    end)
+end)
+```
+（agent 侧在 join 成功后 `skynet.send(room_addr, "lua", "enter", self, name, token)`；room 到 agent 的消息用 `skynet.send(agent_addr, "lua", "push", json_msg)`，agent 再经 gate 的 fd 写回——gate 需注册 `gate_send(fd, json)` 接口，通过 `skynet.send("gate","lua","send", fd, body)`。）
+
+- [ ] **Step 3: 实现 room 的最小状态机**：`Ready → Countdown → Racing`；全员 ready 时用 `skynet.timeout(300, ...)`（300×10ms=3s）中转，期间收到 leave 则回 Ready；倒计时结束向全房广播 `race_start`。
+
+- [ ] **Step 4: 运行确认通过** `python3 tools/smoke/room_flow.py` → 断言全过。
+
+- [ ] **Step 5: Commit** `git add ... && git commit -m "feat(server): room manager and race countdown flow"`
+
+---
+
+### Task 9: udp_rt —— HELLO 绑定 / INPUT 收包 / SNAPSHOT 回显
+
+**Files:**
+- Create: `server/service/udp_rt.lua`
+- Modify: `server/service/gate.lua`（session 返回前先启动 udp_rt）
+- Modify: `server/service/main.lua`（启动 udp_rt）
+- Create: `tools/smoke/udp_move.py`
+
+**Interfaces:**
+- Consumes: Task 5 包头（13B 小端）、Task 8 房间。
+- Produces: UDP 9002；`HELLO` 绑定 `token_hash→addr`；收到 `INPUT` 转发 `skynet.send(room,"lua","inputs",player,blob)`；`skynet.send("udp_rt","lua","snapshot",room_tag,player_ids,blob)` 时向全部已绑定地址广播快照。
+
+- [ ] **Step 1: 冒烟脚本（失败预期）**：login → join/ready 等待 race_start → 发 HELLO（token_hash = token & 0xFFFFFFFF）→ 500ms 内收到类型=2 的 SNAPSHOT；发 2s 满油门 INPUT 后，快照中己方 x 增大。
+
+- [ ] **Step 2: 实现 udp_rt**（skynet socket udp API 以 vendor 版 `skynet.socket` 为准）：
+```lua
+local skynet = require "skynet"
+local socket = require "skynet.socket"
+local cfg = require "config"
+local BIND = {}            -- token_hash -> { addr = "ip:port", agent = addr }
+local seq_out = 0
+
+local function handler(id, data, addr)
+    local magic, ver, ch, seq, ack, th = string.unpack("<HBBI4I4I4", data)
+    if magic ~= 0x544B or ver ~= 1 then return end
+    if ch == 0 then
+        local t = data:byte(14)
+        if t == 0 then BIND[th] = { addr = addr }                 -- HELLO
+        elseif t == 1 then                                        -- INPUT
+            local player = BIND[th] and BIND[th].player
+            if player then skynet.send(player_room[player], "lua", "inputs", player, data:sub(15)) end
+        end
+    elseif ch == 1 then
+        require("kcp_rt").feed(th, data:sub(14))                  -- Task 11 接入；S1 首跑留空函数
+    end
+end
+
+skynet.start(function()
+    local id = socket.udp(function(...) handler(...) end)         -- 以 vendor API 为准（udp(host, port) 形式时改传参）
+    skynet.error("UDP_RT_LISTEN", cfg.UDP_PORT)
+end)
+```
+
+- [ ] **Step 3: 运行确认通过** `python3 tools/smoke/udp_move.py`。
+
+- [ ] **Step 4: Commit** `git commit -m "feat(server): udp realtime gateway with hello bind and input intake"`
+
+---
+
+### Task 10: room 30Hz tick + sim 集成 + 快照广播；C++ bot 首版
+
+**Files:**
+- Modify: `server/service/room.lua`（tick 循环、sim、快照）
+- Create: `tools/bot/`（CMake 工程：main.cpp、net.cpp/h，链接 ikcp/simcore 头）
+- Create: `tools/bot/README.md`
+
+**Interfaces:**
+- Consumes: Task 4/5/6 的 sim 与 blob 布局、Task 9 的 snapshot 广播。
+- Produces: 房间在 Racing 状态每 tick 调 `core.sim_step`；快照 = `u32 tick, u8 n, n×KartState`；bot 命令行 `bot.exe --room k1 --throttle 1 --seconds 5`，打印每秒位置。
+
+- [ ] **Step 1: room tick 实现要点**（30Hz 精确节奏用 3/3/4 间隔轮转；blob 打包助手一并实现，与 `sim.h` 布局逐字段对应）：
+
+```lua
+local intervals = {3, 3, 4}      -- 单位 1/100s，平均 3.33 → 30Hz
+local idx = 1
+
+local function pack_karts(karts)        -- KartState 25B：u8 id, 5×f32, u32
+    local parts = {}
+    for i, k in ipairs(karts) do
+        parts[i] = string.pack("BfffffI4", k.id, k.x, k.y, k.z, k.yaw, k.speed, k.last_input_tick)
+    end
+    return table.concat(parts)
+end
+
+local function unpack_karts(blob, karts)
+    for i = 1, #karts do
+        local off = (i - 1) * 25 + 1
+        local id, x, y, z, yaw, speed, tick = string.unpack("BfffffI4", blob, off)
+        local k = karts[i]
+        k.id, k.x, k.y, k.z, k.yaw, k.speed, k.last_input_tick = id, x, y, z, yaw, speed, tick
+    end
+end
+
+local function pack_inputs(inputs)      -- KartInput 13B：3×f32 + u8
+    local parts = {}
+    for i, v in ipairs(inputs) do
+        parts[i] = string.pack("fffB", v.steer, v.throttle, v.brake, v.buttons)
+    end
+    return table.concat(parts)
+end
+
+local function next_tick()
+    skynet.timeout(intervals[idx], tick)
+    idx = idx % 3 + 1
+end
+
+function tick()
+    if state == "Racing" then
+        local n = #karts
+        local st = pack_karts(karts)
+        local inp = pack_inputs(current_inputs(n))   -- 无输入的玩家补中性帧 {0,0,0,0}
+        st = core.sim_step(st, inp, n, 60, 60, cfg.TICK_DT)
+        unpack_karts(st, karts)
+        local snap = string.pack("<I4B", tick_count, n) .. st
+        skynet.send("udp_rt", "lua", "snapshot", self, player_list, snap)
+    end
+    next_tick()
+end
+```
+快照 tick 与 sim tick 同频（30Hz 全量，符合规格）。
+
+- [ ] **Step 2: bot 首版**（Windows 编译，连本地/WSL 服务端；协议头手写或链接 `simcore` 的 protocol 实现——bot 链接 protocol 静态库，零重复实现）。
+
+- [ ] **Step 3: 验证**：起服务端 + 2 个 bot 满油门 5s，日志 x 单调增且相差 <0.1m（同速并排）。
+
+- [ ] **Step 4: Commit** `git commit -m "feat(server): room tick loop with sim and snapshot broadcast; add cpp bot"`
+
+---
+
+### Task 11: KCP 可靠通道（服务端 + bot）
+
+**Files:**
+- Create: `server/luaclib/kcp/ikcp.c/h`（vendor skywind3000/kcp）
+- Create: `server/luaclib/kcp/lua_kcp.c`（skynet 模块）
+- Create: `server/service/kcp_rt.lua`（会话管理：per token 一个 ikcp，timer 驱动 update）
+- Modify: `server/service/udp_rt.lua`（ch=1 分流到 kcp_rt）
+- Modify: `tools/bot/`（集成 ikcp 客户端）
+
+**Interfaces:**
+- Produces: ch=1 上任意 `race_event` 字节（≤400B）可靠有序送达；服务端脚本 `kcp_rt` 提供 `feed(token_hash, bytes)` 与 `send(token_hash, bytes)`。
+
+- [ ] **Step 1: C 模块**：封装 `create/input/recv/update/send/setmtu`；输出回调通过注册的 Lua 函数（`lua_kcp` 回调用 `lua_rawgeti(L, LUA_REGISTRYINDEX, ref)`）。
+- [ ] **Step 2: 服务端会话**：每个 token 懒创建；`skynet.timeout(1, update)` 10ms 驱动；`recv` 得到的完整消息投递给对应 agent。
+- [ ] **Step 3: bot 集成 ikcp + 事件回环测试**：bot 发 `PING`，服务端回 `PONG`（同字节反转），断网模拟 `--loss 0.3 --delay 100` 下 100 条不重不漏。
+- [ ] **Step 4: Commit** `git commit -m "feat(net): kcp reliable event channel on server and bot"`
+
+---
+
+### Task 12: Unity 协议层 + 原生插件 + 黄金测试（EditMode）
+
+**Files:**
+- Create: `TickKart/Assets/Scripts/Net/Protocol.cs`
+- Create: `TickKart/Assets/Scripts/Sim/SimNative.cs`
+- Create: `TickKart/Assets/Tests/EditMode/ProtocolGoldenTests.cs`
+- Create: `native_build/build_windows.ps1`（cmake -G "Visual Studio 17 2022" -A x64 → `simcore.dll` 复制到 `TickKart/Assets/Plugins/SimCore/`）
+
+**Interfaces:**
+- Consumes: `simcore` 的 C ABI 与 `shared/vectors/golden.json`。
+- Produces: `Protocol.EncodeHeader/DecodeHeader/EncodeInput/DecodeSnapshot`（与 C++ 逐字节一致）；`SimNative.SimStep(byte[] state, byte[] input, int n, float halfX, float halfZ)`。
+
+- [ ] **Step 1: 写失败测试**（读取仓库内 golden.json；Unity Test Framework EditMode）：
+```csharp
+[Test]
+public void HeaderMatchesGolden() {
+    var bytes = Protocol.EncodeHeader(0, 1, 0, 0xDEADBEEF);
+    Assert.AreEqual(Hex.Decode("4b54 01 00 01000000 00000000 efbeadde"), bytes);
+}
+```
+- [ ] **Step 2: 在 Unity 中跑测试确认失败**（MCP `run_tests` 模式 EditMode，或 Test Runner 手动）。
+- [ ] **Step 3: 实现 Protocol.cs / SimNative.cs / 构建脚本**，重复 Step 2 至全绿。
+- [ ] **Step 4: Commit**（含 `TickKart/Assets/Plugins/SimCore/simcore.dll`）：`git commit -m "feat(unity): protocol codec, native sim plugin, golden tests"`
+
+---
+
+### Task 13: Unity 客户端 MVP（TCP/UDP/插值/渲染）双端验收
+
+**Files:**
+- Create: `TickKart/Assets/Scripts/Net/TcpGate.cs`、`UdpRt.cs`
+- Create: `TickKart/Assets/Scripts/Interp/SnapshotBuffer.cs`
+- Create: `TickKart/Assets/Scripts/Game/PlaceholderRacer.cs`、`NetSimulator.cs`、`LocalInput.cs`
+- Modify: `TickKart/Assets/Scenes/SampleScene.unity`（MCP 创建 NetworkRunner 节点挂组件）
+
+**Interfaces:**
+- Consumes: Task 12 的 Protocol/SimNative、S1 服务端消息流。
+- Produces: 输入（↑↓←→/空格/Z，先写死在 LocalInput，S6 再做 rebinding）；`SnapshotBuffer` 按 100ms 延迟插值；每个 player_id 一个胶囊/方块。
+
+- [ ] **Step 1: 网络层**：TcpGate（后台线程收包 + 主线程队列）、UdpRt（HELLO 携带 token_hash、30Hz 发 INPUT=最近 5 帧冗余、收 SNAPSHOT 入 buffer）。
+- [ ] **Step 2: 插值**：服务器时间估计 EMA（样本=本地到达时间−0.5×RTT，RTT 用包头 ack 估算）；渲染时间=估计−100ms；lerp/slerp；缺口 ≤100ms 外推。
+- [ ] **Step 3: NetSimulator**：本机模拟 `delay_ms`、`loss_pct`（发送侧排队+概率丢弃），用于演示/验收。
+- [ ] **Step 4: 双端验收**：WSL 服务端 + 两个 Editor/构建实例同 key 进房准备开赛，满油门绕方块场地；`delay 100 loss 2` 下位置平滑无跳变；断线重连接房内。
+- [ ] **Step 5: Commit** `git commit -m "feat(unity): s1 client netcode, interpolation and placeholder racers"`
+
+---
+
+### Task 14: 压测与 S1 DoD 验收
+
+**Files:**
+- Create: `tools/bot/loadtest.cpp`（N 房间×4 bot）
+- Create: `tools/bot/run_loadtest.ps1`
+- Create: `docs/superpowers/reports/2026-12-13-s1-acceptance.md`（记录实测数据）
+
+**Interfaces:**
+- Consumes: 全部 S1 组件。
+- Produces: 验收报告（对应规格 §5.7 六条）。
+
+- [ ] **Step 1: 跑 10 房×4 bot 10 分钟**；采 `top`（skynet 进程 CPU）与 `ss -s`/估算带宽。
+- [ ] **Step 2: 逐条核对 DoD**：①双客户端平滑互见；②bot 100ms/2% 混合正常；③断线 60s 重连成功、超时移出；④异 key 隔离、第 5 人 ROOM_FULL；⑤10 房压测资源平稳；⑥待 Task 15 公网部署后勾。
+- [ ] **Step 3: 写验收报告 + Commit** `git commit -m "test: s1 acceptance runs and load report"`
+
+---
+
+### Task 15: 公网部署 + README
+
+**Files:**
+- Create: `server/deploy/build.sh`、`deploy.sh`、`tickkart.service`
+- Create: `README.md`（根）与 `server/README.md`
+- Modify: `.gitignore`（如需补充部署包路径）
+
+**Interfaces:**
+- Produces: `deploy.sh <user>@<host>` 一键：WSL 构建 → tar → scp → systemd 重启；外网 9001/9002 可连。
+
+- [ ] **Step 1: systemd 单元**：
+```ini
+[Unit]
+Description=TickKart game server
+After=network.target
+[Service]
+WorkingDirectory=/opt/tickkart/server
+ExecStart=/opt/tickkart/server/skynet/skynet etc/config
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+```
+- [ ] **Step 2: 【需用户提供服务器地址/登录方式后执行】部署并在公网跑 tcp_login.py（`HOST=公网IP`）；勾选 DoD 第⑥条。**
+- [ ] **Step 3: README**：架构图（ASCII/文字）、目录说明、构建/启动/冒烟命令、端口与配置、已知限制（S1 只到占位移动）。
+- [ ] **Step 4: Commit（不推送）** `git commit -m "feat(deploy): systemd unit and one-shot deploy script; docs: s1 readme"`
+
+---
+
+## Self-Review
+
+- **Spec 覆盖**：§5.1 连接/房间→Task 7/8；§5.2 时间模型→Task 10；§5.3 协议→Task 5/9/11；§5.4 插值→Task 13；§5.5 反作弊/错误处理→Task 7/8/10（输入限幅在 Task 9 收包处做 clamp，token 校验在 HELLO）；§5.6 构建部署→Task 1/2/12/15；§5.7 DoD→Task 13/14/15。设计文档 §4.4 目录结构已对齐（bot、simcore、shared、deploy）。
+- **占位扫描**：无 TBD/TODO；Task 6/7 中标注"以 vendor API 为准"的两处均为外部库签名核对说明，非未决设计。
+- **类型一致性**：KartState 25B / KartInput 13B 在 Task 4/5/6/12 中一致；包头 13B 与字段序一致；`tc_*` 与 `Protocol.*` 命名一一对应。
