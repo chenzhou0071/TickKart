@@ -236,19 +236,21 @@ void sim_step(KartState* karts, int count, const KartInput* inputs,
 ```
 模拟规则（占位版）：`speed += (throttle*ACCEL - brake*BRAKE - DRAG)*dt`，clamp `[0, MAX_SPEED=30]`；`yaw += steer * TURN_RATE * (0.4 + 0.6*min(speed/MAX_SPEED,1)) * dt`；`pos += forward(yaw)*speed*dt`；`|x|>arena_half.x` 或 `|z|>arena_half.z` 时贴边并 `speed *= 0.75`。
 
-- [ ] **Step 1: 写失败测试** `simcore/tests/test_sim.cpp`：
+- [x] **Step 1: 写失败测试** `simcore/tests/test_sim.cpp`：→ 已落地（两处断言笔误按下方修订版修正）
 
 ```cpp
 #include <gtest/gtest.h>
 #include "simcore/sim.h"
 
 TEST(Sim, ThrottleMovesForward) {
+    // 约定 forward = (sin(yaw), cos(yaw))，yaw=0 朝 +z（与 Unity 一致）
     KartState k{1, 0, 0, 0, 0, 0, 0};
     KartInput in[1] = {{0.f, 1.f, 0.f, 0}};
     float half[2] = {50.f, 50.f};
     for (int i = 0; i < 30; ++i) sim_step(&k, 1, in, half, 1.f/30.f);
-    EXPECT_GT(k.x, 3.0f);            // 1s 加速后应前进超过 3m
-    EXPECT_LT(k.x, 15.0f);
+    EXPECT_FLOAT_EQ(k.x, 0.f);       // 直行 yaw=0 不偏航
+    EXPECT_GT(k.z, 3.0f);            // 1s 加速后应前进超过 3m
+    EXPECT_LT(k.z, 15.0f);
 }
 
 TEST(Sim, SteeringTurnsYaw) {
@@ -268,7 +270,8 @@ TEST(Sim, BrakeStopsAndClampsZero) {
 }
 
 TEST(Sim, ArenaClampSlows) {
-    KartState k{1, 49.9f, 0, 0, 0, 30, 0};
+    // yaw = pi/2 朝 +x 方向，确保本步真的会撞到 x=50 的墙
+    KartState k{1, 49.9f, 0, 0, 1.5707964f, 30, 0};
     KartInput in[1] = {{0.f, 1.f, 0.f, 0}};
     float half[2] = {50.f, 50.f};
     sim_step(&k, 1, in, half, 1.f/30.f);
@@ -287,9 +290,10 @@ target_include_directories(simcore PUBLIC include)
 target_compile_options(simcore PRIVATE -fno-fast-math $<$<CXX_COMPILER_ID:MSVC>:/fp:precise>)
 option(BUILD_TESTS "build tests" ON)
 if(BUILD_TESTS)
-  include(FetchContent)
-  FetchContent_Declare(googletest URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip)
-  FetchContent_MakeAvailable(googletest)
+  # gtest 已 vendor 到 third_party/googletest（v1.14.0；WSL 无 GitHub 出网，弃用 FetchContent）
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+  add_subdirectory(third_party/googletest)
   enable_testing()
   add_executable(tests tests/test_sim.cpp)
   target_link_libraries(tests simcore GTest::gtest_main)
@@ -297,14 +301,14 @@ if(BUILD_TESTS)
 endif()
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 ```bash
-cd /mnt/e/pro/TickKart/simcore && cmake -S . -B build && cmake --build build -j4
+wsl -d Ubuntu -u chenzhou bash -c "cd /mnt/e/pro/TickKart/simcore && cmake -S . -B build"
 ```
-预期：编译失败（sim.h/sim.cpp 不存在）。
+预期：编译失败（sim.h/sim.cpp 不存在）。→ 实际：configure 阶段即报红 `No SOURCES given to target: simcore`（src/sim.cpp 未创建），符合 TDD 红。
 
-- [ ] **Step 3: 最小实现** `simcore/include/simcore/sim.h`：
+- [x] **Step 3: 最小实现** `simcore/include/simcore/sim.h`：
 
 ```c
 #pragma once
@@ -347,18 +351,20 @@ void sim_step(KartState* ks, int n, const KartInput* ins, const float* half, flo
 }
 ```
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 ```bash
 cmake --build build -j4 && ./build/tests --gtest_brief=1
 ```
-预期：4 tests PASS。
+预期：4 tests PASS。→ 实际：4/4 PASS，`ctest --test-dir build` 1/1 passed。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**（2026-12-13 经用户确认后提交）
 
 ```bash
 git add simcore && git commit -m "feat(simcore): placeholder kart kinematics with C ABI"
 ```
+
+> **执行备注（2026-12-13）**：① gtest v1.14.0（f8d7d77）已 vendor 到 `simcore/third_party/googletest`，CMake 用 `add_subdirectory` 替代 FetchContent（WSL 内无 GitHub 出网，与 skynet vendor 同策略）；② 测试原稿两处笔误已修：`ThrottleMovesForward` 按实现约定 forward=(sin yaw, cos yaw)（yaw=0 朝 +z，与 Unity 一致）改断言 z；`ArenaClampSlows` 原稿 yaw=0 沿 +z 走撞不到 x 墙，改 yaw=π/2 确保真实触发贴墙减速；③ 所有 WSL 命令需显式 `-d Ubuntu -u chenzhou`——Docker Desktop 启动后把 WSL 默认分发改成了 docker-desktop。
 
 ---
 
