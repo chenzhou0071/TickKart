@@ -1,0 +1,140 @@
+# TickKart S2–S6 路线计划（任务级）
+
+> 本文档是 S2–S6 的持久化备忘与任务清单，防止跨会话遗忘。
+> 每个阶段执行前须先完成「spec 展开」（把设计文档 §6 要点写成正式 spec 并存档），再按 writing-plans 生成与 S1 同级的详细计划（含代码与 TDD 步骤），最后逐任务实施。
+> 设计依据：`docs/superpowers/specs/2026-12-13-tickkart-server-design.md`；S1 详细计划：`docs/superpowers/plans/2026-12-13-tickkart-s1-networking.md`。
+
+## 全局约束（各阶段通用，同 S1）
+
+- Lua 5.4（skynet 自带）、C++17、CMake ≥3.20、Unity 6000.3.21f1。
+- tick 30Hz、dt=1/30、快照 30Hz（S2 起按需扩展字段，仅增不改）。
+- 坐标系与 Unity 一致（Y-up 左手系、米、弧度）；模拟禁 fast-math。
+- 所有玩法数值（极速/加速/漂移/道具）集中在 Lua 配置表，可热重载。
+- 提交规范 `feat/fix/test/docs/chore:`；不推送，等用户明确指令。
+- 服务端权威：位置、道具、名次、完赛均由服务器计算；客户端只做表现与（S4 起）预测。
+- 每阶段 DoD 验收必须包含「双人以上真实联机（公网服务器）」一轮。
+
+---
+
+## S2 载具模拟 + 赛道进度 + 名次（核心考点）
+
+**目标**：完整卡丁车手感（加速/刹车/转向/漂移单档涡轮/撞墙撞车减速）+ 赛道归一化进度 + 跨终点/检查点/超车判定 + 3 圈比赛状态机 + 实时名次。
+
+**依赖**：S1 的 room tick、sim_core blob 管线、快照协议。
+
+### 任务清单
+
+| # | 任务 | 关键文件/接口 | 验收 |
+|---|---|---|---|
+| S2-1 | 赛道数据管线：Unity 编辑器工具（样条采样 0.5m、弧长表、路宽、起终点、检查点 8 个、重生点、道具箱空表）导出 JSON schema v1 | `TickKart/Assets/Scripts/TrackAuthoring/*`、`shared/tracks/track01.json` | 导出文件通过 schema 校验（弧长单调、闭合误差 <0.1m）；服务端加载后打印总长 |
+| S2-2 | sim：进度投影模块（缓存上帧段索引 + 窗口搜索 + 兜底全局搜索 + 回绕 Δs 判定） | `simcore/src/track.cpp`、`include/simcore/track.h` | gtest：正向跨线、倒车跨线、瞬移回拉、抄近道（检查点未过不计圈）全部通过 |
+| S2-3 | sim：完整载具模型（油门/刹车/阻力/转向随速衰减/漂移状态机 Normal→Charging≥1.2s→Boost 1.5s+30%/撞墙沿墙滑动×0.75/车车圆形碰撞×0.85） | `simcore/src/sim.cpp` | gtest：并排撞车双方减速、贴墙滑行不穿墙、漂移满蓄放涡轮、帧率无关（固定 dt） |
+| S2-4 | 协议 v2：快照增量字段（speed、laps_done、rank、drift_state、buttons 状态位）；黄金样本更新（C++/C# 双端测试同步） | `simcore/include/simcore/protocol.h`、`shared/vectors/golden.json` | 双端黄金测试全绿 |
+| S2-5 | room 比赛状态机落地 Lua：Ready→Countdown→Racing→Finished(全员完赛或超时 60s)→Results；3 圈制；名次稳定排序（完赛者按时间定死）；lap/rank_change/finish 事件 | `server/service/room.lua`、`server/service/rules/race.lua` | Lua 规则单测（skynet test service）：排序、回绕圈数、完赛名次固化 |
+| S2-6 | 数值配置表热重载：`server/service/rules/tuning.lua` + hotfix 注入 | 同上 | 比赛中改极速 reload，下一 tick 生效且房间不掉线 |
+| S2-7 | 客户端表现：赛道占位渲染（按 JSON 生成路面带/护栏）、本车第三人称相机、简单 HUD（圈数/名次/速度文字） | `TickKart/Assets/Scripts/Game/TrackVisual.cs`、`Hud.cs` | 2 客户端同房完整跑完 3 圈 |
+| S2-8 | 端到端验收：4 人（2 真人+2 bot）完整比赛；超车名次即时变化；跨终点圈数正确；撞墙撞车减速可感知 | — | 记录到验收报告（`docs/superpowers/reports/`） |
+
+### spec 展开时需敲定
+
+- 检查点数量与分布策略（均分 vs 弯道加权）；逆向行驶的处理（仅不计圈 vs 减速惩罚）。
+- 漂移充能的可视化档位阈值（单档，GDD 确认即可）。
+- 名次事件的节流（每 tick 全量 vs 变化才发）。
+- 赛道 JSON schema 定稿（S6 会加视觉材质字段，预留 `visual` 段）。
+
+---
+
+## S3 道具系统（Lua 规则 + 热重载）
+
+**目标**：道具箱、抽取、加速/追踪导弹/香蕉三种道具、命中打转减速（导弹减速强于香蕉）、规则热重载。
+
+**依赖**：S2 的载具状态机、快照 v2、事件通道（S1 Task 11 KCP 已在服务端与 bot 侧验证）。
+
+### 任务清单
+
+| # | 任务 | 关键文件/接口 | 验收 |
+|---|---|---|---|
+| S3-1 | 道具箱点位进 track JSON（v2） + 服务端拾取判定（距离阈值）与 3s 重生 | `shared/tracks/track01.json`、`simcore/src/items.cpp`（纯函数判定） | gtest：拾取/冷却/重生时序；快照带箱状态位 |
+| S3-2 | 抽取权重表（按名次段加权，落后拿好道具） | `server/service/rules/items.lua` | 单测：不同名次的分布统计符合权重 |
+| S3-3 | 加速道具（瞬时 Boost 状态复用 S2 漂移 Boost 通道） | 同上 | 服务端权威生效，客户端表现 boost 尾焰（占位色块） |
+| S3-4 | 追踪导弹：生成→锁定前方最近车→限转向速率追踪→命中判定→打转 1.0s+减速至 30%×1.5s | `simcore/src/items.cpp`（导弹运动纯函数） | gtest：必中直线目标；急弯目标可甩掉；命中效果数值正确 |
+| S3-5 | 香蕉：原地放置、自身免疫 N 秒、命中打转 1.0s+减速至 50%×1.5s | 同上 | gtest + 实机 |
+| S3-6 | 协议 v3：快照加道具槽/状态标志；新事件类型 item_get/item_use/hit（走 KCP，Unity 侧此时接入 kcp2k） | `protocol.h`、`TickKart/Assets/Scripts/Net/KcpChannel.cs` | 事件不重不漏（chaos 下）；黄金更新 |
+| S3-7 | 客户端：道具箱/导弹/香蕉占位模型；道具槽 HUD（中下）；命中打转表现；Z 键使用 | `TickKart/Assets/Scripts/Game/ItemVisual.cs`、`Hud.cs` | 手感与提示正确 |
+| S3-8 | 热重载验收 + 4 人整局带道具验收 | — | 比赛中 reload `items.lua` 数值生效 | 
+
+### spec 展开时需敲定
+
+- 导弹追踪参数（初始速度、最大角速度、射程、能否打多目标）。
+- 道具槽是否支持双槽（首版单槽，spec 时确认）。
+- 香蕉放置数量上限与碰撞半径。
+
+---
+
+## S4 客户端预测与校正（S1 已按可预测架构预留）
+
+**目标**：100ms 延迟 + 3% 丢包下本机操作无回弹感；提供网络调试面板。
+
+**依赖**：S1 的冗余输入、历史输入缓冲、快照 last_input_tick；sim_core 双端同源。
+
+### 任务清单
+
+| # | 任务 | 关键文件/接口 | 验收 |
+|---|---|---|---|
+| S4-1 | 客户端 tick 时钟对齐（估计服务器 tick，输入帧号=预计 tick） | `TickKart/Assets/Scripts/Net/NetClock.cs` | tick 漂移 <1 tick/分钟 |
+| S4-2 | 本地预测：输入立即 sim_step，维护未确认输入队列 | `TickKart/Assets/Scripts/Sim/Predictor.cs` | 本机零感知延迟 |
+| S4-3 | 服务器校正：快照 `last_processed_seq` → 回滚到该帧 + 重放未确认输入 | 同上 | chaos 下位置收敛 |
+| S4-4 | 平滑校正（误差 <0.5m 时视觉插值吸收，超阈值瞬移） | 同上 | 无橡皮筋观感 |
+| S4-5 | 网络调试面板（延迟/丢包/预测重放次数/校正位移，F1 开关） | `TickKart/Assets/Scripts/Dev/NetStatsPanel.cs` | 面板数据与 NetSimulator 注入值一致 |
+| S4-6 | 端到端验收：NetSimulator 100ms+3% 各跑 10 分钟；校正位移>0.5m 次数/分钟 <5 | — | 验收报告 |
+
+### spec 展开时需敲定
+
+- 输入 tick 估计方案（简单 EMA vs 带 RTT/2 修正）；失同步时的重同步策略。
+- 预测中道具/碰撞的处理边界（哪些交互不预测，等服务端事件）。
+
+---
+
+## S5 快照回放
+
+**目标**：任意一局可录制、下载、播放（自由镜头+拖动时间轴），名次与实时一致。
+
+**依赖**：S2 的完整比赛、S3 的快照/事件、S1 的 gate TCP 通道。
+
+### 任务清单
+
+| # | 任务 | 关键文件/接口 | 验收 |
+|---|---|---|---|
+| S5-1 | 回放文件格式 v1：header（版本/赛道 hash/名册/种子/开始 tick）+ 15Hz 快照帧 + 事件表 | `shared/replay_format.md`、`simcore/src/replay.cpp`（编解码） | 编解码往返 gtest |
+| S5-2 | room 录制钩子（Countdown 起，Finished 止）+ replay 服务落盘（按 room+时间命名） | `server/service/room.lua`、`server/service/replay.lua` | 一局 3 分钟 ≈1MB，文件完整 |
+| S5-3 | gate 下载接口（race_end 里带 replay_id；下载走 TCP 分块） | `server/service/gate.lua` | 客户端可下载成功 |
+| S5-4 | Unity 播放器场景：解析→同插值管线回放→时间轴拖动/暂停/倍速/自由镜头 | `TickKart/Assets/Scripts/Replay/*` | 与实时画面一致（名次/位置） |
+| S5-5 | 验收：同一个 replay 在 S1 之前的 bug 帧复现（可选）与名次核对 | — | 报告 |
+
+---
+
+## S6 美术 / UX / 演示
+
+**目标**：录一段可放进简历/面试的 2 分钟演示视频所需的全部视觉与交互。
+
+**依赖**：S2–S5 功能完成（美术永远最后，且可裁剪）。
+
+### 任务清单
+
+| # | 任务 | 关键文件/接口 | 验收 |
+|---|---|---|---|
+| S6-1 | Blender 低模资产：卡丁车（盒体+4 圆柱轮+车手，4 配色）、道具箱（六面 X）、香蕉、导弹、护栏/路肩模块、树/看台（可选）；每件 ≤1h 预算 + `look` 检查图验收 | `TickKart/Assets/Art/...` | 用户看图验收（按记忆：助手生成占位素材、用户验收） |
+| S6-2 | 赛道场景：模块化路面沿样条拼接、起终点门、检查点旗、边界护栏碰撞与 S2 数据对齐 | `TickKart/Assets/Scenes/Race.unity` | 视觉路面与逻辑边界一致（贴着护栏能滑） |
+| S6-3 | HUD 定稿：**右下速度表**、左上圈数/名次、中下道具槽、样条小地图、倒计时、结算板 | `TickKart/Assets/Scripts/UI/*` | 所有信息取自快照/事件，无客户端自算 |
+| S6-4 | 菜单流：主菜单→昵称+房间 key→大厅(ready)→比赛→结算→回大厅；设置页按键重绑（↑↓←→/空格/Z 默认，Input System rebinding，持久化） | `TickKart/Assets/Scenes/Menu.unity` | 改键后重启仍生效 |
+| S6-5 | 手感打磨：相机（FOV 随速、轻微抖动）、打转/漂移/命中的粒子与音效（可选加分） | — | 录屏观感达标 |
+| S6-6 | 演示物料：2 分钟演示视频（双人联机+道具命中+回放）、README 动图/截图、面试可讲的架构图 | `README.md`、`docs/` | 成片与文档入库 |
+
+---
+
+## 阶段间固定流程（每阶段开始前执行）
+
+1. 基于设计文档 §6 与本文档的「spec 展开时需敲定」清单，写正式 spec → `docs/superpowers/specs/<date>-<stage>-design.md`，用户审阅。
+2. 用 writing-plans 生成该阶段详细计划（TDD、代码级步骤）→ `docs/superpowers/plans/<date>-<stage>.md`，用户审阅。
+3. 逐任务执行：每任务完成后汇报 + 等用户指令；阶段末跑 DoD 验收 → 验收报告入 `docs/superpowers/reports/`。
+4. 验收通过后进入下一阶段。
