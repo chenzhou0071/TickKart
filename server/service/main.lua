@@ -1,6 +1,8 @@
 local skynet = require "skynet"
 
 skynet.start(function()
+	math.randomseed(os.time()) -- token 随机源
 	skynet.error("TICKKART_BOOT_OK")
 	skynet.newservice("test_bootstrap")
+	skynet.newservice("tcp_gate")
 end)

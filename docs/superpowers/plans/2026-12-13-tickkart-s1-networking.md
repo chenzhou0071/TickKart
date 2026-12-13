@@ -514,7 +514,7 @@ end)
 
 启动 `./skynet ../etc/config` 前临时把 main 换成该测试（或 `./skynet/skynet etc/config` + 控制台 `newservice test_core`）。预期日志 `CORE_STEP_OK true`。→ 实际：用 `sed` 生成临时 config（start="test_core"，`/tmp/config.test`）+ `timeout -s KILL 6` 兜底，不临时改 main；注意 `require` 走 **lua_cpath**（不是 C service 的 `cpath`）——已在 `etc/config` 的 lua_cpath 追加 `./luaclib/?.so`，luaservice 追加 `./test/?.lua`；断言按 forward=(sin,cos) 约定检查 z>0（原稿检查 x 与约定不符已改）。
 
-- [ ] **Step 4: Commit**（待用户指令）
+- [x] **Step 4: Commit**（已随 e1d0a63 提交）
 
 ```bash
 git add server/luaclib server/test/test_core.lua
@@ -526,14 +526,14 @@ git commit -m "feat(server): skynet C module bridging simcore"
 ### Task 7: gate TCP + JSON 帧 + 登录/agent
 
 **Files:**
-- Create: `server/service/config.lua`、`server/service/gate.lua`、`server/service/agent.lua`
-- Modify: `server/service/main.lua`（启动 gate）
+- Create: `server/service/config.lua`、`server/service/json.lua`、`server/service/tcp_gate.lua`、`server/service/agent.lua`
+- Modify: `server/service/main.lua`（randomseed + 启动 tcp_gate）、`server/etc/config`（lua_path 追加 `./service/?.lua`）
 - Create: `tools/smoke/tcp_login.py`
 
 **Interfaces:**
 - Produces: TCP 9001 接受 `login{name}`，回 `session{player_id,token,udp_port}`；agent 服务地址注册到 `PLAYER_REGISTRY`；帧格式 `u32 BE len + JSON`。
 
-- [ ] **Step 1: 常量与冒烟脚本先行**
+- [x] **Step 1: 常量与冒烟脚本先行**
 
 `server/service/config.lua`：
 ```lua
@@ -564,9 +564,9 @@ assert r["type"] == "session" and r["player_id"] >= 1 and r["udp_port"] == 9002
 print("TCP_LOGIN_OK", r)
 ```
 
-- [ ] **Step 2: 运行确认失败** `python3 tools/smoke/tcp_login.py` → `ConnectionRefusedError`。
+- [x] **Step 2: 运行确认失败** `python3 tools/smoke/tcp_login.py` → `ConnectionRefusedError`（已在 WSL 内跑，同 Task 6 的 python3）。
 
-- [ ] **Step 3: 实现 gate（skynet socket 模式，参考 skynet 自带 `examples/gateserver.lua` 的分包写法）**
+- [x] **Step 3: 实现 gate（skynet socket 模式，参考 skynet 自带 `examples/gateserver.lua` 的分包写法）**
 
 `server/service/gate.lua` 核心（完整可运行骨架）：
 ```lua
@@ -633,7 +633,7 @@ end)
 ```
 （`player_id` 的最终形态：用 agent 服务地址，房间与 udp_rt 通过它 `skynet.send`；token 用 `math.random` 种子在 main 中按时间初始化；Task 8 再在 agent 实例上补 `fd`（经 gate 的 `gate_send` 回写）与所在 room 地址。）
 
-- [ ] **Step 4: 运行确认通过**（WSL 起服务端，Windows 侧跑 python3 同一脚本；`127.0.0.1` 用 WSL 镜像网络或改连 WSL IP）
+- [x] **Step 4: 运行确认通过**（WSL 起服务端，Windows 侧跑 python3 同一脚本；`127.0.0.1` 用 WSL 镜像网络或改连 WSL IP）
 预期输出 `TCP_LOGIN_OK {...}`。
 
 - [ ] **Step 5: Commit**
@@ -641,6 +641,8 @@ end)
 ```bash
 git add server/service tools/smoke && git commit -m "feat(server): tcp gate with json framing and login session"
 ```
+
+> **执行备注（2026-12-13）**：① **vendor skynet 无 cjson**（3rd 目录无它），自写极简 `service/json.lua`（扁平对象够用）；`require "config"/"json"` 需要 `lua_path` 追加 `./service/?.lua`（已改 etc/config）。② vendor 的 socket 为**协程式阻塞读**（`socket.read(fd, sz)` 读定长），实际实现用 `read(fd,4)`+`read(fd,len)` 替代原稿的 frame_parse 回调攒包；注意 read 失败返回 `false`（不是 nil）。③ **服务不能叫 gate**：`skynet/service/gate.lua` 是引擎自带同名服务，luaservice 中排在前面会抢先命中（现象：服务静默无声、没有 GATE_LISTEN），改名 `tcp_gate.lua`。④ 冒烟在 WSL 内同机跑（TCP 回环无跨网问题）；Windows→WSL localhost 转发与 UDP 回环留到 Task 9 再验。⑤ 实际输出：`TCP_LOGIN_OK {'type': 'session', 'player_id': 11, 'udp_port': 9002, 'token': 695722146}`，EXIT=0，零残留；main 回归 TICKKART_BOOT_OK/TEST_BOOTSTRAP_OK 正常。
 
 ---
 
