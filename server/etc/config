@@ -1,0 +1,11 @@
+thread = 2
+harbor = 0
+start = "main"
+bootstrap = "snlua bootstrap"
+
+-- 路径均相对 server/ 运行目录；skynet 库在 ./skynet/，业务服务在 ./service/
+lua_path = "./skynet/lualib/?.lua;./skynet/lualib/?/init.lua"
+lua_cpath = "./skynet/luaclib/?.so"
+lualoader = "./skynet/lualib/loader.lua"
+luaservice = "./skynet/service/?.lua;./service/?.lua;./skynet/service/?/init.lua;./service/?/init.lua"
+cpath = "./skynet/cservice/?.so"

@@ -127,29 +127,39 @@ cmake --version && g++ --version | head -1
 **Interfaces:**
 - Produces: `bash server/deploy/build.sh` 可编出 `server/skynet/skynet`；`./skynet ../etc/config` 启动并打印 `TICKKART_BOOT_OK`。
 
-- [ ] **Step 1: 在 Windows 侧 clone（代理已开，WSL 内克隆走同一代理更稳）并去 .git**
+- [x] **Step 1: 在 Windows 侧 clone（代理已开，WSL 内克隆走同一代理更稳）并去 .git**
+→ 已完成：`--depth 1 -c core.autocrlf=false` 浅克隆（避免 CRLF 弄坏 Makefile），去 `.git` 后 2.4MB。
+> 踩坑：skynet 的 `3rd/jemalloc` 是 **git 子模块**，浅克隆后为空 → `make` 报 `autogen.sh Error 128`。补救：在 Windows 侧单独 `git clone --depth=1 https://github.com/jemalloc/jemalloc.git`（记录版本 d9965ab）后合并进 `server/skynet/3rd/jemalloc` 并删嵌套 `.git`。
 
 ```powershell
 cd e:\pro\TickKart
-git clone --depth 1 https://github.com/cloudwu/skynet.git server/skynet
+git clone --depth 1 -c core.autocrlf=false https://github.com/cloudwu/skynet.git server/skynet
+git clone --depth 1 https://github.com/jemalloc/jemalloc.git server/_jemalloc
+# 合并 _jemalloc/* 到 server\skynet\3rd\jemalloc\，删两个 .git
 Remove-Item -Recurse -Force server\skynet\.git
-git -C e:\pro\TickKart status --short server/skynet | Measure-Object | % Count   # 仅记录，不提交
 ```
 
-- [ ] **Step 2: 写节点配置**
+- [x] **Step 2: 写节点配置**
+→ 已完成。⚠️ 原记录有误，已修正：**不要写 `daemon = false`**——skynet 的 `daemon` 键语义是 **pidfile 路径**，Lua 布尔 `false` 会被序列化成字符串 `"false"` 当作 pidfile 触发 daemon 化（fork 到后台、日志进 /dev/null、父进程退出码 0，表现为“启动即静默退出”）。不写此键即前台运行。
 
-`server/etc/config`：
+`server/etc/config`（实际生效版本）：
 ```lua
 thread = 2
 harbor = 0
 start = "main"
 bootstrap = "snlua bootstrap"
-daemon = false
-logger = nil
-logpath = nil
-```
 
-- [ ] **Step 3: 写启动入口与引导测试服**
+-- 路径均相对 server/ 运行目录；skynet 库在 ./skynet/，业务服务在 ./service/
+lua_path = "./skynet/lualib/?.lua;./skynet/lualib/?/init.lua"
+lua_cpath = "./skynet/luaclib/?.so"
+lualoader = "./skynet/lualib/loader.lua"
+luaservice = "./skynet/service/?.lua;./service/?.lua;./skynet/service/?/init.lua;./service/?/init.lua"
+cpath = "./skynet/cservice/?.so"
+```
+> 说明：`lua_path/lua_cpath/luaservice/lualoader/cpath` 的默认值都是 **相对 CWD** 的（`./service/?.lua` 等），我们从 `server/` 运行时均需显式指向 `./skynet/` 下的库；logger 是 cservice（`logger.so`），缺 `cpath` 会导致启动失败。
+
+- [x] **Step 3: 写启动入口与引导测试服**
+→ 已完成：`server/service/main.lua` 打印 `TICKKART_BOOT_OK` 并 `newservice("test_bootstrap")`；`server/service/test_bootstrap.lua` 打印 `TEST_BOOTSTRAP_OK`（采用计划中的“复制为 service 下文件”方案）。
 
 `server/service/main.lua`（本任务只起一个打印服务）：
 ```lua
@@ -160,28 +170,25 @@ skynet.start(function()
 end)
 ```
 
-`server/test/bootstrap.lua`（注册为 `test_bootstrap`）：
+`server/service/test_bootstrap.lua`（注册为 `test_bootstrap`）：
 ```lua
 local skynet = require "skynet"
 skynet.start(function()
     skynet.error("TEST_BOOTSTRAP_OK")
 end)
 ```
-（执行时把 `server/test` 加入 `package.cpath` 或复制为 `server/service/test_bootstrap.lua`，两处保持一致即可；计划采用后者。）
 
-- [ ] **Step 4: 构建并冒烟（在 WSL 内）**
+- [x] **Step 4: 构建并冒烟（在 WSL 内）**
+→ 已完成：补装 `libreadline-dev`（内置 Lua 需 readline）与 `autoconf`（jemalloc autogen 需要）；`make linux -j4` 编出 10MB 二进制；从 `server/` 运行日志依次 `LAUNCH ...` → `TICKKART_BOOT_OK` → `LAUNCH snlua test_bootstrap` → `TEST_BOOTSTRAP_OK`，kill 后进程零残留。
 
 ```bash
+wsl -u root apt-get install -y libreadline-dev autoconf
 cd /mnt/e/pro/TickKart/server/skynet && make linux -j4
 cd /mnt/e/pro/TickKart/server && ./skynet/skynet etc/config   # 观察两行 OK 后 Ctrl+C
 ```
 
-- [ ] **Step 5: Commit**
-
-```bash
-git add server/skynet server/etc server/service/main.lua server/service/test_bootstrap.lua
-git commit -m "chore(server): vendor skynet and bootstrap node"
-```
+- [x] **Step 5: Commit**
+→ 已提交（构建产物与 jemalloc autogen 生成物由 .gitignore 排除，源码全部入库）。
 
 ---
 
