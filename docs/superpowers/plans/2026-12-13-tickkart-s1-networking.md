@@ -74,14 +74,16 @@ TickKart/Assets/
 **Interfaces:**
 - Produces: 可用的 `wsl -d Ubuntu` 环境；`cmake --version ≥3.20`、`g++ ≥11`、`python3` 可用。
 
-- [ ] **Step 1: 检查 WSL 版本并升级（需 ≥2.4，`--location` 参数依赖它）**
+- [x] **Step 1: 检查 WSL 版本并升级（需 ≥2.4，`--location` 参数依赖它）**
+→ 已完成：WSL 2.6.3.0。
 
 ```powershell
 wsl --version
 # 若低于 2.4：wsl --update
 ```
 
-- [ ] **Step 2: 【需用户确认后执行】安装 Ubuntu，落盘 E 盘**
+- [x] **Step 2: 【需用户确认后执行】安装 Ubuntu，落盘 E 盘**
+→ 已完成：由用户手动执行 `wsl --install -d Ubuntu --location E:\wsl\Ubuntu`，装出 **Ubuntu 26.04.1 LTS**（比计划的 24.04 新，满足 ≥22.04 约束；gcc-15/libc 2.43/cmake 4.2 环境），用户名 `chenzhou`。
 
 ```powershell
 New-Item -ItemType Directory -Force E:\wsl\Ubuntu | Out-Null
@@ -92,14 +94,17 @@ wsl --install -d Ubuntu --location E:\wsl\Ubuntu
 
 按提示设置 Linux 用户名/密码（建议用户名与 Windows 一致）。
 
-- [ ] **Step 3: 验证 vhdx 位于 E 盘**
+- [x] **Step 3: 验证 vhdx 位于 E 盘**
+→ 已通过：`E:\wsl\Ubuntu\ext4.vhdx`（1.4GB）。
 
 ```powershell
 Get-ChildItem E:\wsl -Recurse -Filter ext4.vhdx | Select-Object FullName, Length
 ```
 预期：`E:\wsl\Ubuntu\ext4.vhdx` 存在且在增长位。
 
-- [ ] **Step 4: 安装工具链**
+- [x] **Step 4: 安装工具链**
+→ 已完成：apt 已换清华源（`mirrors.tuna.tsinghua.edu.cn`）；版本 cmake 4.2.3 / g++ 15.2.0 / git 2.53.0 / python 3.14.4；hello-world 编译运行 `BUILD_OK`。
+> 注：WSL NAT 模式下 localhost 代理不可用（Clash 127.0.0.1:7890 不通）。GitHub 相关操作走 Windows 侧（有代理）完成后拷入 WSL；apt 走清华源直连，不受影响。
 
 ```bash
 sudo apt update
@@ -108,6 +113,7 @@ cmake --version && g++ --version | head -1
 ```
 
 - [ ] **Step 5: 记录版本到 README 环境段（随 Task 15 一并提交，此处不单独 commit）**
+→ 版本已记录于本 Task 上方注释，README 待 Task 15 编写时统一收录。
 
 ---
 
