@@ -399,7 +399,7 @@ int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const void* karts, 
 ```
 包头字段小端。`steer` 量化：`int8(-127..127) = round(steer*127)`。
 
-- [ ] **Step 1: 黄金样本** `shared/vectors/golden.json`（人工构造、测试对照）：
+- [x] **Step 1: 黄金样本** `shared/vectors/golden.json`（人工构造、测试对照）：
 
 ```json
 {
@@ -413,21 +413,21 @@ int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const void* karts, 
 ```
 （hex 内含空格仅用于可读性；测试先去空格再逐字节比较。实现必须与样本逐字节一致；若实现中发现样本录错，须同时修正样本和 C++/C# 两侧测试，并在提交信息中注明“golden 修正”。）
 
-- [ ] **Step 2: 写失败测试** `simcore/tests/test_protocol.cpp`：读取 golden.json 的 hex，调用 encode 断言逐字节相等；再 decode 断言字段回读一致。
-（实现 JSON 解析用简单查找字符串即可，避免引入依赖。）
+- [x] **Step 2: 写失败测试** `simcore/tests/test_protocol.cpp`：读取 golden.json 的 hex，调用 encode 断言逐字节相等；再 decode 断言字段回读一致。
+（实现 JSON 解析用简单查找字符串即可，避免引入依赖。）→ 已落地：golden 路径由 CMake 注入 `GOLDEN_JSON` 绝对路径；注意 gtest `ASSERT_*` 不能用于返回非 void 的函数（初次编译报错已改 ADD_FAILURE）。
 
-- [ ] **Step 3: 运行确认失败** `cmake --build build -j4` → 链接错误（tc_* 未定义）。
+- [x] **Step 3: 运行确认失败** `cmake --build build -j4` → 链接错误（tc_* 未定义）。→ 实际：configure 阶段报红 `add_library ... Cannot find source file: src/protocol.cpp`（比预期更早，同属 TDD 红）。
 
-- [ ] **Step 4: 实现** `protocol.h/protocol.cpp`：小端逐字节写入（`put_u16/put_u32/put_f32` 用 memcpy + 字节序转换），严格按上方布局。
+- [x] **Step 4: 实现** `protocol.h/protocol.cpp`：小端逐字节写入（`put_u16/put_u32/put_f32` 用 memcpy + 字节序转换），严格按上方布局。→ 实际：新增 `put_u8/put_u32/put_f32` 小端助手；`sim.h` 加 `#pragma pack(1)`（KartState=25B/KartInput=13B，与 Task 6 Lua blob、Unity P/Invoke 对齐，static_assert 守护）；接口在计划基础上补 `tc_decode_input/tc_decode_snapshot`（服务端解包需要）及 `TC_HEADER_SIZE` 等常量。
 
-- [ ] **Step 5: 运行确认通过 + Commit**
+- [x] **Step 5: 运行确认通过 + Commit**（确认通过已完成；提交待用户指令）
 
 ```bash
 cmake --build build -j4 && ./build/tests --gtest_filter='Protocol*'
 git add simcore shared && git commit -m "feat(protocol): binary codec with golden vectors"
 ```
 
----
+> **执行备注（2026-12-13）**：① 验证：7/7 gtest PASS（4 sim + 3 protocol），ctest 1/1 passed；② 规格正文写"包头 13 字节"与字段和（2+1+1+4+4+4=16）矛盾，golden 样本也是 16B——以字段布局为准，实现按 **16B 包头**，规格的"13 字节"应视为笔误；③ steer 量化约定 `int8(-127..127)=round(steer*127)`，编解码函数收量化后数组，量化在调用方；④ golden 写入的是**含 speed 的 25B KartState**（规格 SNAPSHOT 列表漏写 speed，但 golden/任务描述均含——以 golden 为准，S2-4 协议 v2 再加字段无冲突）。
 
 ### Task 6: skynet C 模块 tickkart_core（sim 桥）
 

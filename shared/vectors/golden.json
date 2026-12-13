@@ -1,0 +1,8 @@
+{
+  "header": {"channel": 0, "seq": 1, "ack": 0, "token_hash": 3735928559,
+             "hex": "4b54 01 00 01000000 00000000 efbeadde"},
+  "input":  {"ticks": [10], "steer": [-127], "throttle": [255], "brake": [0], "buttons": [1],
+             "hex": "01 0a000000 81 ff 00 01"},
+  "snapshot": {"tick": 7, "karts": [{"id":1,"x":1.5,"y":0.0,"z":-2.0,"yaw":0.5,"speed":3.0,"last_input_tick":6}],
+             "hex": "07000000 01 01 0000c03f 00000000 000000c0 0000003f 00004040 06000000"}
+}
