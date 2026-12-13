@@ -436,9 +436,9 @@ git add simcore shared && git commit -m "feat(protocol): binary codec with golde
 - Create: `server/luaclib/CMakeLists.txt`
 
 **Interfaces:**
-- Produces: Lua 侧可 `local core = require "tickkart_core"`，`core.sim_step(state_blob, input_blob, n, half_x, half_z, dt) -> state_blob`；要求 skynet 的 Lua 5.4 ABI。
+- Produces: Lua 侧可 `local core = require "tickkart_core"`，`core.sim_step(state_blob, input_blob, n, half_x, half_z, dt) -> state_blob`；要求 skynet 的 Lua 5.4 ABI。→ 实际：本仓库 vendored Lua 为 **5.5**（lua.h `LUA_VERSION_MINOR_N=5`），与 skynet 同源编译，ABI 以 vendored lua.h 为准。
 
-- [ ] **Step 1: 写 C 桥**
+- [x] **Step 1: 写 C 桥**（采用下方修正版 userdata 拷贝方案；blob 尺寸校验 n×25B / n×13B，n<=0 也拒绝）
 
 ```c
 #include <lua.h>
@@ -480,20 +480,22 @@ lua_remove(L, -2);                           /* 丢弃 userdata */
 return 1;
 ```
 
-- [ ] **Step 2: 构建为 .so**（输出 `server/luaclib/tickkart_core.so`，链接 simcore 静态库 + skynet 的 `lua` 头）
+- [x] **Step 2: 构建为 .so**（输出 `server/luaclib/tickkart_core.so`，链接 simcore 静态库 + skynet 的 `lua` 头）→ 已落地，实际 CMake 见下（去 PkgConfig、启用 CXX、加 PIC、子工程关测试；构建目录 `server/build/luaclib` 已被 .gitignore 覆盖）
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
-project(tickkart_core C)
+project(tickkart_core C CXX)   # simcore 是 C++17，需要启用 CXX
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)   # simcore 静态库要编成 PIC 才能链进 .so
+set(BUILD_TESTS OFF CACHE BOOL "" FORCE)  # 子工程不构建 simcore 的 gtest
 add_subdirectory(../../simcore ${CMAKE_BINARY_DIR}/simcore)
-find_package(PkgConfig REQUIRED)
 add_library(tickkart_core SHARED tickkart_core.c)
 target_include_directories(tickkart_core PRIVATE ../skynet/3rd/lua)
 target_link_libraries(tickkart_core simcore)
 set_target_properties(tickkart_core PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR})
 ```
 
-- [ ] **Step 3: 冒烟**。`server/test/test_core.lua`：
+- [x] **Step 3: 冒烟**。→ 实际通过：日志 `CORE_STEP_OK true z=0.012`，零残留；另回归 main 启动（`TICKKART_BOOT_OK`+`TEST_BOOTSTRAP_OK`）不受影响。`server/test/test_core.lua`：
 ```lua
 local skynet = require "skynet"
 skynet.start(function()
@@ -510,16 +512,16 @@ end)
 ```
 （第一条 pack 为草稿行，执行时删除；以 `sim.h` 字段顺序写死并加注释。）
 
-启动 `./skynet ../etc/config` 前临时把 main 换成该测试（或 `./skynet/skynet etc/config` + 控制台 `newservice test_core`）。预期日志 `CORE_STEP_OK true`。
+启动 `./skynet ../etc/config` 前临时把 main 换成该测试（或 `./skynet/skynet etc/config` + 控制台 `newservice test_core`）。预期日志 `CORE_STEP_OK true`。→ 实际：用 `sed` 生成临时 config（start="test_core"，`/tmp/config.test`）+ `timeout -s KILL 6` 兜底，不临时改 main；注意 `require` 走 **lua_cpath**（不是 C service 的 `cpath`）——已在 `etc/config` 的 lua_cpath 追加 `./luaclib/?.so`，luaservice 追加 `./test/?.lua`；断言按 forward=(sin,cos) 约定检查 z>0（原稿检查 x 与约定不符已改）。
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 4: Commit**（待用户指令）
 
 ```bash
 git add server/luaclib server/test/test_core.lua
 git commit -m "feat(server): skynet C module bridging simcore"
 ```
 
----
+> **执行备注（2026-12-13）**：① C 桥采用 userdata 拷贝方案（`lua_newuserdatauv`+`memcpy`），不在 Lua 字符串上直接改；② 模块 .so 输出 `server/luaclib/tickkart_core.so`（已在 .gitignore 的 `*.so` 覆盖内，不入库，Task 15 build.sh 重建）；③ 冒烟数值自洽：z≈0.012=(12-1.5)·dt²；④ `etc/config` 两处改动：`lua_cpath` 追加 `./luaclib/?.so`、`luaservice` 追加 `./test/?.lua`（均以相对 server/ 运行目录为准）。
 
 ### Task 7: gate TCP + JSON 帧 + 登录/agent
 
@@ -613,20 +615,23 @@ end)
 `server/service/agent.lua`：
 ```lua
 local skynet = require "skynet"
-local agents = {}
+
+-- 每个连接一个 agent 服务实例：玩家状态直接存实例字段，不需要再做 gid → 表的映射
+local conn_id, name_, token
+
 skynet.start(function()
     skynet.dispatch("lua", function(_, _, cmd, ...)
         if cmd == "login" then
             local gid, name, udp_port = ...
-            local token = math.random(1, 2^31 - 1)
+            conn_id, name_ = gid, name
+            token = math.random(1, 2^31 - 1)
             local pid = skynet.self()  -- 简化：player_id 直接用服务地址
-            agents[gid] = { name = name, token = token }
             skynet.ret(skynet.pack({ player_id = pid, token = token, udp_port = udp_port }))
         end
     end)
 end)
 ```
-（`player_id` 的最终形态：用 agent 服务地址，房间与 udp_rt 通过它 `skynet.send`；token 用 `math.random` 种子在 main 中按时间初始化。）
+（`player_id` 的最终形态：用 agent 服务地址，房间与 udp_rt 通过它 `skynet.send`；token 用 `math.random` 种子在 main 中按时间初始化；Task 8 再在 agent 实例上补 `fd`（经 gate 的 `gate_send` 回写）与所在 room 地址。）
 
 - [ ] **Step 4: 运行确认通过**（WSL 起服务端，Windows 侧跑 python3 同一脚本；`127.0.0.1` 用 WSL 镜像网络或改连 WSL IP）
 预期输出 `TCP_LOGIN_OK {...}`。
