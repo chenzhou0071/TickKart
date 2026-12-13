@@ -1,0 +1,66 @@
+# ===== Unity (client lives in TickKart/) =====
+/TickKart/[Ll]ibrary/
+/TickKart/[Tt]emp/
+/TickKart/[Oo]bj/
+/TickKart/[Bb]uild/
+/TickKart/[Bb]uilds/
+/TickKart/[Ll]ogs/
+/TickKart/[Uu]ser[Ss]ettings/
+/TickKart/[Mm]emoryCaptures/
+/TickKart/[Rr]ecordings/
+
+# Unity 自动生成的工程文件
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+.vsconfig
+
+# Unity 崩溃报告
+sysinfo.txt
+crashlytics-build.properties
+
+# IDE / 编辑器
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ===== 服务端 / C++ =====
+/build/
+/out/
+/server/build/
+/simcore/build/
+/server/skynet/skynet
+/server/skynet/luaclib/*.so
+/server/skynet/cservice/*.so
+/server/skynet/3rd/**/*.o
+*.o
+*.obj
+*.so
+*.a
+*.lib
+*.exp
+*.ilk
+*.pdb
+
+# 本地产物 / 运行时数据
+/runtime-data/
+/*.log
+Logs/
+
+# ===== 系统杂项 =====
+Thumbs.db
+Desktop.ini
+.DS_Store
