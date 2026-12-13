@@ -188,15 +188,15 @@ git commit -m "chore(server): vendor skynet and bootstrap node"
 **Interfaces:**
 - Produces: MCP 工具 `read_console`/`manage_scene` 能真实返回 Unity 编辑器数据。
 
-- [ ] **Step 1: 让 Unity 重新解析包**（用户点击 Unity 窗口触发；或关闭重开工程）
-等待 Editor.log 出现 `com.coplaydev.unity-mcp` 的 resolve 与编译完成。
+- [x] **Step 1: 让 Unity 重新解析包**（用户点击 Unity 窗口触发；或关闭重开工程）
+等待 Editor.log 出现 `com.coplaydev.unity-mcp` 的 resolve 与编译完成。→ 已完成：UPM 从 git URL 解析成功，bridge 编译通过。
 
-- [ ] **Step 2: 用 MCP 验证桥接**
+- [x] **Step 2: 用 MCP 验证桥接**
 
 调用 `unityMCP.read_console {action:"get", count:"3", types:["all"]}`。
-预期：返回编辑器 console 条目（非 `No Unity Editor instances found`）。
+预期：返回编辑器 console 条目（非 `No Unity Editor instances found`）。→ 已通过：日志 `StdioBridgeHost started on port 6400 (server=10.3.0)`。
 
-- [ ] **Step 3: 验收后 Commit**
+- [x] **Step 3: 验收后 Commit**
 
 ```bash
 git add TickKart/Packages/manifest.json TickKart/Packages/packages-lock.json
