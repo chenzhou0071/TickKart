@@ -698,17 +698,16 @@ end)
 
 **Files:**
 - Create: `server/service/udp_rt.lua`
-- Modify: `server/service/gate.lua`（session 返回前先启动 udp_rt）
-- Modify: `server/service/main.lua`（启动 udp_rt）
+- Modify: `server/service/agent.lua`（login 注册 token→pid；进/离房同步 set_room）、`server/service/main.lua`（先启动 udp_rt）
 - Create: `tools/smoke/udp_move.py`
 
 **Interfaces:**
-- Consumes: Task 5 包头（13B 小端）、Task 8 房间。
-- Produces: UDP 9002；`HELLO` 绑定 `token_hash→addr`；收到 `INPUT` 转发 `skynet.send(room,"lua","inputs",player,blob)`；`skynet.send("udp_rt","lua","snapshot",room_tag,player_ids,blob)` 时向全部已绑定地址广播快照。
+- Consumes: Task 5 包头（16B 小端）、Task 7 的 token/udp_port、Task 8 房间。
+- Produces: UDP 9002；`HELLO` 绑定 `token_hash→addr`；收到 `INPUT` 转发 `skynet.send(room,"lua","inputs",player,blob)`；`skynet.send("udp_rt","lua","snapshot",room,player_ids,blob)` 向这些玩家的已绑定地址下发快照（Task 10 接入）；`register_token`/`set_room` 为 agent→udp_rt 的内部协议。
 
-- [ ] **Step 1: 冒烟脚本（失败预期）**：login → join/ready 等待 race_start → 发 HELLO（token_hash = token & 0xFFFFFFFF）→ 500ms 内收到类型=2 的 SNAPSHOT；发 2s 满油门 INPUT 后，快照中己方 x 增大。
+- [x] **Step 1: 冒烟脚本（失败预期）**：login → join/ready 等待 race_start → 发 HELLO（token_hash = token & 0xFFFFFFFF）→ 500ms 内收到类型=2 的 SNAPSHOT；发 2s 满油门 INPUT 后，快照中己方 x 增大。
 
-- [ ] **Step 2: 实现 udp_rt**（skynet socket udp API 以 vendor 版 `skynet.socket` 为准）：
+- [x] **Step 2: 实现 udp_rt**（skynet socket udp API 以 vendor 版 `skynet.socket` 为准）：
 ```lua
 local skynet = require "skynet"
 local socket = require "skynet.socket"
@@ -737,9 +736,10 @@ skynet.start(function()
 end)
 ```
 
-- [ ] **Step 3: 运行确认通过** `python3 tools/smoke/udp_move.py`。
-
+- [x] **Step 3: 运行确认通过** `python3 tools/smoke/udp_move.py`。
 - [ ] **Step 4: Commit** `git commit -m "feat(server): udp realtime gateway with hello bind and input intake"`
+
+> **执行备注（2026-12-14）**：① 包头以 `protocol.h`/`protocol.cpp` 为准是 **16B**（规格 5.3 正文写 13 字节是旧口径）：`<HBBI4I4I4` = magic/ver/ch/seq/ack/token_hash；ch=0 payload 首字节在 `data:byte(17)`、正文 `data:sub(18)`——上面草稿代码里的 `byte(14)`/`sub(15)` 作废。② vendor UDP API 实测：`socket.udp(cb, "0.0.0.0", port)` 返回 socket id；回调是 `cb(data, from)`（**两个参数、无 id**），`from` 是**二进制地址串**（不是 "ip:port" 文本），原样回给 `socket.sendto(udp_id, from, pkt)`；要文字用 `socket.udp_address(from)` → ip, port（测试日志 127.0.0.1:xxxxx）。③ **服务名注册坑 +1**：`skynet.send("udp_rt",...)` 前必须 `require "skynet.manager"` + `skynet.register("udp_rt")`；漏掉时发送**静默丢失且无报错日志**，现象是 `UDP_HELLO ... player=nil`。④ 接入管线微调：草稿的“gate session 前启动”未采用；改为 main 启动 udp_rt，agent 在 login 时 `register_token(token, pid)`（token<2^31 故 token_hash==token）、进房/离房时 `set_room(pid, room|false)`；udp_rt 收 INPUT 按 `PLAYER_ROOM[player]` `skynet.send(room,"lua","inputs",player,body)`（60 包全到，临时日志验证后已撤）。⑤ **SNAPSHOT 回显是占位**：udp_rt 自带 10Hz `echo_loop`（按最后帧 throttle 以 10m/s 推 x）；Task 10 删除 echo_loop（或先用开关禁用），改由 room tick 调已实现的 `"snapshot"` dispatch（room, player_ids, blob → TOKEN_OF[pid] 查 th → send_packet）；回包 ack 字段带回对端最新 seq。⑥ 校验（规格 5.5 S1 口径）：包长 ≤512B、magic/ver 校验、未绑定 token 丢弃并计数（`UDP_BAD_TOKEN` 每 100 次一条日志）、seq 回退丢弃、INPUT 长度不足丢弃；steer/throttle/brake 的 wire 类型天然限幅（i8/u8 整数），NaN 不适用，“超阈值断开”留 S4。⑦ 实测：`UDP_MOVE_OK {'x0': 0.0, 'x1': 11.0, 'frames': 60, 'tick0': 33, 'tick1': 44}`，HELLO→首快照 0.04~0.10s，`UDP_HELLO 127.0.0.1:xxxxx player=<pid>` 绑定成功；tcp_login.py / room_flow.py 回归通过；EXIT=0 零残留。WSL 内 127.0.0.1 回环 OK（Windows→WSL 的 UDP 验证留 Task 13）。
 
 ---
 

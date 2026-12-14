@@ -21,6 +21,7 @@ end
 local function leave_room()
 	if room then
 		skynet.send(room, "lua", "leave", skynet.self())
+		skynet.send("udp_rt", "lua", "set_room", skynet.self(), false)
 		room = nil
 	end
 end
@@ -35,6 +36,7 @@ local function handle_client_msg(msg)
 		local ret = skynet.call("room_mgr", "lua", "join", msg.key or "", skynet.self(), name_, token)
 		if ret.ok then
 			room = ret.room_id
+			skynet.send("udp_rt", "lua", "set_room", skynet.self(), room)
 			skynet.error("AGENT_JOIN", conn_id, name_, room)
 			push({ type = "room_joined", room_id = ret.room_id, members = ret.members })
 		else
@@ -60,6 +62,7 @@ skynet.start(function()
 			conn_id, fd, name_ = gid, gfd, name
 			token = math.random(1, 2 ^ 31 - 1)
 			local pid = skynet.self()
+			skynet.send("udp_rt", "lua", "register_token", token, pid)
 			skynet.error("AGENT_LOGIN", conn_id, name_, pid)
 			skynet.ret(skynet.pack({ player_id = pid, token = token, udp_port = udp_port }))
 		elseif cmd == "push" then
