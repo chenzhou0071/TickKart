@@ -650,16 +650,16 @@ git add server/service tools/smoke && git commit -m "feat(server): tcp gate with
 
 **Files:**
 - Create: `server/service/room_mgr.lua`、`server/service/room.lua`
-- Modify: `server/service/agent.lua`（转发 join_room/ready）
+- Modify: `server/service/agent.lua`（转发 join_room/ready/push/disconnect）、`server/service/tcp_gate.lua`（注册名 + "send" 出口 + fd 透传）、`server/service/main.lua`（启动 room_mgr）
 - Create: `tools/smoke/room_flow.py`
 
 **Interfaces:**
 - Consumes: Task 7 的帧协议与 agent。
 - Produces: `join_room{key}` → `room_joined{room_id, members[]}`；`ready{}` → 广播 `room_state`；全员 ready(≥2) → `countdown`(3s) → `race_start{track:"track01"}`；错误码 `ROOM_FULL/IN_RACE`。
 
-- [ ] **Step 1: 冒烟脚本（失败预期）** `tools/smoke/room_flow.py`：两个连接各 login → join 同 key → 各发 ready → 双方先收到 `room_state` 中 ready 全为 true，再收到 `countdown`，3s 内收到 `race_start`。
+- [x] **Step 1: 冒烟脚本（失败预期）** `tools/smoke/room_flow.py`：两个连接各 login → join 同 key → 各发 ready → 双方先收到 `room_state` 中 ready 全为 true，再收到 `countdown`，3s 内收到 `race_start`。（实做还验：倒计时中取消准备 → 回 Ready、原 3s 窗口内无 race_start、重新准备后再次发车）
 
-- [ ] **Step 2: 实现 room_mgr**（key→room 地址表；空房回收）：
+- [x] **Step 2: 实现 room_mgr**（key→room 地址表；空房回收）：
 ```lua
 local skynet = require "skynet"
 local cfg = require "config"
@@ -684,11 +684,13 @@ end)
 ```
 （agent 侧在 join 成功后 `skynet.send(room_addr, "lua", "enter", self, name, token)`；room 到 agent 的消息用 `skynet.send(agent_addr, "lua", "push", json_msg)`，agent 再经 gate 的 fd 写回——gate 需注册 `gate_send(fd, json)` 接口，通过 `skynet.send("gate","lua","send", fd, body)`。）
 
-- [ ] **Step 3: 实现 room 的最小状态机**：`Ready → Countdown → Racing`；全员 ready 时用 `skynet.timeout(300, ...)`（300×10ms=3s）中转，期间收到 leave 则回 Ready；倒计时结束向全房广播 `race_start`。
+- [x] **Step 3: 实现 room 的最小状态机**：`Ready → Countdown → Racing`；全员 ready 时用 `skynet.timeout(300, ...)`（300×10ms=3s）中转，期间收到 leave 则回 Ready；倒计时结束向全房广播 `race_start`。
 
-- [ ] **Step 4: 运行确认通过** `python3 tools/smoke/room_flow.py` → 断言全过。
+- [x] **Step 4: 运行确认通过** `python3 tools/smoke/room_flow.py` → 断言全过。
 
 - [ ] **Step 5: Commit** `git add ... && git commit -m "feat(server): room manager and race countdown flow"`
+
+> **执行备注（2026-12-14）**：① **这版 skynet 没有 `skynet.register`**（在 `skynet.manager` 模块里），room_mgr/tcp_gate 需 `require "skynet.manager"`——vendor 版本坑 +1。② 架构微调：room_mgr 不维护成员计数，**join 时直接 `skynet.call(room, "enter")`**，满员（`ROOM_FULL`）/比赛中（`IN_RACE`）判断都在 room 内；空房时 room 通知 `room_mgr.empty` 后自毁，room_mgr 删映射（日志验证 `ROOM_LEAVE 0 → ROOM_RECLAIM`）。③ gate 注册名 `tcp_gate` 并提供 `"send"` 出口（agent 把 JSON 字符串交回 gate 包帧写 fd）；agent 登录参数多传 `fd`；玩家 TCP 断开 → agent 收到 `disconnect` → 退房自毁。④ 倒计时取消触发条件比原稿宽：**倒计时中任何人取消准备或房间成员变化都会作废倒数**（`countdown_gen` 代号废掉旧 `skynet.timeout` 回调）；`race_start` 暂不带槽位号（Task 10 分配）。⑤ 实测：`ROOM_FLOW_OK {'dt': 2.99, 'members': 2, 'track': 'track01', 'cancel': True}`，EXIT=0，零残留；日志链完整 ROOM_COUNTDOWN → ROOM_COUNTDOWN_CANCEL → ROOM_COUNTDOWN → ROOM_RACE_START → ROOM_LEAVE/ROOM_RECLAIM；tcp_login.py 回归通过。
 
 ---
 

@@ -4,5 +4,6 @@ skynet.start(function()
 	math.randomseed(os.time()) -- token 随机源
 	skynet.error("TICKKART_BOOT_OK")
 	skynet.newservice("test_bootstrap")
+	skynet.newservice("room_mgr")
 	skynet.newservice("tcp_gate")
 end)
