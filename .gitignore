@@ -42,6 +42,7 @@ crashlytics-build.properties
 /out/
 /server/build/
 /simcore/build/
+/tools/bot/build/
 /server/skynet/skynet
 /server/skynet/luaclib/*.so
 /server/skynet/cservice/*.so

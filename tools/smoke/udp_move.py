@@ -1,9 +1,11 @@
-"""Task 9 冒烟：UDP 实时网关 —— HELLO 绑定 / SNAPSHOT 回显 / INPUT 推进 x。
+"""Task 9/10 冒烟：UDP 实时网关 —— HELLO 绑定 / room 30Hz 真实快照 / INPUT 推进前方位移。
 
 流程：
   A/B 通过 TCP 登录 → 同 key 进房 → 双 ready → 等 race_start →
   A 开 UDP 发 HELLO（token_hash = token & 0xFFFFFFFF）→ 500ms 内收到 SNAPSHOT →
-  30Hz 发 2s 满油门 INPUT → 最新快照里己方 x 明显增大。
+  30Hz 发 2s 满油门 INPUT → 最新快照里己方（slot 0）前方位移明显增大。
+
+坐标约定（sim_core）：forward = (sin yaw, cos yaw)，初始 yaw=0 → 前进沿 +z。
 
 UDP 包格式（protocol.h，小端）：
   头 16B: u16 magic(0x544B), u8 ver(1), u8 ch(0), u32 seq, u32 ack, u32 token_hash
@@ -130,11 +132,12 @@ def main():
     first = recv_snapshot(u, th, timeout=0.5)
     dt_hello = time.time() - t0
     assert dt_hello < 0.5, f"hello->snapshot too slow: {dt_hello}"
-    assert len(first["karts"]) >= 1, first
-    print("HELLO_SNAPSHOT", {"dt": round(dt_hello, 3), "tick": first["tick"], "x": round(first["karts"][0]["x"], 2)})
+    assert len(first["karts"]) == 2, first  # 房内 2 人，每人一个 KartState
+    assert first["karts"][0]["id"] == 0, first  # A 先进房 → slot 0
+    print("HELLO_SNAPSHOT", {"dt": round(dt_hello, 3), "tick": first["tick"], "z": round(first["karts"][0]["z"], 2)})
 
     # ---- UDP：30Hz 发 2s 满油门 INPUT ----
-    x0 = first["karts"][0]["x"]
+    z0 = first["karts"][0]["z"]
     tick0 = first["tick"]
     seq = 1
     t_start = time.time()
@@ -146,26 +149,21 @@ def main():
         seq += 1
         time.sleep(1.0 / 30.0)
 
-    # ---- 读最新快照：x 必须变大 ----
+    # ---- 排空接收缓冲（0.15s 内读到的最新快照）：前方位移 z 必须变大（2s 满油约 +21m）----
     last = first
-    deadline = time.time() + 0.5
-    while time.time() < deadline:
+    drain_until = time.time() + 0.15
+    while time.time() < drain_until:
         try:
-            snap = recv_snapshot(u, th, timeout=0.2)
+            last = recv_snapshot(u, th, timeout=max(0.01, drain_until - time.time()))
         except socket.timeout:
-            if last is not first:
-                break
-            continue
-        last = snap
-        if last["karts"][0]["x"] > x0 + 10.0:
             break
     assert last["tick"] > tick0, (last["tick"], tick0)
-    x1 = last["karts"][0]["x"]
-    assert x1 > x0 + 1.0, f"x did not advance: {x0} -> {x1}"
+    z1 = last["karts"][0]["z"]
+    assert z1 > z0 + 1.0, f"forward z did not advance: {z0} -> {z1}"
 
     print("UDP_MOVE_OK", {
-        "x0": round(x0, 2),
-        "x1": round(x1, 2),
+        "z0": round(z0, 2),
+        "z1": round(z1, 2),
         "frames": seq - 1,
         "tick0": tick0,
         "tick1": last["tick"],

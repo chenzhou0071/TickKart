@@ -746,15 +746,15 @@ end)
 ### Task 10: room 30Hz tick + sim 集成 + 快照广播；C++ bot 首版
 
 **Files:**
-- Modify: `server/service/room.lua`（tick 循环、sim、快照）
-- Create: `tools/bot/`（CMake 工程：main.cpp、net.cpp/h，链接 ikcp/simcore 头）
+- Modify: `server/service/room.lua`（tick 循环、sim、快照、inputs）、`server/service/udp_rt.lua`（删占位回显）、`server/service/agent.lua`（token 种子修复）、`server/service/room_mgr.lua`（join 串行化）、`tools/smoke/udp_move.py`（z 轴断言）、`.gitignore`
+- Create: `tools/bot/`（CMake 工程：CMakeLists.txt、main.cpp、net.cpp/h，链接 simcore 静态库）
 - Create: `tools/bot/README.md`
 
 **Interfaces:**
 - Consumes: Task 4/5/6 的 sim 与 blob 布局、Task 9 的 snapshot 广播。
-- Produces: 房间在 Racing 状态每 tick 调 `core.sim_step`；快照 = `u32 tick, u8 n, n×KartState`；bot 命令行 `bot.exe --room k1 --throttle 1 --seconds 5`，打印每秒位置。
+- Produces: 房间在 Racing 状态每 tick 调 `core.sim_step`；快照 = `u32 tick, u8 n, n×KartState`；`race_start` 逐人发送并带 `slot`（= KartState.id）；bot 命令行 `tickkart_bot --room k1 --throttle 1 --seconds 5`，打印每秒己方车位姿（`[--host --udp-host --tcp-port --name]`）。
 
-- [ ] **Step 1: room tick 实现要点**（30Hz 精确节奏用 3/3/4 间隔轮转；blob 打包助手一并实现，与 `sim.h` 布局逐字段对应）：
+- [x] **Step 1: room tick 实现要点**（30Hz 精确节奏用 3/3/4 间隔轮转；blob 打包助手一并实现，与 `sim.h` 布局逐字段对应）：
 
 ```lua
 local intervals = {3, 3, 4}      -- 单位 1/100s，平均 3.33 → 30Hz
@@ -805,11 +805,13 @@ end
 ```
 快照 tick 与 sim tick 同频（30Hz 全量，符合规格）。
 
-- [ ] **Step 2: bot 首版**（Windows 编译，连本地/WSL 服务端；协议头手写或链接 `simcore` 的 protocol 实现——bot 链接 protocol 静态库，零重复实现）。
+- [x] **Step 2: bot 首版**（Windows 编译，连本地/WSL 服务端；协议头手写或链接 `simcore` 的 protocol 实现——bot 链接 protocol 静态库，零重复实现）。
 
-- [ ] **Step 3: 验证**：起服务端 + 2 个 bot 满油门 5s，日志 x 单调增且相差 <0.1m（同速并排）。
+- [x] **Step 3: 验证**：起服务端 + 2 个 bot 满油门 5s，日志 x 单调增且相差 <0.1m（同速并排）。（实际验证改为 z 轴非降，见备注①）
 
 - [ ] **Step 4: Commit** `git commit -m "feat(server): room tick loop with sim and snapshot broadcast; add cpp bot"`
+
+> **执行备注（2026-12-14）**：① **前进方向是 +z**：sim_core 约定 `forward=(sin yaw, cos yaw)`，初始 yaw=0 → 沿 +z（Task 4 已固定）；验证改为“z 非降 + 最终到 60 + 两 bot 每秒 z 相同”；场地半边长 60，满油约 3.4s 顶到 z=60 墙（WALL_LOSS 0.75 衰减后爬升），之后 z 恒 60。② room.lua：Racing 起 tick（`next_tick` 3/3/4 轮转，实测 30.01 ticks/s，间隔 29~40ms）；输入经 udp_rt `"inputs"` → `on_inputs` 解帧取最后一帧，wire→float 归一化（steer/127 clamp±1、throttle/255、brake/255），无新输入保持上次（S1 的“重复最近输入推进”，初值为中性帧）；每 tick `core.sim_step(pack_karts(), pack_inputs(), n, 60, 60, cfg.TICK_DT)` → 快照 `u32 tick,u8 n,n×KartState` → `skynet.send("udp_rt","lua","snapshot",self,pids,blob)`，udp_rt 对未绑定玩家跳过。③ **`race_start` 改为逐人发送并带 `slot`**（= 快照中 KartState.id，按进房顺序 0..n-1），客户端据此认领自己车。④ 赛中离场：`slot_of[pid]=nil` 且该槽输入清零（车位静止），快照仍含其 KartState；S1 不做删车/重排。⑤ udp_rt 的 Task 9 占位 `echo_loop` 及 `BIND.echo` 已删除，快照只来自 room。⑥ 冒烟 `udp_move.py`：改 z 断言，并改为“排空接收缓冲 0.15s 取最新快照”（原 z>10 提前 break 会停在 1.4s 的旧快照，误觉 30Hz 变慢）。⑦ **顺带修两个并发 bug**（2 bot 并发暴露）：(a) `agent.lua` 每个 agent 是独立 Lua VM，默认随机种子下首个 `math.random` 相同 → 同秒登录撞 token（实测 3 连登录同一个 508762212，`TOKENS[th]` 被后者覆盖致 A 的 UDP 映射到 B）；修：`skynet.start` 里 `math.randomseed(os.time() ~ skynet.self())`（probe 4 个 token 全唯一）。(b) `room_mgr.lua` 并发同 key join 各建一个房间（日志出现两次 `ROOM_CREATE k1`，两 bot 各在一人房互等）；修：`skynet.queue()` 把 join（查房/建服/enter）串行化。⑧ bot：`tools/bot/`（cmake -G Ninja + MinGW g++ 15.2，链 simcore 静态库零重复协议实现；net.cpp 封装 winsock/POSIX；main.cpp 流程 login→join→ready→race_start(slot)→HELLO→30Hz INPUT(恒定油门)→收 SNAPSHOT→每秒打印；极简 `"type":"..."` 子串 + `json_int` 解析；退出码 0=ok / 3=没快照或 z 回退）。⑨ WSL2 为 **NAT 模式**（非镜像）：Windows 侧 TCP 经 localhost 转发可连 127.0.0.1:9001，但 **UDP 不通** → bot 用 `--udp-host 172.17.151.26`（WSL eth0 IP）直连 9002 成功，server 日志 `UDP_HELLO ... 172.17.144.1:xxxxx`（Windows vEthernet 源）。⑩ 实测（连跑两遍）：双 bot 满油 5s rc=0，每秒 z **完全相同**（t=1 5.425 / t=2 21.35~22.06 / t=3 48.642 / t=4 60.000 / BOT_DONE 60.000，diff=0.000 < 0.1），tick=150 snaps=150（30Hz 零丢）；回归 tcp_login/room_flow/udp_move 全绿（`UDP_MOVE_OK z1=24.27 tick1=65`）；EXIT=0 零残留。⑪ `.gitignore` 增 `/tools/bot/build/`。
 
 ---
 

@@ -1,4 +1,4 @@
--- UDP 实时网关（Task 9）：HELLO 绑定 / INPUT 收包转发 / SNAPSHOT 回显。
+-- UDP 实时网关：HELLO 绑定 / INPUT 收包转发 room / SNAPSHOT 下发（room → udp_rt "snapshot"）。
 -- 包头 16B 小端（protocol.h）：u16 magic, u8 ver, u8 ch, u32 seq, u32 ack, u32 token_hash
 -- ch=0 payload 首字节：0=HELLO / 1=INPUT / 2=SNAPSHOT（SNAPSHOT 仅下行，上行忽略）
 local skynet = require "skynet"
@@ -12,7 +12,7 @@ local MAX_PKT = 512 -- 包长上限（规格 5.5）
 
 local udp_id
 local seq_out = 0
-local BIND = {} -- token_hash -> { addr, seq, player, echo = { x, speed, throttle, last_tick } }
+local BIND = {} -- token_hash -> { addr, seq, player }
 local TOKENS = {} -- token_hash -> player(agent 地址)，agent login 时注册
 local TOKEN_OF = {} -- player -> token_hash
 local PLAYER_ROOM = {} -- player -> room 地址，agent 进/离房时更新
@@ -59,7 +59,7 @@ local function handler(data, from)
 		if t == 0 then -- HELLO：绑定 token_hash -> UDP 地址
 			local b = BIND[th]
 			if not b then
-				b = { echo = { x = 0, speed = 0, throttle = 0, last_tick = 0 } }
+				b = {}
 				BIND[th] = b
 			end
 			b.addr = from
@@ -81,20 +81,7 @@ local function handler(data, from)
 			if not count or #body < 1 + count * 8 then
 				return -- 长度不足丢弃
 			end
-			-- 取最后一帧的油门/tick 更新回显占位（Task 10 删：改由 room 的 sim 推进）
-			if count > 0 then
-				local e = b.echo
-				local off = 2
-				local tk, thr = e.last_tick, 0
-				for _ = 1, count do
-					local tk2, _s, thr2 = string.unpack("<I4bBBB", body, off)
-					tk, thr = tk2, thr2
-					off = off + 8
-				end
-				e.throttle = thr
-				e.last_tick = tk
-			end
-			-- 转发给玩家所在房间（Task 10 起 room 处理 "inputs"）
+			-- 转发给玩家所在房间（room 的 on_inputs 解帧并归一化）
 			local player = b.player
 			local room = player and PLAYER_ROOM[player]
 			if room then
@@ -107,32 +94,12 @@ local function handler(data, from)
 	end
 end
 
--- Task 9 占位回显：10Hz 给每个已绑定地址回一条 SNAPSHOT（Task 10 由 room 的 30Hz 快照替换）
-local echo_tick = 0
-local function echo_loop()
-	echo_tick = echo_tick + 1
-	for th, b in pairs(BIND) do
-		local e = b.echo
-		local speed = (e.throttle > 0) and 10 or 0
-		if speed > 0 then
-			e.x = e.x + speed * 0.1
-		end
-		e.speed = speed
-		-- SNAPSHOT: u32 tick, u8 n, n×KartState(u8 id, 5×f32, u32 last_input_tick)
-		local blob = string.pack("<I4B", echo_tick, 1)
-			.. string.pack("<BfffffI4", 0, e.x, 0, 0, 0, speed, e.last_tick)
-		send_packet(th, 2, blob)
-	end
-	skynet.timeout(10, echo_loop) -- 10 × 1/100s = 100ms
-end
-
 skynet.start(function()
 	skynet.register("udp_rt")
 	udp_id = socket.udp(function(data, from)
 		handler(data, from)
 	end, "0.0.0.0", cfg.UDP_PORT)
 	skynet.error("UDP_RT_LISTEN", cfg.UDP_PORT, udp_id)
-	skynet.timeout(10, echo_loop)
 
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "register_token" then

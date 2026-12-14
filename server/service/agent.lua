@@ -56,6 +56,9 @@ local function handle_client_msg(msg)
 end
 
 skynet.start(function()
+	-- 每个 agent 是独立 Lua VM，默认随机种子下首个 math.random 相同（同秒登录会撞 token）
+	-- 用时间与自身地址混合重置，保证 token 不重复
+	math.randomseed(os.time() ~ skynet.self())
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "login" then
 			local gid, gfd, name, udp_port = ...
