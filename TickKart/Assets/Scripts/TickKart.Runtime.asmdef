@@ -1,7 +1,9 @@
 {
     "name": "TickKart.Runtime",
     "rootNamespace": "TickKart",
-    "references": [],
+    "references": [
+        "Unity.InputSystem"
+    ],
     "includePlatforms": [],
     "excludePlatforms": [],
     "allowUnsafeCode": false,
