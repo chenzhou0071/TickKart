@@ -62,6 +62,11 @@ crashlytics-build.properties
 /*.log
 Logs/
 
+# ===== S2 本地文档（不上传） =====
+/docs/superpowers/specs/2026-12-15-tickkart-s2-vehicle-progress-design.md
+/docs/superpowers/plans/2026-12-15-tickkart-s2-vehicle-progress.md
+/docs/superpowers/reports/2026-12-15-s2-acceptance.md
+
 # ===== 系统杂项 =====
 Thumbs.db
 Desktop.ini
