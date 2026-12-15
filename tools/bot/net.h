@@ -10,7 +10,8 @@ public:
     ~TcpConn() { close(); }
     bool connect(const char* host, uint16_t port);  // host 仅支持点分 IPv4
     bool send_all(const void* data, int len);
-    bool recv_exact(void* buf, int len);  // 阻塞直到收满 len 字节
+    bool recv_exact(void* buf, int len);  // 阻塞直到收满 len 字节（受 recv 超时约束）
+    bool set_recv_timeout_ms(int ms);      // 0 = 阻塞无超时
     void close();
 
 private:

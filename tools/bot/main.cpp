@@ -1,9 +1,11 @@
-// Task 10/11 C++ bot（Windows/POSIX 通用）。
+// Task 10/11/14 C++ bot（Windows/POSIX 通用）。
 // 常规模式（默认）：TCP login → join_room → ready → 等 race_start（带 slot）→
-//       UDP HELLO → 30Hz INPUT（恒定油门）→ 收 SNAPSHOT → 每秒打印己方车位姿 → 到时退出。
+//       UDP HELLO → 30Hz INPUT（恒定油门，可选转向）→ 收 SNAPSHOT → 每秒打印己方车位姿 → 到时退出。
+//       Task 14：--loss/--delay 在普通模式同样生效（出/入 UDP 包丢包与固定延迟，HELLO 不模拟），
+//       用于验收 DoD② 混合房（bot 弱网 100ms/2% + 真人客户端）。
 // KCP 测试模式（--kcp-test N）：TCP login → UDP HELLO → ch=1 KCP 发 N 条 PING
 //       期待服务端回反转字节的 PONG，校验按序不重不漏后退出（不进房）。
-// 用法：tickkart_bot --room k1 --throttle 1 --seconds 5
+// 用法：tickkart_bot --room k1 --throttle 1 --seconds 5 [--steer 0.45]
 //       或：tickkart_bot --kcp-test 100 --loss 0.3 --delay 100
 //       可选：--host 127.0.0.1（TCP）--udp-host X（默认同 host）--tcp-port 9001 --name bot
 #include "kcp_client.h"
@@ -13,9 +15,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -28,10 +33,11 @@ struct Args {
     std::string name = "bot";
     int tcp_port = 9001;
     double throttle = 1.0;
+    double steer = 0.0;  // 归一化转向 -1..1（i8 = steer×127；0.45 约可绕 60×60 场地画圈）
     double seconds = 5.0;
     int kcp_test = 0;    // >0：KCP 事件回环测试条数（跳过房间流程）
-    double loss = 0.0;   // KCP 测试：出/入双向丢包率模拟
-    int delay_ms = 0;    // KCP 测试：出/入双向延迟模拟（ms）
+    double loss = 0.0;   // 出/入双向 UDP 丢包率模拟（0..1）
+    int delay_ms = 0;    // 出/入双向 UDP 延迟模拟（ms）
 };
 
 Args parse_args(int argc, char** argv) {
@@ -47,6 +53,7 @@ Args parse_args(int argc, char** argv) {
         };
         if (k == "--room") a.room = next("--room");
         else if (k == "--throttle") a.throttle = std::atof(next("--throttle"));
+        else if (k == "--steer") a.steer = std::atof(next("--steer"));
         else if (k == "--seconds") a.seconds = std::atof(next("--seconds"));
         else if (k == "--host") a.host = next("--host");
         else if (k == "--udp-host") a.udp_host = next("--udp-host");
@@ -134,6 +141,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "TCP connect %s:%d failed\n", a.host.c_str(), a.tcp_port);
         return 1;
     }
+    tcp.set_recv_timeout_ms(20000);
     if (!tcp_send_json(tcp, "{\"type\":\"login\",\"name\":\"" + a.name + "\"}")) return 1;
     std::string sess;
     if (!tcp_wait_type(tcp, "session", sess)) {
@@ -186,16 +194,54 @@ int main(int argc, char** argv) {
     UdpSock udp;
     if (!udp.open()) return 1;
     uint8_t pkt[600];
-    int hn = tc_encode_header(pkt, (int)sizeof(pkt), TC_CH_UNRELIABLE, 0, 0, th);
-    pkt[hn++] = TC_MSG_HELLO;
-    udp.send_to(pkt, hn, a.udp_host.c_str(), (uint16_t)udp_port);
+    int hn0 = tc_encode_header(pkt, (int)sizeof(pkt), TC_CH_UNRELIABLE, 0, 0, th);
+    pkt[hn0++] = TC_MSG_HELLO;
+    udp.send_to(pkt, hn0, a.udp_host.c_str(), (uint16_t)udp_port);
 
     uint8_t thr_u8 = (uint8_t)(std::clamp(a.throttle, 0.0, 1.0) * 255.0 + 0.5);
+    int8_t steer_i8 = (int8_t)std::lround(std::clamp(a.steer, -1.0, 1.0) * 127.0);
     uint32_t seq = 0, ack = 0, snap_tick = 0;
     KartState karts[64] = {};
     int nk = 0, snap_rx = 0;
     bool mono = true;
     double last_z = -1e9;
+    uint32_t last_snap_tick = 0;
+    double moved = 0.0, prev_x = 0.0, prev_z = 0.0, max_speed = 0.0;
+    bool have_pos = false;
+
+    auto handle_packet = [&](const uint8_t* data, int len) {
+        uint8_t ch = 0;
+        uint32_t sseq = 0, sack = 0, sth = 0;
+        int h = tc_decode_header(data, len, &ch, &sseq, &sack, &sth);
+        if (h != TC_HEADER_SIZE || ch != TC_CH_UNRELIABLE || sth != th || len <= h || data[h] != TC_MSG_SNAPSHOT)
+            return;
+        KartState ks[64];
+        uint32_t tick = 0;
+        int n = 0;
+        if (tc_decode_snapshot(data + h + 1, len - h - 1, &tick, ks, &n) <= 0) return;
+        snap_tick = tick;
+        ack = sseq;  // 回执最新快照的包序号
+        nk = n;
+        std::memcpy(karts, ks, sizeof(KartState) * (size_t)n);
+        ++snap_rx;
+        if (tick == last_snap_tick) return;  // 重复 tick 不重复累计位移
+        last_snap_tick = tick;
+        const KartState* self = nullptr;
+        for (int i = 0; i < n; ++i) {
+            if (ks[i].id == slot) {
+                self = &ks[i];
+                break;
+            }
+        }
+        if (!self) return;
+        if (have_pos) moved += std::hypot(self->x - prev_x, self->z - prev_z);
+        prev_x = self->x;
+        prev_z = self->z;
+        have_pos = true;
+        if (self->speed > max_speed) max_speed = self->speed;
+        if (self->z + 1e-3 < last_z) mono = false;  // 非降（满油直行 5s 会顶到 z=60 墙后保持）
+        last_z = self->z;
+    };
 
     using clock = std::chrono::steady_clock;
     auto t0 = clock::now();
@@ -203,67 +249,103 @@ int main(int argc, char** argv) {
     auto next_print = t0 + std::chrono::seconds(1);
     int sec = 0;
 
+    // Task 14：普通模式弱网模拟（固定种子可复现；HELLO 不经模拟保证首次绑定）
+    std::mt19937 rng(20261215u ^ th);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    auto dropped = [&]() { return a.loss > 0.0 && uni(rng) < a.loss; };
+    struct Delayed {
+        clock::time_point due;
+        std::string bytes;
+    };
+    std::deque<Delayed> tx_q, rx_q;
+    unsigned long long drop_tx = 0, drop_rx = 0;
+
     while (true) {
         auto now = clock::now();
         double el = std::chrono::duration<double>(now - t0).count();
         if (el >= a.seconds) break;
 
-        // 30Hz 上行 INPUT：count=1，恒定油门 thr_u8
+        // 30Hz 上行 INPUT：count=1，恒定油门 thr_u8（可选转向 steer_i8）
         if (now >= next_send) {
             ++seq;
             uint32_t tk = seq;
-            int8_t st = 0;
             uint8_t brk_u8 = 0, btn_u8 = 0;
             int hn2 = tc_encode_header(pkt, (int)sizeof(pkt), TC_CH_UNRELIABLE, seq, ack, th);
             pkt[hn2++] = TC_MSG_INPUT;
-            int bn = tc_encode_input(pkt + hn2, (int)sizeof(pkt) - hn2, &tk, &st, &thr_u8, &brk_u8, &btn_u8, 1);
-            if (bn > 0) udp.send_to(pkt, hn2 + bn, a.udp_host.c_str(), (uint16_t)udp_port);
-            next_send += std::chrono::microseconds(33333);  // 30Hz
-        }
-
-        // 收快照（最多等 5ms，不卡发送节拍）
-        uint8_t rbuf[600];
-        int rn = udp.recv_from(rbuf, (int)sizeof(rbuf), 5);
-        if (rn > 0) {
-            uint8_t ch = 0;
-            uint32_t sseq = 0, sack = 0, sth = 0;
-            int h = tc_decode_header(rbuf, rn, &ch, &sseq, &sack, &sth);
-            if (h == TC_HEADER_SIZE && ch == TC_CH_UNRELIABLE && sth == th && rn > h && rbuf[h] == TC_MSG_SNAPSHOT) {
-                KartState ks[64];
-                uint32_t tick = 0;
-                int n = 0;
-                if (tc_decode_snapshot(rbuf + h + 1, rn - h - 1, &tick, ks, &n) > 0) {
-                    snap_tick = tick;
-                    ack = sseq;  // 回执最新快照的包序号
-                    nk = n;
-                    std::memcpy(karts, ks, sizeof(KartState) * (size_t)n);
-                    ++snap_rx;
+            int bn = tc_encode_input(pkt + hn2, (int)sizeof(pkt) - hn2, &tk, &steer_i8, &thr_u8, &brk_u8, &btn_u8, 1);
+            if (bn > 0) {
+                int total = hn2 + bn;
+                if (dropped()) {
+                    ++drop_tx;
+                } else if (a.delay_ms > 0) {
+                    tx_q.push_back({now + std::chrono::milliseconds(a.delay_ms),
+                                    std::string((const char*)pkt, (size_t)total)});
+                } else {
+                    udp.send_to(pkt, total, a.udp_host.c_str(), (uint16_t)udp_port);
                 }
             }
+            next_send += std::chrono::microseconds(33333);  // 30Hz
+            if (now - next_send > std::chrono::milliseconds(100)) next_send = now + std::chrono::microseconds(33333);
+        }
+
+        // 出向延迟队列到期发包
+        while (!tx_q.empty() && tx_q.front().due <= now) {
+            udp.send_to(tx_q.front().bytes.data(), (int)tx_q.front().bytes.size(), a.udp_host.c_str(),
+                        (uint16_t)udp_port);
+            tx_q.pop_front();
+        }
+
+        // 收包：非阻塞全读出；按模拟丢弃/延迟入队或直接处理
+        uint8_t rbuf[600];
+        for (int guard = 0; guard < 16; ++guard) {
+            int rn = udp.recv_from(rbuf, (int)sizeof(rbuf), 0);
+            if (rn <= 0) break;
+            if (dropped()) {
+                ++drop_rx;
+            } else if (a.delay_ms > 0) {
+                rx_q.push_back({now + std::chrono::milliseconds(a.delay_ms),
+                                std::string((const char*)rbuf, (size_t)rn)});
+            } else {
+                handle_packet(rbuf, rn);
+            }
+        }
+        while (!rx_q.empty() && rx_q.front().due <= now) {
+            handle_packet((const uint8_t*)rx_q.front().bytes.data(), (int)rx_q.front().bytes.size());
+            rx_q.pop_front();
         }
 
         // 每秒打印一次己方车位姿
         if (now >= next_print) {
-            int idx = (slot >= 0 && slot < nk) ? slot : 0;
-            const KartState& k = karts[idx];
-            if (nk > 0) {
-                if (k.z + 1e-3 < last_z) mono = false;  // 非降（满油 5s 会顶到 z=60 墙后保持）
-                last_z = k.z;
+            int idx = 0;
+            for (int i = 0; i < nk; ++i) {
+                if (karts[i].id == slot) {
+                    idx = i;
+                    break;
+                }
             }
+            const KartState& k = karts[idx];
             ++sec;
-            std::printf("t=%ds tick=%u slot=%d id=%u x=%.3f z=%.3f speed=%.3f snaps=%d mono=%s\n",
-                        sec, snap_tick, slot, k.id, k.x, k.z, k.speed, snap_rx, (mono && snap_rx > 0) ? "ok" : "NO");
+            std::printf("t=%ds tick=%u slot=%d id=%u x=%.3f z=%.3f speed=%.3f snaps=%d moved=%.2f mono=%s drop_tx=%llu drop_rx=%llu\n",
+                        sec, snap_tick, slot, k.id, k.x, k.z, k.speed, snap_rx, moved,
+                        (mono && snap_rx > 0) ? "ok" : "NO", drop_tx, drop_rx);
             std::fflush(stdout);
             next_print += std::chrono::seconds(1);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    int idx = (slot >= 0 && slot < nk) ? slot : 0;
+    int idx = 0;
+    for (int i = 0; i < nk; ++i) {
+        if (karts[i].id == slot) {
+            idx = i;
+            break;
+        }
+    }
     const KartState& k = karts[idx];
-    bool ok = snap_rx > 0 && mono;
-    std::printf("BOT_DONE slot=%d id=%u x=%.3f z=%.3f tick=%u snaps=%d mono=%s\n",
-                slot, k.id, k.x, k.z, snap_tick, snap_rx, ok ? "ok" : "NO");
+    bool ok = snap_rx > 0 && moved > 1.0;
+    std::printf("BOT_DONE slot=%d id=%u x=%.3f z=%.3f tick=%u snaps=%d karts=%d moved=%.2f maxSpeed=%.2f mono=%s drop_tx=%llu drop_rx=%llu\n",
+                slot, k.id, k.x, k.z, snap_tick, snap_rx, nk, moved, max_speed,
+                (mono && snap_rx > 0) ? "ok" : "NO", drop_tx, drop_rx);
     std::fflush(stdout);
     net_shutdown();
     return ok ? 0 : 3;

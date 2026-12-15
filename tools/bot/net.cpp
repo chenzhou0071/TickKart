@@ -85,6 +85,18 @@ bool TcpConn::recv_exact(void* buf, int len) {
     return true;
 }
 
+bool TcpConn::set_recv_timeout_ms(int ms) {
+    if (fd_ < 0) return false;
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+#else
+    timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+#endif
+    return ::setsockopt((sock_t)fd_, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv)) == 0;
+}
+
 void TcpConn::close() {
     if (fd_ >= 0) {
         close_sock((sock_t)fd_);

@@ -16,3 +16,10 @@ target_link_libraries(tickkart_bot PRIVATE simcore ikcp)
 if(WIN32)
     target_link_libraries(tickkart_bot PRIVATE ws2_32)
 endif()
+
+# Task 14 压测：N 房间 × M bot 单进程多线程（不需要 KCP）
+add_executable(tickkart_loadtest loadtest.cpp net.cpp)
+target_link_libraries(tickkart_loadtest PRIVATE simcore)
+if(WIN32)
+    target_link_libraries(tickkart_loadtest PRIVATE ws2_32)
+endif()
