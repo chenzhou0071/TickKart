@@ -32,6 +32,26 @@ local function read_frame(fd)
 	return body
 end
 
+local function try_resume(conn_id, fd, name, token)
+	if type(token) ~= "number" then
+		return nil
+	end
+	local th = math.tointeger(token)
+	if not th then
+		return nil
+	end
+	th = th & 0xFFFFFFFF
+	local ok, res = pcall(skynet.call, "udp_rt", "lua", "lookup_token", th)
+	if not ok or type(res) ~= "table" or not res.pid then
+		return nil
+	end
+	local rok, rret = pcall(skynet.call, res.pid, "lua", "resume", conn_id, fd, name, th)
+	if rok and type(rret) == "table" and rret.ok then
+		return res.pid, rret.session
+	end
+	return nil
+end
+
 local function handle(fd, addr)
 	gid = gid + 1
 	local conn_id = gid
@@ -49,11 +69,20 @@ local function handle(fd, addr)
 			break
 		end
 		if msg.type == "login" and not agent then
-			agent = skynet.newservice("agent")
-			local ret = skynet.call(agent, "lua", "login", conn_id, fd, msg.name, cfg.UDP_PORT)
-			ret.type = "session"
-			send_json(fd, ret)
-			skynet.error("GATE_SESSION", conn_id, msg.name, ret.player_id)
+			-- Task 14：login 带 token 时先尝试恢复暂离中的旧会话（保留房间座位）
+			local resumed_pid, session = try_resume(conn_id, fd, msg.name, msg.token)
+			if resumed_pid then
+				agent = resumed_pid
+				session.type = "session"
+				send_json(fd, session)
+				skynet.error("GATE_RESUME", conn_id, msg.name, resumed_pid)
+			else
+				agent = skynet.newservice("agent")
+				local ret = skynet.call(agent, "lua", "login", conn_id, fd, msg.name, cfg.UDP_PORT)
+				ret.type = "session"
+				send_json(fd, ret)
+				skynet.error("GATE_SESSION", conn_id, msg.name, ret.player_id)
+			end
 		elseif agent then
 			skynet.send(agent, "lua", "client_msg", msg)
 		else
@@ -63,9 +92,9 @@ local function handle(fd, addr)
 	end
 	skynet.error("GATE_CLOSE", conn_id)
 	if agent then
-		skynet.send(agent, "lua", "disconnect")
+		skynet.send(agent, "lua", "disconnect", conn_id)
 	end
-	socket.close(fd)
+	pcall(socket.close, fd)
 end
 
 skynet.start(function()
@@ -77,6 +106,9 @@ skynet.start(function()
 			if not ok then
 				skynet.error("GATE_SEND_FAIL", sfd, err)
 			end
+		elseif cmd == "close" then -- 服务端主动断连（重连超时 / 会话被新连接接管）
+			local sfd = ...
+			pcall(socket.close, sfd)
 		end
 	end)
 	local listen = socket.listen("0.0.0.0", cfg.TCP_PORT)

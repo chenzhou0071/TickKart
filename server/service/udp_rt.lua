@@ -13,7 +13,7 @@ local MAX_PKT = 512 -- 包长上限（规格 5.5）
 
 local udp_id
 local seq_out = 0
-local BIND = {} -- token_hash -> { addr, seq, player }
+local BIND = {} -- token_hash -> { addr, seq, player, last_seen, away }
 local TOKENS = {} -- token_hash -> player(agent 地址)，agent login 时注册
 local TOKEN_OF = {} -- player -> token_hash
 local PLAYER_ROOM = {} -- player -> room 地址，agent 进/离房时更新
@@ -23,6 +23,17 @@ local function bad_token(th)
 	bad_count = bad_count + 1
 	if bad_count == 1 or bad_count % 100 == 0 then
 		skynet.error("UDP_BAD_TOKEN", th, bad_count)
+	end
+end
+
+-- Task 14：记录 UDP 活跃时间；若之前已标记暂离，收到包即恢复（通知 agent "udp_back"）
+local function touch(b)
+	b.last_seen = skynet.now()
+	if b.away then
+		b.away = false
+		if b.player then
+			skynet.send(b.player, "lua", "udp_back")
+		end
 	end
 end
 
@@ -77,6 +88,7 @@ local function handler(data, from)
 			b.addr = from
 			b.seq = seq
 			b.player = TOKENS[th]
+			touch(b)
 			skynet.error("UDP_HELLO", th, addr_text(from), "player=" .. tostring(b.player))
 		elseif t == 1 then -- INPUT
 			local b = BIND[th]
@@ -88,6 +100,7 @@ local function handler(data, from)
 				return -- 序列号回退丢弃
 			end
 			b.seq = seq
+			touch(b)
 			local body = data:sub(18)
 			local count = body:byte(1)
 			if not count or #body < 1 + count * 8 then
@@ -119,6 +132,22 @@ skynet.start(function()
 	end, "0.0.0.0", cfg.UDP_PORT)
 	skynet.error("UDP_RT_LISTEN", cfg.UDP_PORT, udp_id)
 
+	-- Task 14：每秒扫描已绑定且在房玩家，UDP 无包 >= UDP_AWAY_S 则通知 agent 标记暂离
+	local function sweep()
+		local now = skynet.now()
+		local limit = cfg.UDP_AWAY_S * 100
+		for th, b in pairs(BIND) do
+			local player = b.player
+			if player and PLAYER_ROOM[player] and b.last_seen and not b.away and (now - b.last_seen) >= limit then
+				b.away = true
+				skynet.error("UDP_AWAY", th, "player=" .. tostring(player), "idle=" .. tostring(now - b.last_seen))
+				skynet.send(player, "lua", "udp_away")
+			end
+		end
+		skynet.timeout(100, sweep)
+	end
+	skynet.timeout(100, sweep)
+
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "register_token" then
 			local th, player = ...
@@ -127,7 +156,25 @@ skynet.start(function()
 			local b = BIND[th]
 			if b then
 				b.player = player
+				b.last_seen = skynet.now()
 			end
+		elseif cmd == "unregister_token" then
+			-- Task 14：会话超时/销毁时清理 token 映射与 UDP 绑定
+			local th, player = ...
+			if TOKENS[th] == player then
+				TOKENS[th] = nil
+			end
+			if TOKEN_OF[player] == th then
+				TOKEN_OF[player] = nil
+			end
+			PLAYER_ROOM[player] = nil
+			local b = BIND[th]
+			if b and (b.player == player or b.player == nil) then
+				BIND[th] = nil
+			end
+		elseif cmd == "lookup_token" then
+			local th = ...
+			skynet.ret(skynet.pack({ pid = TOKENS[th] }))
 		elseif cmd == "set_room" then
 			local player, room = ...
 			PLAYER_ROOM[player] = room or nil

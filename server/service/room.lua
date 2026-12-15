@@ -17,6 +17,7 @@ local ARENA_HALF_X, ARENA_HALF_Z = 60, 60
 local karts = {} -- 1..n：{ id(=slot), x, y, z, yaw, speed, last_input_tick }
 local slot_input = {} -- 1..n：归一化后的最新输入 { steer, throttle, brake, buttons, tick }
 local slot_of = {} -- pid -> 槽位下标 1..n
+local spectator = {} -- pid -> true：赛中暂离/重连者，仅观战（输入忽略直到本局结束）
 local tick_count = 0
 local TICK_INTERVALS = { 3, 3, 4 } -- 单位 1/100s，平均 3.33 → 30Hz
 local tick_idx = 1
@@ -24,7 +25,7 @@ local tick_idx = 1
 local function member_view()
 	local arr = {}
 	for i, m in ipairs(members) do
-		arr[i] = { id = m.pid, name = m.name, ready = m.ready }
+		arr[i] = { id = m.pid, name = m.name, ready = m.ready, offline = m.offline == true }
 	end
 	return arr
 end
@@ -50,7 +51,7 @@ local function all_ready()
 		return false
 	end
 	for _, m in ipairs(members) do
-		if not m.ready then
+		if not m.ready or m.offline then
 			return false
 		end
 	end
@@ -97,6 +98,10 @@ local function on_inputs(pid, body)
 	local s = slot_of[pid]
 	if not s then
 		return -- 非本局参赛者/尚未开赛/已离场
+	end
+	local m = index[pid]
+	if not m or m.offline or spectator[pid] then
+		return -- 暂离或观战：输入忽略（车位保持静止/由服务端控制）
 	end
 	local count = body:byte(1)
 	if not count or count == 0 or #body < 1 + count * 8 then
@@ -195,7 +200,7 @@ local function on_enter(pid, name, token)
 	if #members >= cfg.MAX_PLAYERS_PER_ROOM then
 		return { ok = false, code = "ROOM_FULL" }
 	end
-	local m = { pid = pid, name = name, token = token, ready = false }
+	local m = { pid = pid, name = name, token = token, ready = false, offline = false }
 	members[#members + 1] = m
 	index[pid] = m
 	if state == "Countdown" then
@@ -206,9 +211,56 @@ local function on_enter(pid, name, token)
 	return { ok = true, room_id = skynet.self(), members = member_view() }
 end
 
+-- Task 14：暂离（TCP 断/UDP 5s 无包）——保留座位与槽位，取消准备；赛中将其输入清零并转观战
+local function on_offline(pid)
+	local m = index[pid]
+	if not m or m.offline then
+		return
+	end
+	m.offline = true
+	m.ready = false
+	skynet.error("ROOM_OFFLINE", key, pid, state)
+	if state == "Countdown" then
+		cancel_countdown()
+	end
+	if state == "Racing" then
+		local s = slot_of[pid]
+		if s then
+			spectator[pid] = true
+			slot_input[s] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 } -- 车位静止
+		end
+	end
+	broadcast_room_state()
+end
+
+local function on_online(pid)
+	local m = index[pid]
+	if not m or not m.offline then
+		return
+	end
+	m.offline = false
+	skynet.error("ROOM_ONLINE", key, pid, state)
+	broadcast_room_state()
+end
+
 local function on_ready(pid, value)
 	local m = index[pid]
 	if not m then
+		return
+	end
+	if state == "Racing" then
+		-- 赛中重连：以观战身份同步画面（slot 用于认车；输入被忽略直到本局结束，S1 无结算）
+		if value then
+			spectator[pid] = true
+			local s = slot_of[pid]
+			skynet.send(pid, "lua", "push", {
+				type = "race_start",
+				track = RACE_TRACK,
+				slot = (s and (s - 1)) or -1,
+				spectator = true,
+			})
+			skynet.error("ROOM_SPECTATE", key, pid)
+		end
 		return
 	end
 	m.ready = value and true or false
@@ -223,6 +275,7 @@ local function on_leave(pid)
 	if not remove_member(pid) then
 		return
 	end
+	spectator[pid] = nil
 	if state == "Racing" then
 		local s = slot_of[pid]
 		if s then
@@ -258,6 +311,15 @@ skynet.start(function()
 		elseif cmd == "inputs" then
 			local pid, body = ...
 			on_inputs(pid, body)
+		elseif cmd == "info" then
+			-- 重连恢复后 agent 重新 join_room 时取当前房间成员/状态
+			skynet.ret(skynet.pack({ room_id = skynet.self(), state = state, members = member_view() }))
+		elseif cmd == "offline" then
+			local pid = ...
+			on_offline(pid)
+		elseif cmd == "online" then
+			local pid = ...
+			on_online(pid)
 		end
 	end)
 end)

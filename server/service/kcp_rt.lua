@@ -61,6 +61,16 @@ skynet.start(function()
 			if s then
 				s.player = player
 			end
+		elseif cmd == "unregister_token" then
+			-- Task 14：会话超时/销毁时清理 token -> agent 与 KCP 会话（防止旧 token 复活）
+			local th, player = ...
+			if TOKENS[th] == player then
+				TOKENS[th] = nil
+			end
+			local s = SESS[th]
+			if s and s.player == player then
+				SESS[th] = nil
+			end
 		elseif cmd == "feed" then
 			local th, bytes = ...
 			local s = SESS[th]

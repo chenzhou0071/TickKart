@@ -6,5 +6,6 @@ return {
 	TICK_HZ = 30,
 	TICK_DT = 1 / 30,
 	RECONNECT_GRACE_S = 60,
+	UDP_AWAY_S = 5, -- UDP 无包多久标记暂离（规格 5.1/5.5）
 	SNAPSHOT_HZ = 30,
 }

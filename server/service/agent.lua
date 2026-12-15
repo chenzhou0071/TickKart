@@ -1,10 +1,16 @@
 -- 每个 TCP 连接一个 agent 服务实例：玩家会话。
 -- 职责：登录发 token；把客户端消息转给房间；把房间推送转回 tcp_gate 写回连接。
 -- Task 9 起 UDP 绑定也通过本实例（token_hash -> pid）。
+-- Task 14：TCP 断 / UDP 5s 无包 → 标记暂离并保留座位 RECONNECT_GRACE_S(60s)；
+--          期间凭 token 重连（tcp_gate login 带 token → resume）恢复会话与座位；超时退房并注销 token。
 local skynet = require "skynet"
 local json = require "json"
+local cfg = require "config"
 
-local conn_id, fd, name_, token, room
+local conn_id, fd, name_, token, room, room_key
+local offline = false
+local grace_gen = 0 -- 暂离代号：恢复/再次暂离时 +1，旧 60s 定时器作废
+local exiting = false
 
 local function push(msg)
 	if not fd then
@@ -18,24 +24,82 @@ local function push(msg)
 	end
 end
 
+local function unregister_tokens()
+	if token then
+		skynet.send("udp_rt", "lua", "unregister_token", token, skynet.self())
+		skynet.send("kcp_rt", "lua", "unregister_token", token, skynet.self())
+	end
+end
+
 local function leave_room()
 	if room then
 		skynet.send(room, "lua", "leave", skynet.self())
 		skynet.send("udp_rt", "lua", "set_room", skynet.self(), false)
 		room = nil
+		room_key = nil
+	end
+end
+
+-- 标记暂离：通知房间保留座位（offline），启动 60s 重连窗口；超时退房并销毁会话
+local function mark_offline(reason)
+	if offline or exiting then
+		return
+	end
+	offline = true
+	grace_gen = grace_gen + 1
+	local gen = grace_gen
+	skynet.error("AGENT_OFFLINE", name_, reason, cfg.RECONNECT_GRACE_S)
+	if room then
+		skynet.send(room, "lua", "offline", skynet.self())
+	end
+	skynet.timeout(cfg.RECONNECT_GRACE_S * 100, function()
+		if exiting or grace_gen ~= gen or not offline then
+			return
+		end
+		exiting = true
+		skynet.error("AGENT_RECONNECT_TIMEOUT", name_, room)
+		if fd then
+			-- UDP 暂离但 TCP 仍在（或客户端未主动断）：服务端关闭连接触发对端重连
+			skynet.send("tcp_gate", "lua", "close", fd)
+			conn_id, fd = nil, nil
+		end
+		leave_room()
+		unregister_tokens()
+		skynet.exit()
+	end)
+end
+
+-- 结束暂离（UDP 恢复等；TCP resume 走 "resume" 分支自行处理 fd/conn_id）
+local function mark_online(reason)
+	if not offline then
+		return
+	end
+	offline = false
+	grace_gen = grace_gen + 1
+	skynet.error("AGENT_ONLINE", name_, reason)
+	if room then
+		skynet.send(room, "lua", "online", skynet.self())
 	end
 end
 
 local function handle_client_msg(msg)
 	local t = msg.type
 	if t == "join_room" then
+		local key = msg.key or ""
 		if room then
-			push({ type = "error", code = "ALREADY_IN_ROOM" })
+			if room_key ~= key then
+				push({ type = "error", code = "ALREADY_IN_ROOM" })
+				return
+			end
+			-- 重连恢复后客户端会重新 join_room：座位仍在，返回当前成员表
+			local ret = skynet.call(room, "lua", "info")
+			push({ type = "room_joined", room_id = ret.room_id, members = ret.members, state = ret.state })
 			return
 		end
-		local ret = skynet.call("room_mgr", "lua", "join", msg.key or "", skynet.self(), name_, token)
+		local ret = skynet.call("room_mgr", "lua", "join", key, skynet.self(), name_, token)
 		if ret.ok then
 			room = ret.room_id
+			room_key = key
 			skynet.send("udp_rt", "lua", "set_room", skynet.self(), room)
 			skynet.error("AGENT_JOIN", conn_id, name_, room)
 			push({ type = "room_joined", room_id = ret.room_id, members = ret.members })
@@ -56,33 +120,79 @@ local function handle_client_msg(msg)
 end
 
 skynet.start(function()
-	-- 每个 agent 是独立 Lua VM，默认随机种子下首个 math.random 相同（同秒登录会撞 token）
-	-- 用时间与自身地址混合重置，保证 token 不重复
-	math.randomseed(os.time() ~ skynet.self())
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "login" then
 			local gid, gfd, name, udp_port = ...
 			conn_id, fd, name_ = gid, gfd, name
+			-- 每个 agent 是独立 Lua VM，默认随机种子下首个 math.random 相同；单参数随机种子用
+			-- (时间 ~ 地址) 仍可能与稍后启动的 agent 撞同一 seed（实测连续两批 agent 3/8 token 重复
+			-- → udp_rt TOKEN_OF/BIND 串扰，旧房快照发到新房玩家）。改用双参数 seed（时间, 地址/连接混合）。
+			math.randomseed(os.time(), skynet.self() * 131 + gid)
 			token = math.random(1, 2 ^ 31 - 1)
 			local pid = skynet.self()
 			skynet.send("udp_rt", "lua", "register_token", token, pid)
 			skynet.send("kcp_rt", "lua", "register_token", token, pid)
 			skynet.error("AGENT_LOGIN", conn_id, name_, pid)
 			skynet.ret(skynet.pack({ player_id = pid, token = token, udp_port = udp_port }))
+		elseif cmd == "resume" then
+			-- 凭 token 重连：绑定新 TCP 连接，取消暂离/60s 定时器；房间座位保持不动
+			local gid, gfd, name, th = ...
+			if exiting or not token or token ~= th then
+				skynet.ret(skynet.pack({ ok = false }))
+				return
+			end
+			if fd then
+				skynet.send("tcp_gate", "lua", "close", fd) -- 旧连接若还在：关闭；旧连接的 disconnect 因 conn_id 不匹配被忽略
+			end
+			conn_id, fd = gid, gfd
+			if name and name ~= "" then
+				name_ = name
+			end
+			local was_offline = offline
+			offline = false
+			grace_gen = grace_gen + 1
+			if was_offline then
+				skynet.error("AGENT_RESUME", conn_id, name_, room)
+				if room then
+					skynet.send(room, "lua", "online", skynet.self())
+				end
+			else
+				skynet.error("AGENT_REBIND", conn_id, name_)
+			end
+			skynet.ret(skynet.pack({
+				ok = true,
+				session = {
+					type = "session",
+					player_id = skynet.self(),
+					token = token,
+					udp_port = cfg.UDP_PORT,
+					resumed = true,
+				},
+			}))
 		elseif cmd == "push" then
-			local msg = ...
-			push(msg)
+			push((...))
 		elseif cmd == "client_msg" then
-			local msg = ...
-			handle_client_msg(msg)
+			handle_client_msg((...))
 		elseif cmd == "kcp_msg" then
 			-- S1 可靠通道回环测试（Task 11）：原字节反转回发（PING→PONG）；S2 起由比赛事件逻辑处理
 			local body = ...
 			skynet.send("kcp_rt", "lua", "send", token, body:reverse())
 		elseif cmd == "disconnect" then
-			skynet.error("AGENT_DISCONNECT", conn_id, name_)
-			leave_room()
-			skynet.exit()
+			local gid = ...
+			if gid ~= conn_id then
+				return -- 旧连接关闭（已被 resume 接管或会话已退出）
+			end
+			conn_id, fd = nil, nil
+			skynet.error("AGENT_TCP_CLOSED", name_)
+			mark_offline("tcp")
+		elseif cmd == "udp_away" then
+			if fd then
+				mark_offline("udp")
+			end
+		elseif cmd == "udp_back" then
+			if fd and offline then
+				mark_online("udp")
+			end
 		end
 	end)
 end)
