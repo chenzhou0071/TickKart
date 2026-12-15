@@ -85,6 +85,23 @@ bool TcpConn::recv_exact(void* buf, int len) {
     return true;
 }
 
+bool TcpConn::readable(int timeout_ms) {
+    if (fd_ < 0) return false;
+    sock_t s = (sock_t)fd_;
+    fd_set rs;
+    FD_ZERO(&rs);
+    FD_SET(s, &rs);
+    timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+#ifdef _WIN32
+    int r = ::select(0, &rs, nullptr, nullptr, &tv);
+#else
+    int r = ::select(s + 1, &rs, nullptr, nullptr, &tv);
+#endif
+    return r > 0;
+}
+
 bool TcpConn::set_recv_timeout_ms(int ms) {
     if (fd_ < 0) return false;
 #ifdef _WIN32

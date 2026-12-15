@@ -1,0 +1,12 @@
+[Unit]
+Description=TickKart game server
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/tickkart/server
+ExecStart=/opt/tickkart/server/skynet/skynet etc/config
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

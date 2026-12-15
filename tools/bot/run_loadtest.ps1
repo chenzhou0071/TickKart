@@ -3,6 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\bot\run_loadtest.ps1
 # 可选参数：-Rooms 10 -BotsPerRoom 4 -Seconds 600 -HostAddr <WSL IP> -UdpHost <WSL IP>
 #           -TcpPort 9001 -ProgressSec 10 -SampleSec 15 -OutDir runtime-data\logs -Tag t14_loadtest
+#           -Distro Ubuntu -WslUser <wsl-user>（默认用该发行版默认用户）
 # 前置：WSL 内 skynet 服务端已启动；tools\bot\build\tickkart_loadtest.exe 已构建。
 param(
     [int]$Rooms = 10,
@@ -17,7 +18,7 @@ param(
     [string]$Tag = "t14_loadtest",
     [string]$LoadtestExe = "tools\bot\build\tickkart_loadtest.exe",
     [string]$Distro = "Ubuntu",
-    [string]$WslUser = "chenzhou"
+    [string]$WslUser = ""
 )
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -31,7 +32,10 @@ function Invoke-WslBash([string]$Script) {
     $oldEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"   # PS5.1 下 wsl 的 stderr 警告会变成终止错误，这里局部降级并丢弃 stderr
     try {
-        $out = & wsl -d $Distro -u $WslUser bash -lc "echo $b64 | base64 -d | bash" 2>$null
+        $wslArgs = @("-d", $Distro)
+        if ($WslUser) { $wslArgs += @("-u", $WslUser) }
+        $wslArgs += @("bash", "-lc", "echo $b64 | base64 -d | bash")
+        $out = & wsl @wslArgs 2>$null
     } finally {
         $ErrorActionPreference = $oldEap
     }

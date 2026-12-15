@@ -2,11 +2,14 @@
 
 帧格式：u32 BE 长度 + JSON body。
 """
+import os
 import socket
 import json
 import struct
 
-s = socket.create_connection(("127.0.0.1", 9001), timeout=3)
+HOST = os.environ.get("TCP_HOST") or os.environ.get("HOST") or "127.0.0.1"
+PORT = int(os.environ.get("TCP_PORT", "9001"))
+s = socket.create_connection((HOST, PORT), timeout=3)
 
 
 def send(obj):

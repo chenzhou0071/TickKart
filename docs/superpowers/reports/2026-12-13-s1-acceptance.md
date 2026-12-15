@@ -1,8 +1,8 @@
 # TickKart S1 联机底座验收报告
 
-- 日期：2026-12-15
-- 对照：`docs/superpowers/specs/2026-12-13-tickkart-server-design.md` §5.7（S1 DoD 六条）、`docs/superpowers/plans/2026-12-13-tickkart-s1-networking.md` Task 14
-- 结论：**DoD ①–⑤ 全部通过；⑥ 公网部署按计划留待 Task 15（需服务器地址/登录方式）**
+- 日期：2026-12-15（含 TCP 控制面心跳补充复验见 §8、Task 15 公网部署验收见 §9）
+- 对照：`docs/superpowers/specs/2026-12-13-tickkart-server-design.md` §5.7（S1 DoD 六条）、`docs/superpowers/plans/2026-12-13-tickkart-s1-networking.md` Task 14 / Task 15
+- 结论：**DoD ①–⑥ 全部通过**
 - 原始日志：`runtime-data/logs/`（运行时数据不入库，日志文件名见 §7）
 
 ## 1. 结论汇总
@@ -14,17 +14,18 @@
 | ③ | 断线 60s 内重连回房成功，超时被移出 | 通过 | Unity 赛中重连同 pid/token、spectator=true；恢复 0.005s、超时 59.99s 移出；`t14_dod3u_*.log`、`t14_dod_all.log` |
 | ④ | 不同 key 房间完全隔离，第 5 人 ROOM_FULL | 通过 | 两房 room_id 82/83 成员/快照互不交叉；第 5 人 `ROOM_FULL`；`t14_dod_all.log` |
 | ⑤ | 10 房 × 4 bot 压测 10 分钟，单核 CPU 与带宽无异常增长 | 通过 | 40/40 完成、errors=0、missed_ticks=0；CPU 平均 6.6%（峰值 10%）、RSS 23.0MB 恒定、~1.72Mbps 平稳、30Hz/bot |
-| ⑥ | 公网服务器（Linux systemd）部署成功，外网可连 | 待 Task 15 | 未执行（依赖用户提供服务器） |
+| ⑥ | 公网服务器（Linux systemd）部署成功，外网可连 | 通过 | 公网 Ubuntu 26.04 `systemd` 服务 `tickkart.service` active（`/opt/tickkart/server`）；外网 `TCP_LOGIN_OK` / `ROOM_FLOW_OK` / `UDP_MOVE_OK`；`t15_public_*.log`、详见 §9 |
 
 ## 2. 环境与构建
 
 | 项 | 值 |
 |---|---|
 | 宿主机 | Windows 11（25H2），PowerShell 5.1 |
-| 服务端 | WSL2 Ubuntu（`chenzhou`），skynet + Lua 5.5.1，WSL IP `172.17.151.26`；压测期间 skynet pid=1155 |
+| 服务端 | WSL2 Ubuntu（用户 `<wsl-user>`），skynet + Lua 5.5.1，WSL IP `<wsl-ip>`；压测期间 skynet pid=1155，心跳复验期间 skynet pid=460 |
+| 公网服务器 | 腾讯云 Linux Ubuntu 26.04 LTS x86_64（具体地址、账号与 SSH 凭据不写入文档；2 vCPU / 1.9GB）；`/opt/tickkart/server`，systemd 单元 `tickkart.service`（enabled/active），skynet 监听 `0.0.0.0:9001`（TCP）与 `0.0.0.0:9002`（UDP）；轻量防火墙已放行 9001/TCP、9002/UDP |
 | 端口 | TCP 9001（控制面）/ UDP 9002（实时面） |
 | Unity | 6000.3.21f1；EditMode 单测 13/13 passed（9 协议 + 4 SnapshotBuffer） |
-| Windows64 包 | `runtime-data/build/TickKart.exe`（667,136 B，2026-12-15 20:56:16 clean build） |
+| Windows64 包 | `runtime-data/build/TickKart.exe`（667,136 B，2026-12-15 21:37:58 心跳适配后 clean build；初版 20:56:16） |
 | Bot 工具 | CMake + Ninja 构建 `tools/bot/build/tickkart_bot.exe`、`tickkart_loadtest.exe`（均在 Task 14 之前/期间构建通过） |
 
 ## 3. DoD 逐条证据
@@ -116,13 +117,27 @@ LOADTEST_SUMMARY samples=41 cpu_avg=6.6% cpu_max=10.0% res_max_kb=23552 res_max_
 | 495.9 | 590865 | 1201.2 | 1.716 |
 | 596.7 | 711852 | 1201.2 | 1.718 |
 
-- 服务端日志（`t14_server.log`）：本次服务端生命周期共 74 个不同 player 的 `UDP_HELLO`，**74/74 token 唯一**（76 行中 2 行为重连玩家同 token 重复 HELLO：Unity pid=63、dod 脚本 pid=94），无 `BAD/FAIL` 类告警；压测 40 bot 的 HELLO 全部来自 `172.17.144.1:564xx` 且 token 互不相同。
+- 服务端日志（`t14_server.log`）：本次服务端生命周期共 74 个不同 player 的 `UDP_HELLO`，**74/74 token 唯一**（76 行中 2 行为重连玩家同 token 重复 HELLO：Unity pid=63、dod 脚本 pid=94），无 `BAD/FAIL` 类告警；压测 40 bot 的 HELLO 全部来自 `<host-veth-ip>:564xx` 且 token 互不相同。
 
 结论：10 房 × 4 bot × 10 分钟负载下，单核 CPU 平均 6.6%、内存恒定 23MB、带宽稳定 1.72Mbps（与 30Hz×40 客户端理论值吻合），无异常增长。
 
-### DoD ⑥ 公网部署 —— 待 Task 15
+### DoD ⑥ 公网部署（Linux systemd，外网可连）—— 通过
 
-未执行：规格要求 Linux systemd 部署且外网可连，需用户提供服务器地址与登录方式后在 Task 15 完成并回填勾选。
+- 服务器：腾讯云 Ubuntu 26.04 LTS x86_64（SSH 密钥登录、免密 sudo；具体 IP/账号/密钥名不写入文档），部署目录 `/opt/tickkart/server`，systemd 单元 `/etc/systemd/system/tickkart.service`（`WorkingDirectory=/opt/tickkart/server`、`ExecStart=/opt/tickkart/server/skynet/skynet etc/config`、`Restart=always`）。
+- 部署：WSL 内执行 `SSH_KEY=~/.ssh/<key> bash server/deploy/deploy.sh <user>@<host>`：`build.sh` 构建 skynet + luaclib 并打包 `runtime-data/deploy/tickkart-server.tar.gz`（4.4MB）→ scp → 远端解压 → `systemctl daemon-reload/enable/restart`；部署脚本自检 `systemctl is-active` 输出 `[deploy] systemd: active`，`ss -lntup` 显示 `0.0.0.0:9001`（TCP）、`0.0.0.0:9002`（UDP）由 skynet 监听。
+- 服务启动日志（`journalctl -u tickkart`）：`TICKKART_BOOT_OK`、`TEST_BOOTSTRAP_OK`、`CORE_STEP_OK`、`ROOM_MGR_READY`、`KCP_RT_READY`、`UDP_RT_LISTEN 9002 1`、`GATE_LISTEN 9001`。
+- 放行：腾讯云轻量应用服务器防火墙添加规则 TCP 9001 / UDP 9002（来源全部 IPv4/IPv6，允许）后，从外网（本机 Windows）执行冒烟脚本：
+
+```
+TCP_LOGIN_OK {'token': 1292043765, 'player_id': 15, 'type': 'session', 'udp_port': 9002}
+ROOM_FLOW_OK {'dt': 2.93, 'members': 2, 'track': 'track01', 'cancel': True}
+RACE_START {'track': 'track01', 'type': 'race_start', 'slot': 0}
+HELLO_SNAPSHOT {'dt': 0.031, 'tick': 1, 'z': 0.0}
+UDP_MOVE_OK {'z0': 0.0, 'z1': 25.03, 'frames': 60, 'tick0': 1, 'tick1': 66}
+```
+
+- 服务端 journal 对应记录：`GATE_CONN 5 <client-ip>:12010` → `AGENT_LOGIN`/`GATE_SESSION` → `ROOM_CREATE k1`/`ROOM_ENTRY` → `ROOM_RACE_START k1 2` → `UDP_HELLO 1776664744 <client-ip>:11892 player=20`（UDP 双向可达，HELLO→首帧快照 31ms，2s 满油 INPUT 后 z 0→25.03m；留档 `t15_public_server.log` 已脱敏）。
+- 说明：放行前外网 `9001` 超时而 `80` 可连（服务端本机 `LOCAL_LOGIN` 正常），确认是云侧防火墙；规则保存后外网 TCP/UDP 均通，服务保持运行（enabled + active）。
 
 ## 4. 本任务发现并修复的缺陷
 
@@ -142,12 +157,21 @@ LOADTEST_SUMMARY samples=41 cpu_avg=6.6% cpu_max=10.0% res_max_kb=23552 res_max_
 | `tools/bot/run_loadtest.ps1`（新建） | 压测编排：自动探测 WSL IP 与 skynet pid；启动 loadtest 并按 `SampleSec` 采 WSL `top -b -n 2 -d 1 -p <pid>`（%CPU/RES）与 `ss -s`（TCP estab/UDP/Total）写入 CSV；收集 stdout/stderr 落 `.log/.err.log`，输出 `LOADTEST_SUMMARY` 与 `LOADTEST_DONE`；`-Rooms/-BotsPerRoom/-Seconds/-TcpPort/-HostAddr/-UdpHost/-ProgressSec/-SampleSec/-OutDir/-Tag` 可调 |
 | `tools/bot/main.cpp` | 单 bot 客户端支持 `--steer`（autopilot 转向）、普通模式弱网 `--delay/--loss`（作用于 INPUT/SNAPSHOT，固定种子可复现）；`BOT_DONE` 输出含 karts/mono/drop_tx/drop_rx |
 | `tools/bot/README.md` | 补充弱网/--steer/退出码说明与“压测（Task 14）”章节（脚本参数、直接跑 loadtest、输出字段、CSV 列） |
-| `tools/smoke/dod_s1.py`（新建） | DoD③④ 服务端自动化：`room`（隔离+ROOM_FULL）/`reconnect`（UDP 5s 暂离恢复、60s 宽限内重连观战、超时移出+token 失效）/`all` |
-| `server/service/agent.lua` | 修复 token 随机种子碰撞（见 §4） |
+| `tools/smoke/dod_s1.py`（新建） | DoD③④ 服务端自动化：`room`（隔离+ROOM_FULL）/`reconnect`（UDP 5s 暂离恢复、60s 宽限内重连观战、超时移出+token 失效）/`all`；补充（§8）：`Client.pump` 自动回 pong、`heartbeat` 模式 |
+| `server/service/agent.lua` | 修复 token 随机种子碰撞（见 §4）；新增 TCP 控制面心跳（见 §8） |
+| `server/service/config.lua` | 补充（§8）：新增 `TCP_PING_INTERVAL_S=5`、`TCP_PONG_TIMEOUT_S=15` |
+| `TickKart/Assets/Scripts/Game/NetworkRunner.cs` | 补充（§8）：收到 `ping` 立即回 `pong`（t 回显），`[TK_DONE]` 增 `pings=` |
+| `tools/bot/net.h`、`net.cpp` | 补充（§8）：`TcpConn::readable(timeout_ms)`（select 可读检查） |
+| `tools/bot/main.cpp`、`loadtest.cpp` | 补充（§8）：`tcp_wait_type`/`tcp_service` 遇 ping 回 pong（kcp-test 用后台线程）；`BOT_DONE` 增 `pings=/tcp=`，`LOADTEST_DONE` 增 `pings_rx=`，TCP 断开判失败 |
+| `tools/smoke/room_flow.py`、`udp_move.py` | 补充（§8）：`recv_until` 与 room_flow 取消倒计时读取循环遇 ping 回 pong |
+| `server/deploy/build.sh`（新建） | Task 15：WSL/Linux 构建 skynet（`make -C skynet linux`）+ luaclib（cmake `tickkart_core.so`/`lua_kcp.so`），打包运行所需文件到 `runtime-data/deploy/tickkart-server.tar.gz`（不入库） |
+| `server/deploy/deploy.sh`（新建） | Task 15：`deploy.sh <user>@<host>` 一键构建 → scp → 解压 `/opt/tickkart/server` → 安装 systemd `tickkart.service` → daemon-reload/enable/restart → 自检 active 与 9001/9002 监听；支持 `SSH_KEY`/`SSH_PORT`/`SKIP_BUILD`/`REMOTE_ROOT`/`TICKKART_DEPLOY_OUT` |
+| `server/deploy/tickkart.service`（新建） | Task 15：systemd 单元（`WorkingDirectory=/opt/tickkart/server`、`ExecStart=.../skynet/skynet etc/config`、`Restart=always`、`RestartSec=2`） |
+| `README.md`、`server/README.md`（新建） | Task 15：架构图、目录说明、构建/本地启动/冒烟/压测/Unity CLI 命令、端口与配置表、公网一键部署与运维、S1 已知限制 |
+| `tools/smoke/{tcp_login,room_flow,udp_move,dod_s1}.py` | 补充（§9）：支持 `HOST`/`TCP_HOST`/`UDP_HOST`/`TCP_PORT`/`UDP_PORT` 环境变量指定目标（默认 `127.0.0.1`），可在公网执行冒烟 |
 
 ## 6. 已知缺口与说明
 
-- S1 服务端未实现 TCP ping/pong 心跳（规格 §5.5 的 15s 无 pong 断开）：当前断线检测依赖 TCP close 或 UDP 5s 无包暂离；60s 宽限保留座位、token 重连、超时移出已实现。
 - 赛中重连后进入观战（`race_start.spectator=true`，输入被忽略、`last_input_tick` 不更新），不恢复驾驶；这是 S1 设计行为。
 - Racing 无结算/回房，倒计时 3s 后持续比赛；动力/碰撞为 S1 占位物理（直线+转向+边界）。
 - Unity 侧仅 EditMode 单测（13/13），无 PlayMode 自动化；双端/混合房/重连验收由打包 exe 的 CLI 自动跑完成（autopilot）。
@@ -158,7 +182,7 @@ LOADTEST_SUMMARY samples=41 cpu_avg=6.6% cpu_max=10.0% res_max_kb=23552 res_max_
 
 ```powershell
 # 服务端（WSL）
-wsl -d Ubuntu -u chenzhou bash -lc "cd /mnt/e/pro/TickKart/server && ./skynet/skynet etc/config"
+wsl -d Ubuntu -u <wsl-user> bash -lc "cd /mnt/e/pro/TickKart/server && ./skynet/skynet etc/config"
 
 # 构建 bot/压测工具
 cmake --build E:\pro\TickKart\tools\bot\build
@@ -166,12 +190,20 @@ cmake --build E:\pro\TickKart\tools\bot\build
 # 10 房 × 4 bot × 10 分钟压测（含 top/ss 采样）
 powershell -ExecutionPolicy Bypass -File tools\bot\run_loadtest.ps1
 
-# DoD③④ 服务端自动化
-wsl -d Ubuntu -u chenzhou bash -lc "cd /mnt/e/pro/TickKart && python3 tools/smoke/dod_s1.py all"
-wsl -d Ubuntu -u chenzhou bash -lc "cd /mnt/e/pro/TickKart && HOST=127.0.0.1 python3 tools/smoke/tcp_login.py && python3 tools/smoke/room_flow.py && python3 tools/smoke/udp_move.py"
+# DoD③④ 服务端自动化（含心跳专项）
+wsl -d Ubuntu -u <wsl-user> bash -lc "cd /mnt/e/pro/TickKart && python3 tools/smoke/dod_s1.py all"
+wsl -d Ubuntu -u <wsl-user> bash -lc "cd /mnt/e/pro/TickKart && python3 tools/smoke/dod_s1.py heartbeat"
+wsl -d Ubuntu -u <wsl-user> bash -lc "cd /mnt/e/pro/TickKart && HOST=127.0.0.1 python3 tools/smoke/tcp_login.py && python3 tools/smoke/room_flow.py && python3 tools/smoke/udp_move.py"
+
+# 心跳短压测（10 房 × 4 bot × 60s；需先启动 WSL 服务端）
+tools\bot\build\tickkart_loadtest.exe --host <wsl-ip> --udp-host <wsl-ip> --rooms 10 --bots-per-room 4 --seconds 60 --progress 10
 
 # Unity 打包版客户端（DoD①②③，示例）
-runtime-data\build\TickKart.exe --tk-tcp-host 172.17.151.26 --tk-udp-host 172.17.151.26 --tk-room <key> --tk-name A --tk-auto --tk-ready --tk-delay 100 --tk-loss 2 --tk-autopilot --tk-steer 0.45 --tk-seconds 26 --tk-log runtime-data\logs\A.log
+runtime-data\build\TickKart.exe --tk-tcp-host <wsl-ip> --tk-udp-host <wsl-ip> --tk-room <key> --tk-name A --tk-auto --tk-ready --tk-delay 100 --tk-loss 2 --tk-autopilot --tk-steer 0.45 --tk-seconds 26 --tk-log runtime-data\logs\A.log
+
+# Task 15 公网部署（WSL，仓库根目录）与公网冒烟（Windows，HOST=公网 IP）
+SSH_KEY=~/.ssh/<key> bash server/deploy/deploy.sh <user>@<host>
+$env:HOST="<公网IP>"; $env:UDP_HOST="<公网IP>"; python tools/smoke/tcp_login.py; python tools/smoke/room_flow.py; python tools/smoke/udp_move.py
 ```
 
 | 日志文件（`runtime-data/logs/`） | 内容 |
@@ -183,5 +215,65 @@ runtime-data\build\TickKart.exe --tk-tcp-host 172.17.151.26 --tk-udp-host 172.17
 | `t14_smoke_regression.log` | tcp_login / room_flow / udp_move 回归 |
 | `t14_loadtest.log` / `t14_loadtest.samples.csv` / `t14_loadtest_runner.log` / `t14_loadtest.err.log` | DoD⑤ 10 分钟压测客户端输出、服务端采样、runner 记录 |
 | `t14_server.log` | 验收期间服务端日志（token 唯一性/UDP_HELLO/重连事件） |
+| `t15_server.log` | 心跳复验期间服务端日志（AGENT_PONG_TIMEOUT/AGENT_OFFLINE/登录与恢复事件） |
+| `t15_dod_all.log` | 心跳复验 `dod_s1.py all` 全量输出（room/udp away/grace resume/timeout removal/heartbeat） |
+| `t15_smoke_regression.log` | 心跳复验 tcp_login / room_flow / udp_move 回归 |
+| `t15_bot_A.log` / `t15_bot_B.log` | 单 bot 常规模式 2 bot 同房 22s（pings=5 tcp=ok） |
+| `t15_kcp_hb.log` / `t15_kcp_hb2.log` | `--kcp-test` 短/长时场景（长时 45s 验证后台线程回 ping，pings=9 tcp=ok） |
+| `t15_loadtest_hb.log` / `t15_loadtest_hb.err.log` | 心跳短压测 10 房 × 4 bot × 60s（pings_rx=480） |
+| `t15_dod1_A.log` / `t15_dod1_B.log` | 重打包后双 Unity 弱网 26s（pings=5 reconnects=0 warn=0） |
+| `t15_public_tcp_login.log` | Task 15 公网部署后从外网复跑 `tcp_login.py` 的输出（HOST=公网 IP） |
+| `t15_public_server.log` | 公网服务器 `journalctl -u tickkart` 全量快照（含启动日志、外网 smoke 的 GATE_CONN/AGENT_LOGIN/UDP_HELLO/ROOM_RACE_START） |
 
-> 备注：Task 14 计划 Step 3 中的 `git commit` 按约定未执行（仅当用户明确指示时提交），相关改动暂留工作区待用户确认。
+## 8. 补充：TCP 控制面心跳（规格 §5.3 / §5.5，2026-12-15）
+
+**实现**
+
+- 服务端 `server/service/config.lua`：`TCP_PING_INTERVAL_S = 5`、`TCP_PONG_TIMEOUT_S = 15`。
+- 服务端 `server/service/agent.lua`：每个会话（login/resume 时重置 `last_pong = skynet.now()`）启动每秒一次的 `heartbeat` 检查：每 5s 经 `tcp_gate` 向客户端 `push({type="ping", t=skynet.now()})`（t 为厘秒）；`skynet.now() - last_pong >= 1500`（15s）即日志 `AGENT_PONG_TIMEOUT` → 清空 `conn_id/fd` → `tcp_gate close` 旧 fd → `mark_offline("tcp_pong")`（复用既有 60s 重连宽限，保留座位、超时移出）；收到 `pong` 更新 `last_pong`；收到客户端主动 `ping` 原样回 `{"type":"pong","t":msg.t}`；旧连接迟到的 `disconnect` 因 conn_id 不匹配被忽略。
+- 客户端统一在收到 `ping` 时立即回 `{"type":"pong","t":<原样>}`：
+  - Unity `NetworkRunner.HandleTcpMsg` 增 `ping` 分支（回 pong 带 t 回显）与 `pong` 忽略分支；`_pingsRx` 计数写入 `[TK_DONE] ... pings=`。
+  - `tools/bot/net.h/net.cpp` 增 `TcpConn::readable(timeout_ms)`（select：Windows `select(0,...)` / POSIX `select(fd+1,...)`）；`main.cpp`、`loadtest.cpp` 的 `tcp_wait_type` 遇 ping 回 pong，比赛主循环每轮调用 `tcp_service`（`while (readable(0))` 读 JSON 帧，ping→pong 带 t 回显）；`--kcp-test` 期间用后台线程每 100ms 轮询 TCP 维持心跳；`BOT_DONE` 增 `pings=... tcp=ok/closed`（tcp 断开判失败），`LOADTEST_DONE` 增 `pings_rx=...`（TCP 被服务端断开计 `tcp_closed` 失败）。
+  - `tools/smoke/room_flow.py`、`udp_move.py`：`recv_until`（及 room_flow 取消倒计时的 3.5s 读取循环）遇 ping 回 pong。
+  - `tools/smoke/dod_s1.py`：`Client.pump` 遇 ping 自动回 pong 且不入 `msgs`（`auto_pong` 可关、`pings_rx` 计数）；新增 `heartbeat` 模式并纳入 `all`。
+
+**验收证据**（服务端 skynet pid=460，日志 `runtime-data/logs/`）
+
+| 项 | 结果 |
+|---|---|
+| 心跳专项 `dod_s1.py heartbeat`（`t15_dod_all.log` 亦复跑） | `DOD_HEARTBEAT_OK {'echo_t': 1797340000, 'keepalive_17s_pings': 3, 'timeout_s': 14.91, 'silent_pings': 3, 'offline_members': 2, 'silent_closed': True}`：① 客户端主动 ping 回显 t；② 正常回 pong 持续 17s（3 次 ping）连接未断且可继续 `join_room`；③ 不回 pong 约 14.9–15.1s 被服务端断开，房间其他成员看到该成员 `offline=true` 且成员数仍为 2（60s 宽限保留座位），TCP 被关闭 |
+| `dod_s1.py all` 回归 | `DOD4_ROOM_OK {'iso_room_ids': [32, 34], 'full_error': 'ROOM_FULL'}`；`DOD3_UDP_AWAY_OK {'away_s': 5.88, 'resume_s': 0.03}`；`DOD3_GRACE_RESUME_OK {'resumed_pid': 58, 'slot': 1, 'offline_s': 0.005, 'b_speed': '19.85->3.79', 'a_moved_m': 35.73, 'rx': 74, 'spectator_lit': 0}`；`DOD3_TIMEOUT_REMOVAL_OK {'removed_after_s': 60.0, 'old_pid': 61, 'new_pid': 63, 'new_token': True}`；`DOD_HEARTBEAT_OK ...`；`DOD_ALL_OK` |
+| smoke 回归（`t15_smoke_regression.log`） | `TCP_LOGIN_OK ... pid=21`；`ROOM_FLOW_OK {'dt': 3.0, 'members': 2, 'track': 'track01', 'cancel': True}`；`UDP_MOVE_OK {'z0': 0.0, 'z1': 24.27, 'frames': 60, 'tick0': 1, 'tick1': 65}` |
+| 单 bot 常规模式（`t15_bot_A/B.log`，同房 2 bot 跑 22s，会话总长 ~25s） | A/B `BOT_DONE slot=0/1 snaps=659 karts=2 moved=616.63 maxSpeed=30.00 pings=5 tcp=ok`（5 次 ping 全部应答，跨过 15s 超时） |
+| 单 bot `--kcp-test` 长时场景（`t15_kcp_hb2.log`，`--kcp-test 400 --loss 0.7 --delay 1000`） | KCP 测试自身 45s 超时失败（`KCP_TEST_FAIL recv=203/400`，非心跳问题），后台心跳线程维持 TCP：`BOT_KCP_TCP_HEARTBEAT pings=9 tcp=ok`（45s 内 9 次 ping 全部应答） |
+| 10 房 × 4 bot × 60s 短压测（`t15_loadtest_hb.log`，直接运行 `tickkart_loadtest.exe`） | `LOADTEST_DONE rooms=10 bots=40 raced=40 ok=40 errors=0 seconds=60.0 elapsed=64.0s snaps=71964 rate=1124.8/s tx_pkts=72000 rx_pkts=71964 bw=1.620Mbps missed_ticks=0 rtt_ms=29.42 max_gap_ms=63.0 moved_min_m=1756.63 full_room=40/40 pings_rx=480`（40 bot × 12 次 ping 全部应答），exit=0、stderr 空 |
+| Unity 重打包 + 双端弱网 26s（`t15_dod1_A.log` / `t15_dod1_B.log`，key `hb1_1797341892`，delay 100 / loss 2%） | `TickKart.exe` 667,136 B / 2026-12-15 21:37:58 clean build；A/B 各 `snaps=658 rendered=10097/10021 extrapFrames=118/96 warnFrames=0 maxStep=0.249m/0.231m maxYawStep=0.554°/0.515° simDropped=16 reconnects=0 pings=5`；末尾 `t=21.0s karts=2 rate=30.0/s rtt=128–132ms warn=0`，位置镜像 ±42.1/±42.2 → 26s 会话跨过 15s 阈值 5 次 ping 无断线/重连 |
+| 服务端日志（`t15_server.log`，1291 行） | `AGENT_PONG_TIMEOUT` 仅 2 条且均为 `hbSilent`（heartbeat 独立跑 + all 各一次）；`AGENT_LOGIN=77`、`AGENT_RESUME=1`、`AGENT_REBIND=0`；无其他会话超时；12 条 `socket: error ... Connection reset by peer / Broken pipe` 为测试结束主动关闭/服务端断开时的收尾记录（非业务错误）；末尾 `UDP_AWAY` 为客户端退出后正常收尾 |
+| 清理 | WSL skynet 已停（`pgrep -x skynet` 无进程、9001/9002 无监听）；Windows 无残留 TickKart/bot/loadtest 进程 |
+
+## 9. 公网部署与验收（Task 15，2026-12-15）
+
+**交付物**
+
+- `server/deploy/build.sh`：WSL/Linux 构建 `skynet`（`make -C server/skynet linux -j`）与 `luaclib`（cmake `tickkart_core.so` + `lua_kcp.so`），将运行所需文件（`skynet/skynet`、`skynet/lualib`、`skynet/service`、`skynet/luaclib/*.so`、`skynet/cservice/*.so`、`etc/`、`service/`、`test/`、`luaclib/*.so`）打包为 `runtime-data/deploy/tickkart-server.tar.gz`（4.4MB，不入库）。
+- `server/deploy/deploy.sh`：`deploy.sh <user>@<host>` 一键：调用 `build.sh` → scp tar 与 unit 到 `/tmp` → 远端解压到 `/opt/tickkart/server`、安装 `/etc/systemd/system/tickkart.service` → `systemctl daemon-reload && enable && restart` → 校验 active 与 9001/9002 监听；支持 `SSH_KEY`/`SSH_PORT`/`SKIP_BUILD=1`/`REMOTE_ROOT`/`TICKKART_DEPLOY_OUT`。
+- `server/deploy/tickkart.service`：systemd 单元（`WorkingDirectory=/opt/tickkart/server`、`ExecStart=/opt/tickkart/server/skynet/skynet etc/config`、`Restart=always`、`RestartSec=2`、`WantedBy=multi-user.target`）。
+- `README.md` 与 `server/README.md`：架构 ASCII 图、目录说明、构建/启动/冒烟/压测/Unity CLI、端口与配置表、公网部署与 systemd 运维、故障排查、S1 已知限制。
+- `tools/smoke/{tcp_login,room_flow,udp_move,dod_s1}.py`：支持 `HOST`/`TCP_HOST`/`UDP_HOST`/`TCP_PORT`/`UDP_PORT` 环境变量（默认仍 `127.0.0.1`），可在本地/公网复用。
+
+**部署与验证记录**
+
+| 项 | 结果 |
+|---|---|
+| 服务器 | 腾讯云 Ubuntu 26.04 LTS x86_64（地址/账号/凭据略，2 vCPU / 1.9GB / 39GB 磁盘），systemd 259，密钥 SSH + 免密 sudo |
+| 部署命令 | WSL：`SSH_KEY=~/.ssh/<key> bash server/deploy/deploy.sh <user>@<host>`（`build.sh` 输出 `[build] OK ... 4.4M`，上传 4421KB + unit 232B） |
+| 远端安装 | `/opt/tickkart/server`（skynet 运行时 + etc + service + luaclib + test），unit `/etc/systemd/system/tickkart.service`；`systemctl is-enabled`=enabled、`is-active`=active，skynet pid 3752396 |
+| 监听与启动日志 | `ss -lntup`：`0.0.0.0:9001`（TCP）、`0.0.0.0:9002`（UDP）；journal：`TICKKART_BOOT_OK`、`TEST_BOOTSTRAP_OK`、`CORE_STEP_OK`、`ROOM_MGR_READY`、`KCP_RT_READY`、`UDP_RT_LISTEN 9002 1`、`GATE_LISTEN 9001` |
+| 服务器本机登录自检 | `LOCAL_LOGIN {"token":891868293,"player_id":14,"type":"session","udp_port":9002}` |
+| 防火墙 | 服务器本机 `iptables INPUT ACCEPT`（ufw inactive），轻量应用服务器防火墙（控制台）放行 TCP 9001、UDP 9002 全部 IPv4/IPv6 后生效；放行前外网 9001 超时而 80 可连 |
+| 外网冒烟（Windows，`HOST=<server> UDP_HOST=<server>`） | `TCP_LOGIN_OK {'token': 1292043765, 'player_id': 15, 'type': 'session', 'udp_port': 9002}`；`ROOM_FLOW_OK {'dt': 2.93, 'members': 2, 'track': 'track01', 'cancel': True}`；`RACE_START {'track': 'track01', 'type': 'race_start', 'slot': 0}`；`HELLO_SNAPSHOT {'dt': 0.031, 'tick': 1, 'z': 0.0}`；`UDP_MOVE_OK {'z0': 0.0, 'z1': 25.03, 'frames': 60, 'tick0': 1, 'tick1': 66}` |
+| 服务端 journal 对应 | `GATE_CONN 5 <client-ip>:12010` → `AGENT_LOGIN/GATE_SESSION` → `ROOM_CREATE k1`/`ROOM_ENTRY` → `ROOM_RACE_START k1 2`（倒计时 3s）→ `UDP_HELLO 1776664744 <client-ip>:11892 player=20`（UDP 双向）→ 结束 `AGENT_TCP_CLOSED/AGENT_OFFLINE tcp 60`（正常收尾）；快照 `t15_public_server.log`（已脱敏） |
+| 复跑 TCP 登录（留档） | `TCP_LOGIN_OK {'token': 83910672, 'player_id': 23, 'type': 'session', 'udp_port': 9002}`（`t15_public_tcp_login.log`） |
+| 服务状态 | 部署后保持运行（enabled + active），供真实联机/录屏使用；`journalctl -u tickkart -f` 可看实时日志 |
+
+> 备注：Task 14（含本报告初版）已按用户指示分 3 次提交并推送（`4431c09` Unity、`793d58a` server、`9550f43` test/报告/计划）；§8 TCP 心跳补充改动与 §9 Task 15 部署/README/冒烟主机参数改动**均尚未提交**（涉及 `server/service/{agent.lua,config.lua}`、`server/deploy/{build.sh,deploy.sh,tickkart.service}`、`README.md`、`server/README.md`、`TickKart/Assets/Scripts/Game/NetworkRunner.cs`、`tools/bot/{net.h,net.cpp,main.cpp,loadtest.cpp,README.md}`、`tools/smoke/{dod_s1,room_flow,udp_move,tcp_login}.py`、本报告与计划文档），按约定待用户明确指示后再 commit/push。

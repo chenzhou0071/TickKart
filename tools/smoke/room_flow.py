@@ -4,14 +4,18 @@
 - 进房后房间会广播 room_state（可能先于 room_joined 到达），统一用 recv_until 按类型收。
 - A ready 后 B 也会收到一封 A 状态的 room_state（B.ready 尚为 false），先排掉再让 B ready。
 """
+import os
 import socket
 import json
 import struct
 import time
 
+HOST = os.environ.get("TCP_HOST") or os.environ.get("HOST") or "127.0.0.1"
+PORT = int(os.environ.get("TCP_PORT", "9001"))
+
 
 def connect():
-    return socket.create_connection(("127.0.0.1", 9001), timeout=5)
+    return socket.create_connection((HOST, PORT), timeout=5)
 
 
 def send(s, obj):
@@ -42,6 +46,9 @@ def recv_until(s, typ, timeout=5.0):
             raise TimeoutError(f"waiting for {typ}")
         s.settimeout(remain)
         msg = recv_msg(s)
+        if msg.get("type") == "ping":  # 控制面心跳：回 pong 保活
+            send(s, {"type": "pong", "t": msg.get("t")})
+            continue
         if msg.get("type") == typ:
             return msg
 
@@ -104,6 +111,9 @@ while True:
         msg = recv_msg(b)
     except socket.timeout:
         break
+    if msg.get("type") == "ping":  # 控制面心跳：回 pong 保活
+        send(b, {"type": "pong", "t": msg.get("t")})
+        continue
     assert msg.get("type") != "race_start", msg
 
 # --- 重新准备 → 再次倒计时 → race_start ---

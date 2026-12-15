@@ -13,13 +13,15 @@ UDP 包格式（protocol.h，小端）：
   INPUT  : u8 count + count×(u32 tick, i8 steer, u8 throttle, u8 brake, u8 buttons)
   SNAPSHOT: u32 tick + u8 n + n×(u8 id, f32 x, f32 y, f32 z, f32 yaw, f32 speed, u32 last_input_tick)
 """
+import os
 import socket
 import json
 import struct
 import time
 
-TCP_HOST, TCP_PORT = "127.0.0.1", 9001
-UDP_HOST = "127.0.0.1"
+TCP_HOST = os.environ.get("TCP_HOST") or os.environ.get("HOST") or "127.0.0.1"
+TCP_PORT = int(os.environ.get("TCP_PORT", "9001"))
+UDP_HOST = os.environ.get("UDP_HOST") or TCP_HOST
 MAGIC = 0x544B
 VER = 1
 HDR_FMT = "<HBBIII"  # 16B（Lua 写法 <HBBI4I4I4）
@@ -58,6 +60,9 @@ def recv_until(s, typ, timeout=5.0):
             raise TimeoutError(f"waiting for {typ}")
         s.settimeout(remain)
         msg = recv_msg(s)
+        if msg.get("type") == "ping":  # 控制面心跳：回 pong 保活
+            send(s, {"type": "pong", "t": msg.get("t")})
+            continue
         if msg.get("type") == typ:
             return msg
 

@@ -3,6 +3,7 @@
 模式：
   python3 tools/smoke/dod_s1.py room        # DoD④ 异 key 隔离 + 第 5 人 ROOM_FULL
   python3 tools/smoke/dod_s1.py reconnect   # DoD③ 60s 宽限内 token 重连成功 + 超时移出 + UDP 5s 暂离
+  python3 tools/smoke/dod_s1.py heartbeat   # 规格 §5.3/§5.5 TCP ping/pong：主动 ping 回显、回 pong 保活 >15s、不回 pong 约 15s 断开暂离
   python3 tools/smoke/dod_s1.py all         # 全部
 
 协议：
@@ -10,14 +11,17 @@
   UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT）
 """
 import json
+import os
 import select
 import socket
 import struct
 import sys
 import time
 
-TCP_HOST, TCP_PORT = "127.0.0.1", 9001
-UDP_HOST, UDP_PORT = "127.0.0.1", 9002
+TCP_HOST = os.environ.get("TCP_HOST") or os.environ.get("HOST") or "127.0.0.1"
+TCP_PORT = int(os.environ.get("TCP_PORT", "9001"))
+UDP_HOST = os.environ.get("UDP_HOST") or TCP_HOST
+UDP_PORT = int(os.environ.get("UDP_PORT", "9002"))
 MAGIC, VER = 0x544B, 1
 HDR_STRUCT = struct.Struct("<HBBIII")
 HDR_SIZE = HDR_STRUCT.size  # 16
@@ -36,6 +40,8 @@ class Client:
         self.pid = None
         self.token = None
         self.udp_port = None
+        self.auto_pong = True  # 收到服务端 ping 自动回 pong（规格 §5.3/§5.5 心跳）
+        self.pings_rx = 0
 
     def send(self, obj):
         b = json.dumps(obj, separators=(",", ":")).encode()
@@ -60,8 +66,17 @@ class Client:
             n = struct.unpack(">I", self.rxbuf[:4])[0]
             if len(self.rxbuf) < 4 + n:
                 break
-            self.msgs.append(json.loads(self.rxbuf[4:4 + n].decode()))
+            msg = json.loads(self.rxbuf[4:4 + n].decode())
             self.rxbuf = self.rxbuf[4 + n:]
+            if msg.get("type") == "ping":
+                self.pings_rx += 1
+                if self.auto_pong:
+                    try:
+                        self.send({"type": "pong", "t": msg.get("t")})
+                    except OSError:
+                        pass
+                continue  # 心跳不入业务消息列表，不干扰 wait
+            self.msgs.append(msg)
 
     def wait(self, typ, timeout=5.0, pred=None, consume=True):
         deadline = time.time() + timeout
@@ -493,6 +508,72 @@ def test_timeout_removal():
     })
 
 
+def test_heartbeat():
+    # --- 1) 客户端主动 ping：服务端 pong 原样回显 t ---
+    a = connect_login("hbA")
+    stamp = 1797340000
+    a.send({"type": "ping", "t": stamp})
+    pong = a.wait("pong", timeout=2.0)
+    assert pong.get("t") == stamp, pong
+    a.close()
+
+    # --- 2) 正常回 pong：跨过 15s 超时窗口，连接保持可用 ---
+    b = connect_login("hbB")
+    t0 = time.time()
+    while time.time() - t0 < 17.0:
+        b.pump()
+        assert not b.closed, f"connection closed at {time.time() - t0:.2f}s despite pongs"
+        time.sleep(0.01)
+    assert b.pings_rx >= 3, f"expected >=3 server pings in 17s, got {b.pings_rx}"
+    rj = b.join(rk("hb_keep"))
+    assert len(rj["members"]) == 1, rj
+    b.close()
+
+    # --- 3) 不回 pong：约 15s 后服务端断开连接并标记暂离（房间其他成员可见 offline）---
+    silent = Client("hbSilent")
+    silent.auto_pong = False
+    silent.login()
+    w = connect_login("hbWatch")
+    silent.join(rk("hb_drop"))
+    w.join(rk("hb_drop"))
+    w.wait("room_state", timeout=2.0, pred=lambda m: len(m["members"]) == 2)
+
+    t_silent = time.time()
+    offline_seen = None
+    while time.time() - t_silent < 20.0:
+        silent.pump()  # auto_pong=False：只收不回
+        w.pump()
+        for i, m in enumerate(w.msgs):
+            if m.get("type") == "room_state" and any(
+                    mm["id"] == silent.pid and mm.get("offline") for mm in m["members"]):
+                offline_seen = w.msgs.pop(i)
+                break
+        if offline_seen:
+            break
+        time.sleep(0.01)
+    dt_drop = time.time() - t_silent
+    assert offline_seen is not None, "silent client should be marked offline after pong timeout"
+    assert 14.0 <= dt_drop <= 18.0, f"pong timeout took {dt_drop:.2f}s"
+    assert silent.pings_rx >= 2, f"expected server pings before timeout, got {silent.pings_rx}"
+    assert len(offline_seen["members"]) == 2, offline_seen  # 60s 宽限保留座位
+    end = time.time() + 1.0
+    while not silent.closed and time.time() < end:
+        silent.pump()
+        time.sleep(0.01)
+    assert silent.closed, "server should close the TCP connection after pong timeout"
+
+    silent.close()
+    w.close()
+    print("DOD_HEARTBEAT_OK", {
+        "echo_t": pong.get("t"),
+        "keepalive_17s_pings": b.pings_rx,
+        "timeout_s": round(dt_drop, 2),
+        "silent_pings": silent.pings_rx,
+        "offline_members": len(offline_seen["members"]),
+        "silent_closed": silent.closed,
+    })
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
     if mode in ("room", "all"):
@@ -501,6 +582,8 @@ def main():
         test_udp_away()
         test_grace_resume()
         test_timeout_removal()
+    if mode in ("heartbeat", "all"):
+        test_heartbeat()
     print("DOD_ALL_OK" if mode == "all" else "DOD_OK")
 
 

@@ -5,6 +5,7 @@
 // 主线程每 --progress 秒打印聚合进度；全部结束后打印 LOADTEST_DONE。
 // 用法：tickkart_loadtest --rooms 10 --bots-per-room 4 --seconds 600 --host 127.0.0.1 --udp-host <WSL IP>
 // 可选：--tcp-port 9001 --steer 0.45 --progress 10 --base-key <前缀>（默认自动加时间戳避免房间冲突）
+// 心跳（规格 §5.3/§5.5）：每 bot 比赛循环内非阻塞处理 TCP ping 并回 pong；若 TCP 被服务端断开则该 bot 计失败（tcp_closed）。
 #include "net.h"
 #include "simcore/protocol.h"
 #include "simcore/sim.h"
@@ -126,10 +127,20 @@ bool tcp_recv_json(TcpConn& t, std::string& body) {
     return len == 0 || t.recv_exact(&body[0], (int)len);
 }
 
+// 心跳（规格 §5.3/§5.5）：服务端每 5s 发 ping，必须回 pong；15s 无 pong 会被断开
+std::string tcp_pong_body(const std::string& ping_body) {
+    long long t = json_int(ping_body, "t", -1);
+    return t >= 0 ? "{\"type\":\"pong\",\"t\":" + std::to_string(t) + "}" : "{\"type\":\"pong\"}";
+}
+
 // 等指定 type 消息；收到 error 时把 code 写入 err 并返回 false；其它推送忽略
 bool tcp_wait_type(TcpConn& t, const char* typ, std::string& out, std::string& err) {
     std::string body;
     while (tcp_recv_json(t, body)) {
+        if (body_has_type(body, "ping")) {
+            if (!tcp_send_json(t, tcp_pong_body(body))) break;
+            continue;
+        }
         if (body_has_type(body, typ)) {
             out = body;
             return true;
@@ -141,6 +152,19 @@ bool tcp_wait_type(TcpConn& t, const char* typ, std::string& out, std::string& e
     }
     err = "tcp closed/timeout";
     return false;
+}
+
+// 非阻塞处理 TCP 控制面：收到的 ping 立即回 pong；返回 false 表示连接已断
+bool tcp_service(TcpConn& t, long long* pings_rx = nullptr) {
+    while (t.readable(0)) {
+        std::string body;
+        if (!tcp_recv_json(t, body)) return false;
+        if (body_has_type(body, "ping")) {
+            if (!tcp_send_json(t, tcp_pong_body(body))) return false;
+            if (pings_rx) ++*pings_rx;
+        }
+    }
+    return true;
 }
 
 struct BotResult {
@@ -158,6 +182,7 @@ struct BotResult {
     long long missed = 0;
     long long dup = 0;
     long long reorder = 0;
+    long long pings_rx = 0;
     int karts = 0;
     double max_gap_ms = 0.0;
     double rtt_ms = 0.0;
@@ -180,6 +205,7 @@ struct SharedStats {
     std::atomic<long long> missed{0};
     std::atomic<long long> rtt_sum_us{0};
     std::atomic<long long> rtt_count{0};
+    std::atomic<long long> pings_rx{0};
 
     static void add(std::atomic<long long>& a, long long v) { a.fetch_add(v, std::memory_order_relaxed); }
 };
@@ -285,6 +311,8 @@ void run_bot(const Args& a, int room, int bot, BotResult& r, SharedStats& sh) {
     auto next_send = t0;
     auto next_hello = t0 + std::chrono::milliseconds(150);
     bool saw_snap = false;
+    long long pings_rx = 0;
+    bool tcp_dead = false;
 
     while (true) {
         auto now = clock::now();
@@ -407,11 +435,18 @@ void run_bot(const Args& a, int room, int bot, BotResult& r, SharedStats& sh) {
                 if (self->speed > r.max_speed) r.max_speed = self->speed;
             }
         }
+        // 控制面心跳：每轮非阻塞检查 TCP 并回 pong（否则 15s 后被服务端断开暂离）
+        if (!tcp_dead && !tcp_service(tcp, &pings_rx)) tcp_dead = true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     r.rtt_ms = rtt_ema_ms;
-    r.ok = r.raced && r.snaps > 0 && r.moved_m > 1.0;
+    r.pings_rx = pings_rx;
+    SharedStats::add(sh.pings_rx, pings_rx);
+    if (tcp_dead && r.err.empty()) {
+        r.err = "tcp_closed";
+    }
+    r.ok = r.raced && r.snaps > 0 && r.moved_m > 1.0 && !tcp_dead;
     if (!r.ok && r.err.empty()) {
         r.err = r.snaps <= 0 ? "no_snapshots" : "not_moved";
     }
@@ -485,6 +520,7 @@ int main(int argc, char** argv) {
     long long snaps = sh.snaps.load(), tx_bytes = sh.tx_bytes.load(), rx_bytes = sh.rx_bytes.load();
     long long tx_pkts = sh.tx_pkts.load(), rx_pkts = sh.rx_pkts.load(), missed = sh.missed.load();
     long long rtt_sum = sh.rtt_sum_us.load(), rtt_cnt = sh.rtt_count.load();
+    long long pings_rx = sh.pings_rx.load();
     int fail_printed = 0;
     for (const BotResult& r : results) {
         if (r.raced) {
@@ -506,9 +542,10 @@ int main(int argc, char** argv) {
     if (moved_min > 1e17) moved_min = 0.0;
     double rtt_ms = rtt_cnt > 0 ? (double)rtt_sum / (double)rtt_cnt / 1000.0 : 0.0;
     double mbps = el > 0.0 ? (double)(tx_bytes + rx_bytes) * 8.0 / el / 1e6 : 0.0;
-    std::printf("LOADTEST_DONE rooms=%d bots=%d raced=%d ok=%d errors=%d seconds=%.1f elapsed=%.1fs snaps=%lld rate=%.1f/s tx_pkts=%lld rx_pkts=%lld tx_bytes=%lld rx_bytes=%lld bw=%.3fMbps missed_ticks=%lld rtt_ms=%.2f max_gap_ms=%.1f moved_min_m=%.2f full_room=%d/%d\n",
+    std::printf("LOADTEST_DONE rooms=%d bots=%d raced=%d ok=%d errors=%d seconds=%.1f elapsed=%.1fs snaps=%lld rate=%.1f/s tx_pkts=%lld rx_pkts=%lld tx_bytes=%lld rx_bytes=%lld bw=%.3fMbps missed_ticks=%lld rtt_ms=%.2f max_gap_ms=%.1f moved_min_m=%.2f full_room=%d/%d pings_rx=%lld\n",
                 a.rooms, total, raced, ok, errors, a.seconds, el, snaps, el > 0.0 ? (double)snaps / el : 0.0,
-                tx_pkts, rx_pkts, tx_bytes, rx_bytes, mbps, missed, rtt_ms, max_gap, moved_min, full_room, total);
+                tx_pkts, rx_pkts, tx_bytes, rx_bytes, mbps, missed, rtt_ms, max_gap, moved_min, full_room, total,
+                pings_rx);
     std::fflush(stdout);
     net_shutdown();
     return (errors == 0 && ok == total && raced == total) ? 0 : 1;

@@ -11,6 +11,8 @@ local conn_id, fd, name_, token, room, room_key
 local offline = false
 local grace_gen = 0 -- 暂离代号：恢复/再次暂离时 +1，旧 60s 定时器作废
 local exiting = false
+local last_pong = 0 -- 最近一次收到 pong 的 skynet 时刻（厘秒）
+local hb_elapsed = 0 -- 距上次 ping 的秒数（心跳检查每秒一次，保证 15s 超时判定误差 <1s）
 
 local function push(msg)
 	if not fd then
@@ -82,6 +84,28 @@ local function mark_online(reason)
 	end
 end
 
+-- TCP 控制面心跳（规格 5.3/5.5）：每 5s 发 ping，15s 内无 pong 断开连接并暂离
+local function heartbeat()
+	if exiting then
+		return
+	end
+	if fd then
+		hb_elapsed = hb_elapsed + 1
+		if hb_elapsed >= cfg.TCP_PING_INTERVAL_S then
+			hb_elapsed = 0
+			push({ type = "ping", t = skynet.now() })
+		end
+		if skynet.now() - last_pong >= cfg.TCP_PONG_TIMEOUT_S * 100 then
+			skynet.error("AGENT_PONG_TIMEOUT", name_, fd)
+			local old_fd = fd
+			conn_id, fd = nil, nil
+			skynet.send("tcp_gate", "lua", "close", old_fd)
+			mark_offline("tcp_pong")
+		end
+	end
+	skynet.timeout(100, heartbeat)
+end
+
 local function handle_client_msg(msg)
 	local t = msg.type
 	if t == "join_room" then
@@ -112,6 +136,11 @@ local function handle_client_msg(msg)
 		else
 			push({ type = "error", code = "NOT_IN_ROOM" })
 		end
+	elseif t == "pong" then
+		last_pong = skynet.now()
+	elseif t == "ping" then
+		-- 客户端主动 ping：原样回 pong（t 回显）
+		push({ type = "pong", t = msg.t })
 	elseif t == "leave_room" then
 		leave_room()
 	else
@@ -133,6 +162,9 @@ skynet.start(function()
 			skynet.send("udp_rt", "lua", "register_token", token, pid)
 			skynet.send("kcp_rt", "lua", "register_token", token, pid)
 			skynet.error("AGENT_LOGIN", conn_id, name_, pid)
+			last_pong = skynet.now()
+			hb_elapsed = 0
+			skynet.timeout(100, heartbeat)
 			skynet.ret(skynet.pack({ player_id = pid, token = token, udp_port = udp_port }))
 		elseif cmd == "resume" then
 			-- 凭 token 重连：绑定新 TCP 连接，取消暂离/60s 定时器；房间座位保持不动
@@ -145,6 +177,8 @@ skynet.start(function()
 				skynet.send("tcp_gate", "lua", "close", fd) -- 旧连接若还在：关闭；旧连接的 disconnect 因 conn_id 不匹配被忽略
 			end
 			conn_id, fd = gid, gfd
+			last_pong = skynet.now()
+			hb_elapsed = 0
 			if name and name ~= "" then
 				name_ = name
 			end

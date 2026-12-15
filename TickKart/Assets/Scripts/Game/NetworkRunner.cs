@@ -64,6 +64,7 @@ namespace TickKart.Game
         private bool _dropSimulated;
         private int _reconnectOkCount;
         private int _reconnectAttempts;
+        private long _pingsRx; // 控制面心跳：收到的服务端 ping 次数
 
         // 重连退避
         private double _reconnectAt;
@@ -401,6 +402,20 @@ namespace TickKart.Game
                     _reconnectAt = now + 2.0;
                 }
             }
+            else if (JsonLite.HasType(json, "ping"))
+            {
+                // 控制面心跳（规格 §5.3/§5.5）：5s 一次 ping，立即回 pong（t 回显）；
+                // 15s 无 pong 服务端会断开并暂离，故必须每条都回
+                _pingsRx++;
+                string t = JsonLite.GetRaw(json, "t");
+                SendTcp(string.IsNullOrEmpty(t)
+                    ? "{\"type\":\"pong\"}"
+                    : "{\"type\":\"pong\",\"t\":" + t + "}");
+            }
+            else if (JsonLite.HasType(json, "pong"))
+            {
+                // 客户端主动 ping 的回包（S1 客户端不主动发，忽略）
+            }
             else
             {
                 Log("[TK] tcp msg " + json);
@@ -630,7 +645,7 @@ namespace TickKart.Game
         private void FinishAndQuit()
         {
             runSeconds = 0f;
-            Log($"[TK_DONE] snaps={_udp.RxSnapshots} rendered={_renderedFrames} extrapFrames={_extrapFrames} warnFrames={_warnFrames} maxStep={_maxStep:0.000}m maxYawStep={_maxYawStepDeg:0.000} simDropped={_sim.Dropped} reconnects={_reconnectOkCount}");
+            Log($"[TK_DONE] snaps={_udp.RxSnapshots} rendered={_renderedFrames} extrapFrames={_extrapFrames} warnFrames={_warnFrames} maxStep={_maxStep:0.000}m maxYawStep={_maxYawStepDeg:0.000} simDropped={_sim.Dropped} reconnects={_reconnectOkCount} pings={_pingsRx}");
             CloseAll();
             Application.Quit();
         }

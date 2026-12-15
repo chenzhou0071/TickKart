@@ -8,12 +8,14 @@
 // 用法：tickkart_bot --room k1 --throttle 1 --seconds 5 [--steer 0.45]
 //       或：tickkart_bot --kcp-test 100 --loss 0.3 --delay 100
 //       可选：--host 127.0.0.1（TCP）--udp-host X（默认同 host）--tcp-port 9001 --name bot
+// 心跳（Task 14 补齐规格 §5.3/§5.5）：全程收到 TCP ping 即回 pong；kcp-test 期间由后台线程维持。
 #include "kcp_client.h"
 #include "net.h"
 #include "simcore/protocol.h"
 #include "simcore/sim.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -114,9 +116,19 @@ bool tcp_recv_json(TcpConn& t, std::string& body) {
     return len == 0 || t.recv_exact(&body[0], (int)len);
 }
 
+// 心跳（规格 §5.3/§5.5）：服务端每 5s 发 ping，必须回 pong；15s 无 pong 会被断开
+std::string tcp_pong_body(const std::string& ping_body) {
+    long long t = json_int(ping_body, "t", -1);
+    return t >= 0 ? "{\"type\":\"pong\",\"t\":" + std::to_string(t) + "}" : "{\"type\":\"pong\"}";
+}
+
 bool tcp_wait_type(TcpConn& t, const char* typ, std::string& out) {
     std::string body;
     while (tcp_recv_json(t, body)) {
+        if (body_has_type(body, "ping")) {
+            if (!tcp_send_json(t, tcp_pong_body(body))) return false;
+            continue;
+        }
         if (body_has_type(body, typ)) {
             out = body;
             return true;
@@ -124,6 +136,19 @@ bool tcp_wait_type(TcpConn& t, const char* typ, std::string& out) {
         // 其它推送（room_state/countdown/...）忽略
     }
     return false;
+}
+
+// 非阻塞处理 TCP 控制面：收到的 ping 立即回 pong；返回 false 表示连接已断
+bool tcp_service(TcpConn& t, long long* pings_rx = nullptr) {
+    while (t.readable(0)) {
+        std::string body;
+        if (!tcp_recv_json(t, body)) return false;
+        if (body_has_type(body, "ping")) {
+            if (!tcp_send_json(t, tcp_pong_body(body))) return false;
+            if (pings_rx) ++*pings_rx;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -161,15 +186,38 @@ int main(int argc, char** argv) {
 
     if (a.kcp_test > 0) {
         // ---- KCP 事件回环测试（Task 11）：登录 + HELLO 后直接测 ch=1，不进房 ----
+        // 心跳：KCP 测试可能超过 15s（条数多/高延迟），后台线程持续回 pong 保活
+        std::atomic<bool> kcp_done{false};
+        std::atomic<bool> tcp_alive{true};
+        std::atomic<long long> hb_pings{0};
+        std::thread hb([&]() {
+            long long pr = 0;
+            while (!kcp_done.load(std::memory_order_relaxed)) {
+                if (!tcp.readable(100)) continue;
+                if (!tcp_service(tcp, &pr)) {
+                    tcp_alive.store(false, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            hb_pings.store(pr, std::memory_order_relaxed);
+        });
         UdpSock udp;
-        if (!udp.open()) return 1;
-        uint8_t hello[32];
-        int hn = tc_encode_header(hello, (int)sizeof(hello), TC_CH_UNRELIABLE, 0, 0, th);
-        hello[hn++] = TC_MSG_HELLO;
-        udp.send_to(hello, hn, a.udp_host.c_str(), (uint16_t)udp_port);
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 等 HELLO 在服务端绑定地址
-        bool ok = kcp_loopback_test(udp, a.udp_host.c_str(), (uint16_t)udp_port, th, a.kcp_test, a.loss,
-                                    a.delay_ms);
+        bool ok = false;
+        if (udp.open()) {
+            uint8_t hello[32];
+            int hn = tc_encode_header(hello, (int)sizeof(hello), TC_CH_UNRELIABLE, 0, 0, th);
+            hello[hn++] = TC_MSG_HELLO;
+            udp.send_to(hello, hn, a.udp_host.c_str(), (uint16_t)udp_port);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 等 HELLO 在服务端绑定地址
+            ok = kcp_loopback_test(udp, a.udp_host.c_str(), (uint16_t)udp_port, th, a.kcp_test, a.loss,
+                                   a.delay_ms);
+        }
+        kcp_done.store(true, std::memory_order_relaxed);
+        hb.join();
+        std::printf("BOT_KCP_TCP_HEARTBEAT pings=%lld tcp=%s\n", hb_pings.load(),
+                    tcp_alive.load() ? "ok" : "closed");
+        std::fflush(stdout);
+        ok = ok && tcp_alive.load();
         net_shutdown();
         return ok ? 0 : 4;
     }
@@ -248,6 +296,8 @@ int main(int argc, char** argv) {
     auto next_send = t0;
     auto next_print = t0 + std::chrono::seconds(1);
     int sec = 0;
+    long long pings_rx = 0;
+    bool tcp_dead = false;
 
     // Task 14：普通模式弱网模拟（固定种子可复现；HELLO 不经模拟保证首次绑定）
     std::mt19937 rng(20261215u ^ th);
@@ -314,6 +364,9 @@ int main(int argc, char** argv) {
             rx_q.pop_front();
         }
 
+        // 控制面心跳：每轮非阻塞检查 TCP 并回 pong（否则 15s 后被服务端断开暂离）
+        if (!tcp_dead && !tcp_service(tcp, &pings_rx)) tcp_dead = true;
+
         // 每秒打印一次己方车位姿
         if (now >= next_print) {
             int idx = 0;
@@ -342,10 +395,11 @@ int main(int argc, char** argv) {
         }
     }
     const KartState& k = karts[idx];
-    bool ok = snap_rx > 0 && moved > 1.0;
-    std::printf("BOT_DONE slot=%d id=%u x=%.3f z=%.3f tick=%u snaps=%d karts=%d moved=%.2f maxSpeed=%.2f mono=%s drop_tx=%llu drop_rx=%llu\n",
+    bool ok = snap_rx > 0 && moved > 1.0 && !tcp_dead;
+    std::printf("BOT_DONE slot=%d id=%u x=%.3f z=%.3f tick=%u snaps=%d karts=%d moved=%.2f maxSpeed=%.2f mono=%s drop_tx=%llu drop_rx=%llu pings=%lld tcp=%s\n",
                 slot, k.id, k.x, k.z, snap_tick, snap_rx, nk, moved, max_speed,
-                (mono && snap_rx > 0) ? "ok" : "NO", drop_tx, drop_rx);
+                (mono && snap_rx > 0) ? "ok" : "NO", drop_tx, drop_rx, pings_rx,
+                tcp_dead ? "closed" : "ok");
     std::fflush(stdout);
     net_shutdown();
     return ok ? 0 : 3;
