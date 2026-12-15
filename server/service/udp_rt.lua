@@ -1,6 +1,7 @@
 -- UDP 实时网关：HELLO 绑定 / INPUT 收包转发 room / SNAPSHOT 下发（room → udp_rt "snapshot"）。
 -- 包头 16B 小端（protocol.h）：u16 magic, u8 ver, u8 ch, u32 seq, u32 ack, u32 token_hash
 -- ch=0 payload 首字节：0=HELLO / 1=INPUT / 2=SNAPSHOT（SNAPSHOT 仅下行，上行忽略）
+-- ch=1 payload = KCP 包（无 type 字节）：上行 feed kcp_rt，下行 kcp_rt → "kcp_out"（Task 11）
 local skynet = require "skynet"
 require "skynet.manager" -- 这版 skynet.register 在 manager 模块里
 local socket = require "skynet.socket"
@@ -42,6 +43,17 @@ local function send_packet(th, msg_type, payload)
 	seq_out = seq_out + 1
 	local pkt = string.pack(HDR_FMT, MAGIC, VER, 0, seq_out, b.seq or 0, th)
 		.. string.char(msg_type) .. (payload or "")
+	socket.sendto(udp_id, b.addr, pkt)
+end
+
+-- 给 token_hash 对应的已绑定地址发一个 ch=1（KCP）包：payload 即 ikcp 输出的一包（无 type 字节）
+local function send_kcp(th, payload)
+	local b = BIND[th]
+	if not b then
+		return
+	end
+	seq_out = seq_out + 1
+	local pkt = string.pack(HDR_FMT, MAGIC, VER, 1, seq_out, b.seq or 0, th) .. payload
 	socket.sendto(udp_id, b.addr, pkt)
 end
 
@@ -90,7 +102,13 @@ local function handler(data, from)
 		end
 		-- t == 2：SNAPSHOT 是下行类型，上行出现直接忽略
 	elseif ch == 1 then
-		-- Task 11：KCP 通道
+		-- KCP 可靠通道（Task 11）：载荷从第 17 字节起（无 type 字节），需先 HELLO 绑定地址（回包要用）
+		local b = BIND[th]
+		if not b then
+			bad_token(th)
+			return
+		end
+		skynet.send("kcp_rt", "lua", "feed", th, data:sub(17))
 	end
 end
 
@@ -122,6 +140,10 @@ skynet.start(function()
 					send_packet(th, 2, blob)
 				end
 			end
+		elseif cmd == "kcp_out" then
+			-- kcp_rt 的 KCP 输出包：skynet.send("udp_rt", "lua", "kcp_out", th, payload)
+			local th, payload = ...
+			send_kcp(th, payload)
 		end
 	end)
 end)

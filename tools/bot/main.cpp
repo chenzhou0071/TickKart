@@ -1,8 +1,12 @@
-// Task 10 C++ bot 首版（Windows/POSIX 通用）。
-// 流程：TCP login → join_room → ready → 等 race_start（带 slot）→
+// Task 10/11 C++ bot（Windows/POSIX 通用）。
+// 常规模式（默认）：TCP login → join_room → ready → 等 race_start（带 slot）→
 //       UDP HELLO → 30Hz INPUT（恒定油门）→ 收 SNAPSHOT → 每秒打印己方车位姿 → 到时退出。
+// KCP 测试模式（--kcp-test N）：TCP login → UDP HELLO → ch=1 KCP 发 N 条 PING
+//       期待服务端回反转字节的 PONG，校验按序不重不漏后退出（不进房）。
 // 用法：tickkart_bot --room k1 --throttle 1 --seconds 5
+//       或：tickkart_bot --kcp-test 100 --loss 0.3 --delay 100
 //       可选：--host 127.0.0.1（TCP）--udp-host X（默认同 host）--tcp-port 9001 --name bot
+#include "kcp_client.h"
 #include "net.h"
 #include "simcore/protocol.h"
 #include "simcore/sim.h"
@@ -25,6 +29,9 @@ struct Args {
     int tcp_port = 9001;
     double throttle = 1.0;
     double seconds = 5.0;
+    int kcp_test = 0;    // >0：KCP 事件回环测试条数（跳过房间流程）
+    double loss = 0.0;   // KCP 测试：出/入双向丢包率模拟
+    int delay_ms = 0;    // KCP 测试：出/入双向延迟模拟（ms）
 };
 
 Args parse_args(int argc, char** argv) {
@@ -45,6 +52,9 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--udp-host") a.udp_host = next("--udp-host");
         else if (k == "--tcp-port") a.tcp_port = std::atoi(next("--tcp-port"));
         else if (k == "--name") a.name = next("--name");
+        else if (k == "--kcp-test") a.kcp_test = std::atoi(next("--kcp-test"));
+        else if (k == "--loss") a.loss = std::atof(next("--loss"));
+        else if (k == "--delay") a.delay_ms = std::atoi(next("--delay"));
         else {
             std::fprintf(stderr, "unknown arg: %s\n", k.c_str());
             std::exit(2);
@@ -140,6 +150,21 @@ int main(int argc, char** argv) {
     uint32_t th = (uint32_t)((unsigned long long)token_ll & 0xFFFFFFFFull);
     std::printf("BOT_SESSION pid=%d token=%u udp_port=%d\n", player_id, th, udp_port);
     std::fflush(stdout);
+
+    if (a.kcp_test > 0) {
+        // ---- KCP 事件回环测试（Task 11）：登录 + HELLO 后直接测 ch=1，不进房 ----
+        UdpSock udp;
+        if (!udp.open()) return 1;
+        uint8_t hello[32];
+        int hn = tc_encode_header(hello, (int)sizeof(hello), TC_CH_UNRELIABLE, 0, 0, th);
+        hello[hn++] = TC_MSG_HELLO;
+        udp.send_to(hello, hn, a.udp_host.c_str(), (uint16_t)udp_port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));  // 等 HELLO 在服务端绑定地址
+        bool ok = kcp_loopback_test(udp, a.udp_host.c_str(), (uint16_t)udp_port, th, a.kcp_test, a.loss,
+                                    a.delay_ms);
+        net_shutdown();
+        return ok ? 0 : 4;
+    }
 
     if (!tcp_send_json(tcp, "{\"type\":\"join_room\",\"key\":\"" + a.room + "\"}")) return 1;
     std::string joined;

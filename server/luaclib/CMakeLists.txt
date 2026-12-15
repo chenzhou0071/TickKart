@@ -12,3 +12,10 @@ target_link_libraries(tickkart_core simcore)
 set_target_properties(tickkart_core PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# KCP 可靠通道 C 模块（Task 11）：vendor ikcp + Lua 封装 → server/luaclib/lua_kcp.so
+add_library(lua_kcp SHARED kcp/lua_kcp.c kcp/ikcp.c)
+target_include_directories(lua_kcp PRIVATE ../skynet/3rd/lua kcp)
+set_target_properties(lua_kcp PROPERTIES
+    PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR})

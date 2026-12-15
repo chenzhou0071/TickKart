@@ -818,19 +818,23 @@ end
 ### Task 11: KCP 可靠通道（服务端 + bot）
 
 **Files:**
-- Create: `server/luaclib/kcp/ikcp.c/h`（vendor skywind3000/kcp）
-- Create: `server/luaclib/kcp/lua_kcp.c`（skynet 模块）
-- Create: `server/service/kcp_rt.lua`（会话管理：per token 一个 ikcp，timer 驱动 update）
-- Modify: `server/service/udp_rt.lua`（ch=1 分流到 kcp_rt）
-- Modify: `tools/bot/`（集成 ikcp 客户端）
+- Create: `server/luaclib/kcp/ikcp.c/h`（vendor skywind3000/kcp master 原文件）
+- Create: `server/luaclib/kcp/lua_kcp.c`（skynet C 模块；`server/luaclib/CMakeLists.txt` 增 `lua_kcp` 目标 → `server/luaclib/lua_kcp.so`）
+- Create: `server/service/kcp_rt.lua`（会话管理：per token 一个 ikcp，10ms 定时 update，完整消息投递 agent）
+- Modify: `server/service/udp_rt.lua`（ch=1 分流：上行 `feed`、下行 `kcp_out`）
+- Modify: `server/service/agent.lua`（login 时 register_token 到 kcp_rt；`kcp_msg` 回环回发）
+- Modify: `server/service/main.lua`（启动 kcp_rt）
+- Modify: `tools/bot/`（新增 `kcp_client.h/.cpp`；`main.cpp` 加 `--kcp-test/--loss/--delay`；`CMakeLists.txt` 编 ikcp 静态库）
 
 **Interfaces:**
-- Produces: ch=1 上任意 `race_event` 字节（≤400B）可靠有序送达；服务端脚本 `kcp_rt` 提供 `feed(token_hash, bytes)` 与 `send(token_hash, bytes)`。
+- Produces: ch=1 上任意 `race_event` 字节（≤400B）可靠有序送达；服务端脚本 `kcp_rt` 提供 `feed(token_hash, bytes)`、`send(token_hash, bytes)`、`register_token(token_hash, player)`；agent 接 `lua "kcp_msg"`（完整有序消息）。`lua_kcp`：`create(conv)`→userdata；`k:input/send/update` 返回产出包多返回值；`k:recv()`→msg|nil；`k:setmtu/nodelay/wndsize/waitsnd`。
 
-- [ ] **Step 1: C 模块**：封装 `create/input/recv/update/send/setmtu`；输出回调通过注册的 Lua 函数（`lua_kcp` 回调用 `lua_rawgeti(L, LUA_REGISTRYINDEX, ref)`）。
-- [ ] **Step 2: 服务端会话**：每个 token 懒创建；`skynet.timeout(1, update)` 10ms 驱动；`recv` 得到的完整消息投递给对应 agent。
-- [ ] **Step 3: bot 集成 ikcp + 事件回环测试**：bot 发 `PING`，服务端回 `PONG`（同字节反转），断网模拟 `--loss 0.3 --delay 100` 下 100 条不重不漏。
+- [x] **Step 1: C 模块**：封装 `create/input/recv/update/send/setmtu/nodelay/wndsize/waitsnd`（实际用“返回值出包”而非回调重入 Lua，见备注①）。
+- [x] **Step 2: 服务端会话**：每个 token 懒创建；`skynet.timeout(1, update)` 10ms 驱动；`recv` 得到的完整消息投递给对应 agent。
+- [x] **Step 3: bot 集成 ikcp + 事件回环测试**：bot 发 `PING`，服务端回 `PONG`（同字节反转），断网模拟 `--loss 0.3 --delay 100` 下 100 条不重不漏。
 - [ ] **Step 4: Commit** `git commit -m "feat(net): kcp reliable event channel on server and bot"`
+
+> **执行备注（2026-12-15）**：① **C 模块改为“返回值出包”而非 Lua 回调**：`lua_kcp` 的 input/send/update 把 ikcp output 回调收集的包以字符串多返回值返回（无产出返回 0 个值），Lua 侧 `{ k:input(bytes) }` 逐包 `skynet.send("udp_rt","lua","kcp_out",th,pkt)` 发出——避免在 ikcp C 回调里重入 Lua（栈保护/错误传播复杂），语义等价；另提供 nodelay/wndsize/waitsnd。② **MTU 480**：`480 + 16B 协议头 = 496 ≤ udp_rt MAX_PKT(512)`（ikcp 默认 1400 会被 udp_rt 长度上限静默丢弃）；conv = token_hash（两端一致）。③ `kcp_rt`：会话懒创建（首个 ch=1 包到达时打 `KCP_SESSION_NEW`）；`skynet.timeout(1, loop)` 10ms 驱动（`now_ms = skynet.now()*10`，10ms 粒度对 interval=10 足够）；KCP 参数两端统一 `nodelay(1,10,2,1)` + `wndsize(256,256)`；`TOKENS` 映射由 agent login 时 `register_token` 写入（与 udp_rt 同款）。④ udp_rt：ch=1 要求已 HELLO 绑定（`BIND[th]`，回包要用地址；未绑定走 `bad_token` 丢弃），载荷从第 17 字节起无 type 字节；下行新增 `send_kcp` + dispatch `kcp_out`（ch=1、16B 头 + KCP 包）。⑤ **回环语义**：agent 收到 `kcp_msg` 把字节反转 `body:reverse()` 经 `kcp_rt send` 原路回发（PONG = reverse(PING)）；S2 起换成比赛事件处理。⑥ bot：`--kcp-test N` 为独立模式（login → UDP HELLO → sleep 30ms 等绑定 → 不进房直接测 ch=1，退出码 0/4）；`--loss p`/`--delay ms` 为 bot 端双向模拟（出/入 UDP 各按概率丢 + 固定延迟队列保序，RNG 固定种子）；每条 PING = `PING%04d`（8B），校验回包按序 == reverse(PING)；`kcp_client.h/.cpp` 复用 `server/luaclib/kcp/ikcp.c`（bot CMake 编 ikcp 静态库，`project(... C CXX)`，MinGW 自动识别 C 编译器）。⑦ 实测（连跑两遍均绿）：`--kcp-test 100` 干净 0.20s / 0.19s，`udp_pkts=13`（KCP 并包 + 捎带 ACK），100/100 bad=0 waitsnd=0；`--kcp-test 100 --loss 0.3 --delay 100` 1.32s / 0.85s，drops_tx/rx ≈ 2~9，100/100 按序不重不漏 bad=0；回归 tcp_login / room_flow / udp_move 全绿（`UDP_MOVE_OK z1=24.27`），双 bot 5s 移动回归 rc=0、z 一致（5.787/21.350/47.642/60/60，tick=150 snaps=150）；日志偶见 `socket: error on ... Connection reset by peer`（bot 退出强关 TCP，无害）。⑧ 临时脚本 `tools/_tmp/run_t11.sh` 已删，无残留进程。
 
 ---
 

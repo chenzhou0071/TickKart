@@ -66,6 +66,7 @@ skynet.start(function()
 			token = math.random(1, 2 ^ 31 - 1)
 			local pid = skynet.self()
 			skynet.send("udp_rt", "lua", "register_token", token, pid)
+			skynet.send("kcp_rt", "lua", "register_token", token, pid)
 			skynet.error("AGENT_LOGIN", conn_id, name_, pid)
 			skynet.ret(skynet.pack({ player_id = pid, token = token, udp_port = udp_port }))
 		elseif cmd == "push" then
@@ -74,6 +75,10 @@ skynet.start(function()
 		elseif cmd == "client_msg" then
 			local msg = ...
 			handle_client_msg(msg)
+		elseif cmd == "kcp_msg" then
+			-- S1 可靠通道回环测试（Task 11）：原字节反转回发（PING→PONG）；S2 起由比赛事件逻辑处理
+			local body = ...
+			skynet.send("kcp_rt", "lua", "send", token, body:reverse())
 		elseif cmd == "disconnect" then
 			skynet.error("AGENT_DISCONNECT", conn_id, name_)
 			leave_room()
