@@ -850,7 +850,7 @@ end
 - Consumes: `simcore` 的 C ABI 与 `shared/vectors/golden.json`。
 - Produces: `Protocol.EncodeHeader/DecodeHeader/EncodeInput/DecodeSnapshot`（与 C++ 逐字节一致）；`SimNative.SimStep(byte[] state, byte[] input, int n, float halfX, float halfZ)`。
 
-- [ ] **Step 1: 写失败测试**（读取仓库内 golden.json；Unity Test Framework EditMode）：
+- [x] **Step 1: 写失败测试**（读取仓库内 golden.json；Unity Test Framework EditMode）：
 ```csharp
 [Test]
 public void HeaderMatchesGolden() {
@@ -858,9 +858,11 @@ public void HeaderMatchesGolden() {
     Assert.AreEqual(Hex.Decode("4b54 01 00 01000000 00000000 efbeadde"), bytes);
 }
 ```
-- [ ] **Step 2: 在 Unity 中跑测试确认失败**（MCP `run_tests` 模式 EditMode，或 Test Runner 手动）。
-- [ ] **Step 3: 实现 Protocol.cs / SimNative.cs / 构建脚本**，重复 Step 2 至全绿。
+- [x] **Step 2: 在 Unity 中跑测试确认失败**（MCP `run_tests` 模式 EditMode，或 Test Runner 手动）。
+- [x] **Step 3: 实现 Protocol.cs / SimNative.cs / 构建脚本**，重复 Step 2 至全绿。
 - [ ] **Step 4: Commit**（含 `TickKart/Assets/Plugins/SimCore/simcore.dll`）：`git commit -m "feat(unity): protocol codec, native sim plugin, golden tests"`
+
+> **执行备注（2026-12-15）**：① **新增 2 个 asmdef（计划外必需）**：`TickKart/Assets/Scripts/TickKart.Runtime.asmdef`（程序集 `TickKart.Runtime`）+ `TickKart/Assets/Tests/EditMode/TickKart.EditModeTests.asmdef`（EditMode 测试程序集：引用 `TickKart.Runtime`、`UnityEngine.TestRunner`、`UnityEditor.TestRunner`，`precompiledReferences: nunit.framework.dll`，`defineConstraints: UNITY_INCLUDE_TESTS`）——asmdef 不能引用预定义程序集 Assembly-CSharp，运行时脚本先有自己的 asmdef 测试才能引用。② **Protocol.cs**（`namespace TickKart.Net`）：常量 Magic=0x544B/Version=1/ChUnreliable=0/ChKcp=1/MsgHello=0/MsgInput=1/MsgSnapshot=2/HeaderSize=16/KartWireSize=25/InputWireSize=8；`EncodeHeader(channel, seq, ack, tokenHash)`→16B；`DecodeHeader(byte[], out Header)` 及 `(byte[], offset, length, out Header)`（坏 magic/版本/长度不足返回 false）；`EncodeInput(uint[] ticks, sbyte[] steer, byte[] throttle, byte[] brake, byte[] buttons)` / `DecodeInput(...)`；`EncodeSnapshot(uint tick, KartState[] karts)` / `DecodeSnapshot(...)`；`KartState` struct（Id/X/Y/Z/Yaw/Speed/LastInputTick）；全小端显式读写，与 protocol.cpp 逐字节一致。③ **SimNative.cs**（`namespace TickKart.Sim`）：`[DllImport("simcore", CallingConvention.Cdecl)] sim_step`；`SimStep(byte[] state, byte[] input, int n, float halfX, float halfZ)`（state=n×25B KartState wire、input=n×13B KartInput wire，GCHandle pinned 传参，固定 `dt=1/30` 常量 TickDt，null/长度不足抛 ArgumentException）。④ **原生构建**：新增 `native_build/CMakeLists.txt`（`add_library(simcore SHARED ../simcore/src/sim.cpp)`，MSVC `/fp:precise` 与主工程一致，`WINDOWS_EXPORT_ALL_SYMBOLS ON` 自动导出 `extern "C" sim_step`）+ `native_build/build_windows.ps1`（优先 VS 2022 自带 cmake 3.31.6，fallback PATH；`-G "Visual Studio 17 2022" -A x64` → `--config Release` → 复制 `TickKart/Assets/Plugins/SimCore/simcore.dll`，打印 SIMCORE_DLL_OK）；`.gitignore` 追加 `/native_build/build/`。dumpbin /exports 确认导出 `sim_step`（dll 10752B）。⑤ **simcore.dll.meta 补全**：Unity 初次导入 meta 只有 guid（无平台段），手动补全 `PluginImporter`（Any enabled=0；Editor enabled=1 CPU=x86_64 OS=Windows；Standalone Win64 enabled=1 CPU=x86_64）后 refresh，Unity 保留该配置。⑥ **测试**（`ProtocolGoldenTests.cs`，9 项）：读 `Application.dataPath/../../shared/vectors/golden.json`（与 C++ gtest 共用同一份、同款 section/"hex" 提取，不引 JSON 库）；Header/Input/Snapshot 三条黄金逐字节对拍 + Decode 回读 + 坏 magic/短包拒绝；Sim：1 步公式精确校验（speed=(12-1.5)/30、z=speed*dt）、ThrottleMovesForward/SteeringTurnsYaw/BrakeStopsAndClampsZero/ArenaClampSlows（与 C++ test_sim.cpp 同断言范围）、多车独立推进。⑦ **TDD 红→绿**：Step 2 首次 refresh+run_tests 编译失败 `CS0234: TickKart.Net / TickKart.Sim does not exist`（job total=0）→ 红；实现后 MCP `run_tests` EditMode（assembly_names=TickKart.EditModeTests）**9 passed / 0 failed / 0 skipped**（0.52s），两次运行均绿，Console 0 error/warning。⑧ 新增 Unity 自动生成的目录/文件 `.meta`（Plugins/Scripts/Tests 及各子目录、cs/asmdef），dll 与 meta 入库（Step 4 待提交）。
 
 ---
 
