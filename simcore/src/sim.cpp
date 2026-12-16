@@ -1,23 +1,231 @@
 #include "simcore/sim.h"
+#include "simcore/track.h"
+
 #include <cmath>
-#include <algorithm>
+#include <cstring>
 
-static constexpr float ACCEL = 12.f, BRAKE = 20.f, DRAG = 1.5f;
-static constexpr float MAX_SPEED = 30.f, TURN_RATE = 2.6f, WALL_LOSS = 0.75f;
+static_assert(sizeof(KartState) == 50, "KartState must be packed 50B");
+static_assert(sizeof(KartInput) == 13, "KartInput must be packed 13B");
+static_assert(sizeof(Tuning) == 88, "Tuning must be 22 x f32 = 88B");
 
-void sim_step(KartState* ks, int n, const KartInput* ins, const float* half, float dt) {
-    for (int i = 0; i < n; ++i) {
-        KartState& k = ks[i];
-        const KartInput& in = ins[i];
-        k.speed += (in.throttle * ACCEL - in.brake * BRAKE - DRAG) * dt;
-        k.speed = std::clamp(k.speed, 0.f, MAX_SPEED);
-        float grip = 0.4f + 0.6f * std::min(k.speed / MAX_SPEED, 1.f);
-        k.yaw += in.steer * TURN_RATE * grip * dt;
-        k.x += std::sin(k.yaw) * k.speed * dt;
-        k.z += std::cos(k.yaw) * k.speed * dt;
-        if (k.x >  half[0]) { k.x =  half[0]; k.speed *= WALL_LOSS; }
-        if (k.x < -half[0]) { k.x = -half[0]; k.speed *= WALL_LOSS; }
-        if (k.z >  half[1]) { k.z =  half[1]; k.speed *= WALL_LOSS; }
-        if (k.z < -half[1]) { k.z = -half[1]; k.speed *= WALL_LOSS; }
+namespace {
+
+constexpr uint8_t DRIFT_NORMAL = 0;
+constexpr uint8_t DRIFT_CHARGING = 1;
+constexpr uint8_t DRIFT_BOOST = 2;
+
+inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+bool tuning_valid(const Tuning* t) {
+    float f[22];
+    std::memcpy(f, t, sizeof(f));
+    for (int i = 0; i < 22; ++i) {
+        if (!std::isfinite(f[i])) return false;
+        if (i == 11) {  // DRIFT_MIN_STEER 唯一允许为 0
+            if (!(f[i] >= 0.f)) return false;
+        } else if (!(f[i] > 0.f)) {
+            return false;
+        }
     }
+    return t->DRIFT_DECEL_END >= t->DRIFT_DECEL_START;
+}
+
+void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int blob_len,
+              float half_width, const Tuning& t, float dt) {
+    const float steer = clampf(raw_in.steer, -1.f, 1.f);
+    const float throttle = clampf(raw_in.throttle, 0.f, 1.f);
+    const float brake = clampf(raw_in.brake, 0.f, 1.f);
+    const bool drift_key = (raw_in.buttons & 1u) != 0;
+
+    // 入口快照：瞬移回拉与首帧判断
+    const float prev_x = k.x, prev_z = k.z;
+    const float prev_s = k.s;
+    const int prev_seg = (int)k.seg;
+    const uint8_t prev_next_cp = k.next_cp;
+    const uint8_t prev_laps = k.laps_done;
+
+    // 1) 漂移/Boost 状态机（用进入该步时的 speed）
+    if (k.drift_state == DRIFT_NORMAL) {
+        if (drift_key && std::fabs(steer) >= t.DRIFT_MIN_STEER && k.speed >= t.DRIFT_MIN_SPEED) {
+            k.drift_state = DRIFT_CHARGING;
+            k.drift_t = 0.f;  // 进入当 tick 不计入 drift_t
+        }
+    } else if (k.drift_state == DRIFT_CHARGING) {
+        if (!drift_key) {
+            if (k.drift_t >= t.DRIFT_CHARGE_TIME - 1e-4f) {
+                k.drift_state = DRIFT_BOOST;
+                k.boost_t = t.BOOST_TIME;  // 进入当 tick 不扣减 boost_t
+                k.drift_t = 0.f;
+            } else {
+                k.drift_state = DRIFT_NORMAL;
+                k.drift_t = 0.f;
+            }
+        } else {
+            float nt = k.drift_t + dt;
+            k.drift_t = nt < t.DRIFT_CHARGE_TIME ? nt : t.DRIFT_CHARGE_TIME;
+        }
+    } else if (k.drift_state == DRIFT_BOOST) {
+        k.boost_t -= dt;
+        if (k.boost_t <= 1e-4f) {
+            k.drift_state = DRIFT_NORMAL;
+            k.boost_t = 0.f;
+        }
+    } else {
+        k.drift_state = DRIFT_NORMAL;
+        k.drift_t = 0.f;
+        k.boost_t = 0.f;
+    }
+
+    // 2) 纵向输入分支
+    const bool boosting = (k.drift_state == DRIFT_BOOST);
+    const float vmax = boosting ? (t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR) : t.MAX_SPEED;
+    if (brake > 0.f) {
+        if (k.speed > 0.f) {
+            k.speed = std::fmax(0.f, k.speed - brake * t.BRAKE * dt);
+        } else if (throttle == 0.f) {
+            k.speed = std::fmax(-t.REVERSE_MAX_SPEED, k.speed - brake * t.REVERSE_ACCEL * dt);
+        }
+        // throttle > 0 且 speed <= 0：速度不变
+    } else if (throttle > 0.f) {
+        if (k.speed < vmax) {
+            k.speed += (throttle * t.ACCEL - t.DRAG) * dt;
+        }
+    } else if (k.speed > 0.f) {
+        k.speed = std::fmax(0.f, k.speed - t.DRAG * dt);
+    } else if (k.speed < 0.f) {
+        k.speed = std::fmin(0.f, k.speed + t.DRAG * dt);
+    }
+
+    // 漂移手刹减速（用状态机步更新后的 drift_t；只减到 0）
+    if (k.drift_state == DRIFT_CHARGING) {
+        float p = clampf(k.drift_t / t.DRIFT_CHARGE_TIME, 0.f, 1.f);
+        float decel = t.DRIFT_DECEL_START + (t.DRIFT_DECEL_END - t.DRIFT_DECEL_START) * p;
+        k.speed = std::fmax(0.f, k.speed - decel * dt);
+    }
+    // Boost 推力（不依赖油门，封顶 Boost 极速）
+    if (k.drift_state == DRIFT_BOOST) {
+        k.speed = std::fmin(vmax, k.speed + t.BOOST_ACCEL * dt);
+    }
+    // 超速回落 + 倒车下限
+    if (k.speed > vmax) {
+        k.speed = std::fmax(vmax, k.speed - t.OVERSPEED_DECEL * dt);
+    }
+    if (k.speed < -t.REVERSE_MAX_SPEED) {
+        k.speed = -t.REVERSE_MAX_SPEED;
+    }
+
+    // 3) 转向与位置积分（倒车转向同向）
+    float grip = t.GRIP_MIN + (1.f - t.GRIP_MIN) * std::fmin(std::fabs(k.speed) / t.MAX_SPEED, 1.f);
+    float turn_gain = (k.drift_state == DRIFT_CHARGING) ? t.DRIFT_TURN_GAIN : 1.f;
+    k.yaw += steer * t.TURN_RATE * grip * turn_gain * dt;
+    k.x += std::sin(k.yaw) * k.speed * dt;
+    k.z += std::cos(k.yaw) * k.speed * dt;
+
+    // 4) 投影 / 瞬移防线 / 检查点圈数（tc_track_advance）
+    if (k.wall_cd > 0.f) {
+        k.wall_cd -= dt;
+        if (k.wall_cd < 0.f) k.wall_cd = 0.f;
+    }
+    tc_track_step st;
+    int rc = tc_track_advance(blob, blob_len, dt, t.MAX_SPEED, t.BOOST_MAX_SPEED_FACTOR,
+                              prev_x, prev_z, k.x, k.z, prev_s, prev_seg, prev_next_cp, prev_laps, &st);
+    if (rc != 0) {
+        // track 已在 sim_step 入口校验，此处不应失败；保护性退回
+        k.drift_state = DRIFT_NORMAL;
+        return;
+    }
+    k.x = st.x;
+    k.z = st.z;
+    k.s = st.s;
+    k.seg = (uint16_t)st.seg;
+    k.next_cp = st.next_cp;
+    k.laps_done = st.laps_done;
+
+    // 边界夹取（撞墙减速，冷却）：瞬移回拉 tick 不做
+    if (!st.teleported) {
+        tc_projection p = tc_track_project(blob, blob_len, k.x, k.z, st.seg);
+        if (std::fabs(p.lateral) > half_width) {
+            float tx = 0.f, tz = 1.f;
+            tc_track_tangent(blob, blob_len, p.seg, &tx, &tz);
+            float cl = p.lateral > 0.f ? half_width : -half_width;
+            k.x = p.cx + tz * cl;
+            k.z = p.cz - tx * cl;
+            if (k.wall_cd <= 0.f) {
+                k.speed *= t.WALL_LOSS;
+                k.wall_cd = t.WALL_COOLDOWN;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
+                        const uint8_t* track_blob, int track_len,
+                        const Tuning* tuning, float dt) {
+    if (!karts || !inputs || count <= 0) return -1;
+    if (!std::isfinite(dt) || !(dt > 0.f)) return -2;
+    if (!tuning) return -3;
+    if (!tuning_valid(tuning)) return -3;
+    if (!track_blob) return -4;
+    int terr = tc_track_validate(track_blob, track_len);
+    if (terr != 0) return -4;
+
+    const TrackHeader* th = reinterpret_cast<const TrackHeader*>(track_blob);
+    const float half_width = th->road_width * 0.5f;
+
+    for (int i = 0; i < count; ++i) {
+        step_one(karts[i], inputs[i], track_blob, track_len, half_width, *tuning, dt);
+    }
+
+    // 5) 车车碰撞：i<j 按槽位升序两两配对，每对一次
+    const float min_d = 2.f * tuning->CAR_RADIUS;
+    for (int i = 0; i < count; ++i) {
+        for (int j = i + 1; j < count; ++j) {
+            float dx = karts[j].x - karts[i].x;
+            float dz = karts[j].z - karts[i].z;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < min_d * min_d) {
+                float d = std::sqrt(d2);
+                float nx = 1.f, nz = 0.f;
+                if (d > 1e-6f) {
+                    nx = dx / d;
+                    nz = dz / d;
+                }
+                float push = (min_d - d) * 0.5f;
+                karts[i].x -= nx * push;
+                karts[i].z -= nz * push;
+                karts[j].x += nx * push;
+                karts[j].z += nz * push;
+                karts[i].speed *= tuning->CAR_LOSS;
+                karts[j].speed *= tuning->CAR_LOSS;
+            }
+        }
+    }
+
+    // 6) 碰撞后仅边界夹取（不扣速）
+    for (int i = 0; i < count; ++i) {
+        KartState& k = karts[i];
+        tc_projection p = tc_track_project(track_blob, track_len, k.x, k.z, (int)k.seg);
+        if (std::fabs(p.lateral) > half_width) {
+            float tx = 0.f, tz = 1.f;
+            tc_track_tangent(track_blob, track_len, p.seg, &tx, &tz);
+            float cl = p.lateral > 0.f ? half_width : -half_width;
+            k.x = p.cx + tz * cl;
+            k.z = p.cz - tx * cl;
+        }
+    }
+
+    // 7) flags / 固定字段
+    for (int i = 0; i < count; ++i) {
+        KartState& k = karts[i];
+        uint8_t flags = 0;
+        if (inputs[i].buttons & 1u) flags |= 1u;
+        if (k.drift_state == DRIFT_BOOST) flags |= 2u;
+        if (k.speed < 0.f) flags |= 4u;
+        k.flags = flags;
+        k.y = 0.f;
+        k.reserved = 0;
+    }
+    return 0;
 }

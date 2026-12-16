@@ -1,39 +1,414 @@
 #include <gtest/gtest.h>
 #include "simcore/sim.h"
+#include "simcore/track.h"
+#include <cmath>
+#include <cstring>
+#include <vector>
 
-TEST(Sim, ThrottleMovesForward) {
-    // 约定 forward = (sin(yaw), cos(yaw))，yaw=0 朝 +z（与 Unity 一致）
-    KartState k{1, 0, 0, 0, 0, 0, 0};
-    KartInput in[1] = {{0.f, 1.f, 0.f, 0}};
-    float half[2] = {50.f, 50.f};
-    for (int i = 0; i < 30; ++i) sim_step(&k, 1, in, half, 1.f/30.f);
-    EXPECT_FLOAT_EQ(k.x, 0.f);       // 直行 yaw=0 不偏航
-    EXPECT_GT(k.z, 3.0f);            // 1s 加速后应前进超过 3m
-    EXPECT_LT(k.z, 15.0f);
+namespace {
+
+std::vector<uint8_t> MakeSquareTrack(float road_width, float edge = 200.f) {
+    const float dx[4] = {0.f, 1.f, 0.f, -1.f};
+    const float dz[4] = {1.f, 0.f, -1.f, 0.f};
+    const int per_side = (int)std::lround(edge / 0.5f);
+    const int n = per_side * 4;
+    std::vector<uint8_t> blob(TC_TRACK_HEADER_SIZE + n * TC_TRACK_POINT_SIZE, 0);
+    TrackHeader h{};
+    h.magic = TC_TRACK_MAGIC;
+    h.version = TC_TRACK_VERSION;
+    h.point_count = (uint32_t)n;
+    h.checkpoint_count = TC_TRACK_CHECKPOINTS;
+    h.length = edge * 4.f;
+    h.road_width = road_width;
+    std::memcpy(blob.data(), &h, sizeof(h));
+    TrackPoint* pts = reinterpret_cast<TrackPoint*>(blob.data() + TC_TRACK_HEADER_SIZE);
+    float px = 0.f, pz = 0.f;
+    int side = 0, k = 0;
+    for (int i = 0; i < n; ++i) {
+        pts[i].x = px;
+        pts[i].z = pz;
+        pts[i].s = i * 0.5f;
+        px += dx[side] * 0.5f;
+        pz += dz[side] * 0.5f;
+        k++;
+        if (k == per_side) {
+            k = 0;
+            side++;
+            if (side == 1) { px = 0.f; pz = edge; }
+            else if (side == 2) { px = edge; pz = edge; }
+            else if (side == 3) { px = edge; pz = 0.f; }
+            else { px = 0.f; pz = 0.f; }
+        }
+    }
+    return blob;
 }
 
-TEST(Sim, SteeringTurnsYaw) {
-    KartState k{1, 0, 0, 0, 0, 10, 0};
-    KartInput in[1] = {{1.f, 1.f, 0.f, 0}};
-    float half[2] = {50.f, 50.f};
-    for (int i = 0; i < 15; ++i) sim_step(&k, 1, in, half, 1.f/30.f);
-    EXPECT_GT(k.yaw, 0.05f);
+Tuning MakeTuning() {
+    Tuning t{};
+    t.MAX_SPEED = 30.f;
+    t.ACCEL = 12.f;
+    t.BRAKE = 20.f;
+    t.DRAG = 1.5f;
+    t.REVERSE_MAX_SPEED = 6.f;
+    t.REVERSE_ACCEL = 6.f;
+    t.OVERSPEED_DECEL = 12.f;
+    t.TURN_RATE = 2.6f;
+    t.GRIP_MIN = 0.4f;
+    t.DRIFT_CHARGE_TIME = 1.2f;
+    t.DRIFT_MIN_SPEED = 5.f;
+    t.DRIFT_MIN_STEER = 0.2f;
+    t.DRIFT_DECEL_START = 4.f;
+    t.DRIFT_DECEL_END = 15.f;
+    t.DRIFT_TURN_GAIN = 1.35f;
+    t.BOOST_TIME = 1.5f;
+    t.BOOST_MAX_SPEED_FACTOR = 1.3f;
+    t.BOOST_ACCEL = 15.f;
+    t.WALL_LOSS = 0.75f;
+    t.WALL_COOLDOWN = 0.25f;
+    t.CAR_RADIUS = 1.2f;
+    t.CAR_LOSS = 0.85f;
+    return t;
 }
 
-TEST(Sim, BrakeStopsAndClampsZero) {
-    KartState k{1, 0, 0, 0, 0, 5, 0};
-    KartInput in[1] = {{0.f, 0.f, 1.f, 0}};
-    float half[2] = {50.f, 50.f};
-    for (int i = 0; i < 60; ++i) sim_step(&k, 1, in, half, 1.f/30.f);
-    EXPECT_FLOAT_EQ(k.speed, 0.f);
+KartState MakeKart(float x, float z, float yaw, float speed, uint8_t id = 0) {
+    KartState k{};
+    k.id = id;
+    k.x = x;
+    k.y = 0.f;
+    k.z = z;
+    k.yaw = yaw;
+    k.speed = speed;
+    k.s = 0.f;
+    k.laps_done = 0;
+    k.next_cp = 1;
+    k.rank = (uint8_t)(id + 1);
+    k.drift_state = 0;
+    k.flags = 0;
+    k.seg = TC_TRACK_NO_SEG;
+    return k;
 }
 
-TEST(Sim, ArenaClampSlows) {
-    // yaw = pi/2 朝 +x 方向，确保本步真的会撞到 x=50 的墙
-    KartState k{1, 49.9f, 0, 0, 1.5707964f, 30, 0};
-    KartInput in[1] = {{0.f, 1.f, 0.f, 0}};
-    float half[2] = {50.f, 50.f};
-    sim_step(&k, 1, in, half, 1.f/30.f);
-    EXPECT_LE(k.x, 50.0f);
-    EXPECT_LT(k.speed, 30.0f);
+struct Sim1 {
+    std::vector<uint8_t> track;
+    Tuning tuning;
+    KartState k;
+    KartInput in;
+    Sim1(const std::vector<uint8_t>& tr, KartState kart)
+        : track(tr), tuning(MakeTuning()), k(kart), in{0.f, 0.f, 0.f, 0} {}
+    void Step(int n = 1) {
+        for (int i = 0; i < n; ++i) {
+            ASSERT_EQ(sim_step(&k, 1, &in, track.data(), (int)track.size(), &tuning, 1.f / 30.f), 0);
+        }
+    }
+};
+
+}  // namespace
+
+TEST(Vehicle, ThrottleAcceleratesAndCapsAt30) {
+    auto track = MakeSquareTrack(500.f);
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 0.f));
+    s.in.throttle = 1.f;
+    s.Step(30);
+    EXPECT_NEAR(s.k.speed, 10.5f, 0.02f);  // 净加速 (12-1.5) m/s² × 1s
+    EXPECT_GT(s.k.z, 5.0f);
+    EXPECT_LT(s.k.z, 5.9f);
+    EXPECT_NEAR(s.k.x, 0.f, 1e-4f);
+    s.Step(90);  // 共 4s
+    EXPECT_NEAR(s.k.speed, 30.f, 0.01f);
+    EXPECT_EQ((int)s.k.drift_state, 0);
+}
+
+TEST(Vehicle, BrakeStopsThenReversesAndDragReturnsToZero) {
+    auto track = MakeSquareTrack(500.f);
+    // 刹车不倒退穿 0：speed=0.3 单 tick 刹车 → 0
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 0.3f));
+        s.in.brake = 1.f;
+        s.Step();
+        EXPECT_FLOAT_EQ(s.k.speed, 0.f);
+    }
+    // 停稳后继续刹车进入倒车，极速 -6；松键 DRAG 回 0
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 10.f));
+    s.in.brake = 1.f;
+    for (int i = 0; i < 60; ++i) {
+        s.Step();
+        EXPECT_GE(s.k.speed, -6.0001f);
+    }
+    EXPECT_NEAR(s.k.speed, -6.f, 0.01f);  // 倒车极速 = 前进的 20%
+    EXPECT_LT(s.k.z, 0.f);                // yaw=0 前进 +z，倒车向 -z
+    EXPECT_NE(s.k.flags & 4, 0);          // flags bit2 倒车
+    s.in.brake = 0.f;
+    s.Step(150);  // 松键 5s 自然阻力回 0 不穿 0
+    EXPECT_FLOAT_EQ(s.k.speed, 0.f);
+    EXPECT_EQ(s.k.flags & 4, 0);
+    // 油门+刹车同按且 speed<=0：速度不变（不前进不倒车）
+    {
+        Sim1 b(track, MakeKart(0.f, 0.f, 0.f, 0.f));
+        b.in.throttle = 1.f;
+        b.in.brake = 1.f;
+        b.Step(10);
+        EXPECT_FLOAT_EQ(b.k.speed, 0.f);
+    }
+}
+
+TEST(Vehicle, ReverseSteerSameDirection) {
+    auto track = MakeSquareTrack(500.f);
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, -6.f));
+    s.in.brake = 1.f;
+    s.in.steer = 1.f;
+    s.Step(15);
+    EXPECT_GT(s.k.yaw, 0.05f);  // 倒车转向与前进同向（yaw 正向）
+    EXPECT_NEAR(s.k.speed, -6.f, 0.01f);
+    // 倒车不能进入漂移
+    s.in.buttons = 1;
+    s.Step(5);
+    EXPECT_EQ((int)s.k.drift_state, 0);
+    EXPECT_EQ(s.k.flags & 2, 0);
+}
+
+TEST(Vehicle, SteeringGripScalesWithSpeed) {
+    auto track = MakeSquareTrack(500.f);
+    // 高速满抓地：speed=30 全油门保持 30，grip=1 → yaw += 2.6/30
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+        s.in.throttle = 1.f;
+        s.in.steer = 1.f;
+        s.Step();
+        EXPECT_NEAR(s.k.speed, 30.f, 0.001f);
+        EXPECT_NEAR(s.k.yaw, 2.6f / 30.f, 1e-4f);
+    }
+    // 低速：grip=GRIP_MIN=0.4 → yaw += 2.6*0.4/30
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 0.f));
+        s.in.steer = 1.f;
+        s.Step();
+        EXPECT_NEAR(s.k.speed, 0.f, 1e-5f);
+        EXPECT_NEAR(s.k.yaw, 2.6f * 0.4f / 30.f, 1e-4f);
+    }
+}
+
+TEST(Vehicle, DriftEntryConditions) {
+    auto track = MakeSquareTrack(500.f);
+    {
+        Sim1 s(track, MakeKart(0, 0, 0, 4.9f));
+        s.in.throttle = 1.f; s.in.steer = 1.f; s.in.buttons = 1;
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 0);  // 速度 < 5
+    }
+    {
+        Sim1 s(track, MakeKart(0, 0, 0, 10.f));
+        s.in.throttle = 1.f; s.in.steer = 0.1f; s.in.buttons = 1;
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 0);  // |steer| < 0.2
+    }
+    {
+        Sim1 s(track, MakeKart(0, 0, 0, 10.f));
+        s.in.throttle = 1.f; s.in.steer = 1.f; s.in.buttons = 0;
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 0);  // 未按漂移键
+    }
+    {
+        Sim1 s(track, MakeKart(0, 0, 0, 10.f));
+        s.in.throttle = 1.f; s.in.steer = 0.2f; s.in.buttons = 1;
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 1);  // 进入 DriftCharging
+        EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);   // 进入当 tick 不计 drift_t
+        EXPECT_NE(s.k.flags & 1, 0);         // bit0 漂移键
+        EXPECT_EQ(s.k.flags & 2, 0);
+    }
+}
+
+TEST(Vehicle, DriftCharge36TicksAndDecelRamp) {
+    auto track = MakeSquareTrack(500.f);
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+    s.in.throttle = 1.f;
+    s.in.steer = 0.3f;
+    s.in.buttons = 1;
+    // 第 1 tick 进入：drift_t=0，手刹 4 m/s² → 30 - 4/30 ≈ 29.867
+    s.Step();
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);
+    EXPECT_NEAR(s.k.speed, 30.f - 4.f / 30.f, 0.01f);
+    // 再 35 tick：drift_t=35/30 未满，前约 1.2s 速度基本维持高位
+    s.Step(35);
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_NEAR(s.k.drift_t, 35.f / 30.f, 1e-3f);
+    EXPECT_GT(s.k.speed, 28.0f);
+    EXPECT_LE(s.k.speed, 30.01f);
+    // 第 37 tick：累计 36 次 → 1.2s 满蓄（容差判定），约 28.8
+    s.Step();
+    EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
+    EXPECT_NEAR(s.k.speed, 28.8f, 0.35f);
+    // 满蓄后继续按住：手刹 15 m/s² 保持，掉速加剧（1.5s≈27.4，2s≈25.2，3s≈20.7，4s≈16.2）
+    s.Step(9);
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_NEAR(s.k.speed, 27.4f, 0.4f);
+    s.Step(15);
+    EXPECT_NEAR(s.k.speed, 25.2f, 0.5f);
+    s.Step(30);
+    EXPECT_NEAR(s.k.speed, 20.7f, 0.6f);
+    s.Step(30);
+    EXPECT_NEAR(s.k.speed, 16.2f, 0.7f);
+    EXPECT_LT(s.k.speed, 17.5f);
+    // 满蓄一直按住约 7.6s 被拖停（当前已 4.03s，再 180 tick）；仍保持蓄力态直到松手
+    s.Step(180);
+    EXPECT_FLOAT_EQ(s.k.speed, 0.f);
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
+}
+
+TEST(Vehicle, DriftReleaseNotChargedNoBoost) {
+    auto track = MakeSquareTrack(500.f);
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+    s.in.throttle = 1.f;
+    s.in.steer = 0.3f;
+    s.in.buttons = 1;
+    s.Step(20);  // 蓄力未满
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    float before = s.k.speed;
+    s.in.buttons = 0;
+    s.Step();
+    EXPECT_EQ((int)s.k.drift_state, 0);  // 回 Normal
+    EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);   // 无 Boost
+    EXPECT_EQ(s.k.flags & 2, 0);
+    EXPECT_LE(s.k.speed, before + (12.f - 1.5f) / 30.f + 0.01f);  // 仅正常油门，无 Boost 突增
+    s.Step(10);
+    EXPECT_EQ((int)s.k.drift_state, 0);
+    EXPECT_LT(s.k.speed, 30.01f);
+}
+
+TEST(Vehicle, DriftFullyChargedReleaseBoosts) {
+    auto track = MakeSquareTrack(500.f);
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+    s.in.throttle = 1.f;
+    s.in.steer = 0.3f;
+    s.in.buttons = 1;
+    s.Step(37);  // 进入 + 36 tick 蓄满
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
+    float charged = s.k.speed;  // ≈28.78
+    // 松手立即 Boost：进入当 tick 不扣 boost_t，当 tick 即享受 Boost 推力 +0.85
+    s.in.buttons = 0;
+    s.in.steer = 0.f;
+    s.Step();
+    EXPECT_EQ((int)s.k.drift_state, 2);
+    EXPECT_FLOAT_EQ(s.k.boost_t, 1.5f);
+    EXPECT_NE(s.k.flags & 2, 0);
+    EXPECT_NEAR(s.k.speed, charged + (15.f + 12.f - 1.5f) / 30.f, 0.02f);
+    // 共 45 tick Boost（含进入 tick），封顶 39
+    for (int i = 0; i < 43; ++i) {
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 2);
+        EXPECT_LE(s.k.speed, 39.0001f);
+    }
+    s.Step();  // 第 45 个 Boost tick
+    EXPECT_EQ((int)s.k.drift_state, 2);
+    EXPECT_NEAR(s.k.speed, 39.f, 0.001f);
+    // 第 46 tick：回 Normal，flags bit1 清除，超速回落 -12 m/s²（-0.4/tick）
+    s.Step();
+    EXPECT_EQ((int)s.k.drift_state, 0);
+    EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);
+    EXPECT_EQ(s.k.flags & 2, 0);
+    EXPECT_NEAR(s.k.speed, 38.6f, 0.01f);
+    // 约 0.75s 回落到 30
+    s.Step(22);
+    EXPECT_NEAR(s.k.speed, 30.f, 0.01f);
+}
+
+TEST(Vehicle, WallClampSlidesAndCooldownLoss) {
+    auto track = MakeSquareTrack(10.f);  // 半宽 5；边 0 中心线 x=0, z∈[0,200]
+    // 垂直撞墙：x=4.9 朝 +x（yaw=π/2），speed=20 → 夹回 x=5，speed×0.75，冷却 0.25
+    Sim1 s(track, MakeKart(4.9f, 10.f, 1.5707964f, 20.f));
+    s.Step();
+    EXPECT_NEAR(s.k.x, 5.f, 1e-3f);
+    EXPECT_NEAR(s.k.speed, (20.f - 1.5f / 30.f) * 0.75f, 0.01f);
+    EXPECT_NEAR(s.k.wall_cd, 0.25f, 1e-4f);
+    // 下一 tick 仍贴墙：只夹位置不减速（仅自然阻力）
+    float v1 = s.k.speed;
+    s.Step();
+    EXPECT_NEAR(s.k.x, 5.f, 1e-3f);
+    EXPECT_NEAR(s.k.speed, v1 - 1.5f / 30.f, 0.005f);
+    EXPECT_LT(s.k.wall_cd, 0.25f);
+    // 冷却结束（第 9 tick）再次贴墙才再次 ×0.75
+    s.Step(6);
+    float before_hit = s.k.speed;
+    s.Step();
+    EXPECT_NEAR(s.k.wall_cd, 0.25f, 1e-4f);
+    EXPECT_NEAR(s.k.speed, (before_hit - 1.5f / 30.f) * 0.75f, 0.01f);
+    // 沿墙滑动不穿墙：x=5.3 平行 +z（yaw=0）→ 夹回 x=5 并继续沿 z 前进
+    Sim1 w(track, MakeKart(5.3f, 10.f, 0.f, 20.f));
+    w.Step();
+    EXPECT_NEAR(w.k.x, 5.f, 1e-3f);
+    float z1 = w.k.z;
+    w.Step(4);
+    EXPECT_LE(w.k.x, 5.001f);
+    EXPECT_GT(w.k.z, z1 + 1.5f);
+}
+
+TEST(Vehicle, CarCollisionSeparatesAndSlows) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
+    // 间距 1.0 < 2r=2.4 → 沿连线各推开 0.7，双方 speed×0.85
+    KartState k[2] = {MakeKart(0.f, 0.f, 0.f, 20.f, 0), MakeKart(0.f, 1.f, 0.f, 20.f, 1)};
+    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    float d = std::hypot(k[1].x - k[0].x, k[1].z - k[0].z);
+    EXPECT_NEAR(d, 2.4f, 1e-3f);
+    float expect_speed = (20.f - 1.5f / 30.f) * 0.85f;
+    EXPECT_NEAR(k[0].speed, expect_speed, 0.01f);
+    EXPECT_NEAR(k[1].speed, expect_speed, 0.01f);
+    // 完全重叠 d≈0：固定方向 (1,0)，各推开 1.2
+    KartState k2[2] = {MakeKart(0.f, 0.f, 0.f, 10.f, 0), MakeKart(0.f, 0.f, 0.f, 10.f, 1)};
+    ASSERT_EQ(sim_step(k2, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_NEAR(k2[1].x - k2[0].x, 2.4f, 1e-3f);
+    EXPECT_NEAR(k2[1].z - k2[0].z, 0.f, 1e-3f);
+    EXPECT_NEAR(k2[0].speed, (10.f - 1.5f / 30.f) * 0.85f, 0.01f);
+}
+
+TEST(Vehicle, FixedDtConsistent) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartInput in{0.f, 1.f, 0.f, 0};
+    KartState a = MakeKart(0.f, 0.f, 0.f, 0.f);
+    for (int i = 0; i < 30; ++i) ASSERT_EQ(sim_step(&a, 1, &in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    KartState b = MakeKart(0.f, 0.f, 0.f, 0.f);
+    for (int i = 0; i < 60; ++i) ASSERT_EQ(sim_step(&b, 1, &in, track.data(), (int)track.size(), &t, 1.f / 60.f), 0);
+    EXPECT_NEAR(a.speed, b.speed, 1e-3f);
+    EXPECT_NEAR(a.speed, 10.5f, 0.02f);
+    EXPECT_NEAR(a.z, b.z, 0.12f);
+}
+
+TEST(Sim, StepRejectsInvalidArgsAndTracksProgress) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartState k = MakeKart(0.f, 0.f, 0.f, 10.f);
+    KartInput in{0.f, 1.f, 0.f, 0};
+    EXPECT_EQ(sim_step(nullptr, 1, &in, track.data(), (int)track.size(), &t, 1.f / 30.f), -1);
+    EXPECT_EQ(sim_step(&k, 0, &in, track.data(), (int)track.size(), &t, 1.f / 30.f), -1);
+    EXPECT_EQ(sim_step(&k, 1, &in, track.data(), (int)track.size(), &t, 0.f), -2);
+    Tuning bad = MakeTuning();
+    bad.MAX_SPEED = 0.f;
+    EXPECT_EQ(sim_step(&k, 1, &in, track.data(), (int)track.size(), &bad, 1.f / 30.f), -3);
+    bad = MakeTuning();
+    bad.DRIFT_MIN_STEER = 0.f;  // 唯一允许为 0 的字段
+    EXPECT_EQ(sim_step(&k, 1, &in, track.data(), (int)track.size(), &bad, 1.f / 30.f), 0);
+    EXPECT_EQ(sim_step(&k, 1, &in, nullptr, 0, &t, 1.f / 30.f), -4);
+    // 正常 tick 后写入投影进度与 flags
+    KartState p = MakeKart(0.f, 0.f, 0.f, 10.f);
+    ASSERT_EQ(sim_step(&p, 1, &in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_NE(p.seg, (uint16_t)TC_TRACK_NO_SEG);
+    EXPECT_GT(p.s, 0.f);
+    EXPECT_GT(p.z, 0.f);
+    EXPECT_EQ((int)p.laps_done, 0);
+    EXPECT_EQ((int)p.next_cp, 1);
+    EXPECT_EQ((int)p.rank, 1);  // rank 由规则层回填，sim 不动
+    EXPECT_EQ((int)p.reserved, 0);
+    EXPECT_FLOAT_EQ(p.y, 0.f);
+    EXPECT_EQ((int)p.flags, 0);
+    // 倒车 flags bit2
+    KartState r = MakeKart(0.f, 50.f, 0.f, -2.f);
+    KartInput br{0.f, 0.f, 1.f, 0};
+    ASSERT_EQ(sim_step(&r, 1, &br, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_LT(r.speed, 0.f);
+    EXPECT_NE(r.flags & 4, 0);
 }

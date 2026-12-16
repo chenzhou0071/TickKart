@@ -1,7 +1,7 @@
 #include "simcore/protocol.h"
 #include <string.h>
 
-static_assert(sizeof(KartState) == TC_KART_WIRE_SIZE, "KartState must be packed 25B (wire layout)");
+static_assert(sizeof(SnapshotKart) == TC_KART_WIRE_SIZE, "SnapshotKart must be packed 29B (wire layout)");
 static_assert(sizeof(KartInput) == 13, "KartInput must be packed 13B (wire layout)");
 
 namespace {
@@ -89,16 +89,15 @@ int tc_decode_input(const uint8_t* in, int len, uint32_t* ticks, int8_t* steer,
     return need;
 }
 
-int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const void* karts, int n) {
+int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const SnapshotKart* karts, int n) {
     if (!out || !karts || n < 0 || n > 255) return -1;
     int need = 5 + n * TC_KART_WIRE_SIZE;
     if (cap < need) return -1;
     put_u32(out, tick);
     out[4] = (uint8_t)n;
     uint8_t* p = out + 5;
-    const KartState* ks = (const KartState*)karts;
     for (int i = 0; i < n; ++i) {
-        const KartState& k = ks[i];
+        const SnapshotKart& k = karts[i];
         put_u8(p++, k.id);
         put_f32(p, k.x); p += 4;
         put_f32(p, k.y); p += 4;
@@ -106,20 +105,23 @@ int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const void* karts, 
         put_f32(p, k.yaw); p += 4;
         put_f32(p, k.speed); p += 4;
         put_u32(p, k.last_input_tick); p += 4;
+        put_u8(p++, k.laps_done);
+        put_u8(p++, k.rank);
+        put_u8(p++, k.drift_state);
+        put_u8(p++, k.flags);
     }
     return need;
 }
 
-int tc_decode_snapshot(const uint8_t* in, int len, uint32_t* tick, void* karts, int* out_n) {
+int tc_decode_snapshot(const uint8_t* in, int len, uint32_t* tick, SnapshotKart* karts, int* out_n) {
     if (!in || !karts || len < 5) return -1;
     uint32_t t = get_u32(in);
     int n = in[4];
     int need = 5 + n * TC_KART_WIRE_SIZE;
     if (len < need) return -1;
     const uint8_t* p = in + 5;
-    KartState* ks = (KartState*)karts;
     for (int i = 0; i < n; ++i) {
-        KartState& k = ks[i];
+        SnapshotKart& k = karts[i];
         k.id = get_u8(p++);
         k.x = get_f32(p); p += 4;
         k.y = get_f32(p); p += 4;
@@ -127,6 +129,10 @@ int tc_decode_snapshot(const uint8_t* in, int len, uint32_t* tick, void* karts, 
         k.yaw = get_f32(p); p += 4;
         k.speed = get_f32(p); p += 4;
         k.last_input_tick = get_u32(p); p += 4;
+        k.laps_done = get_u8(p++);
+        k.rank = get_u8(p++);
+        k.drift_state = get_u8(p++);
+        k.flags = get_u8(p++);
     }
     if (tick) *tick = t;
     if (out_n) *out_n = n;

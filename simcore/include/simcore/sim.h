@@ -3,12 +3,56 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* pack(1)：内存布局即线上格式（KartState=25B / KartInput=13B），snapshot/blob 可直接按字节收发 */
+/* pack(1)：内存布局即 blob 格式（KartState=50B / KartInput=13B / Tuning=88B） */
 #pragma pack(push, 1)
-typedef struct { uint8_t id; float x, y, z; float yaw; float speed; uint32_t last_input_tick; } KartState;
+typedef struct {
+    uint8_t id;
+    float x, y, z;
+    float yaw;
+    float speed;
+    uint32_t last_input_tick;
+    float s;         /* 归一化赛道进度 [0,1) */
+    float drift_t;   /* 当前蓄力累计秒 */
+    float boost_t;   /* Boost 剩余秒 */
+    float wall_cd;   /* 撞墙减速冷却剩余秒 */
+    uint8_t laps_done;
+    uint8_t next_cp;     /* 下一个应通过检查点 1..8（8=终点线） */
+    uint8_t rank;        /* 名次 1..4（规则层回填，sim 不改） */
+    uint8_t drift_state; /* 0=Normal 1=DriftCharging 2=Boost */
+    uint8_t flags;       /* bit0 漂移键；bit1 Boost；bit2 倒车；bit3-7 预留 */
+    uint16_t seg;        /* 投影缓存段索引；0xFFFF=无缓存 */
+    uint16_t reserved;
+} KartState;
 typedef struct { float steer; float throttle; float brake; uint8_t buttons; } KartInput;
+typedef struct {
+    float MAX_SPEED;
+    float ACCEL;
+    float BRAKE;
+    float DRAG;
+    float REVERSE_MAX_SPEED;
+    float REVERSE_ACCEL;
+    float OVERSPEED_DECEL;
+    float TURN_RATE;
+    float GRIP_MIN;
+    float DRIFT_CHARGE_TIME;
+    float DRIFT_MIN_SPEED;
+    float DRIFT_MIN_STEER;
+    float DRIFT_DECEL_START;
+    float DRIFT_DECEL_END;
+    float DRIFT_TURN_GAIN;
+    float BOOST_TIME;
+    float BOOST_MAX_SPEED_FACTOR;
+    float BOOST_ACCEL;
+    float WALL_LOSS;
+    float WALL_COOLDOWN;
+    float CAR_RADIUS;
+    float CAR_LOSS;
+} Tuning;
 #pragma pack(pop)
-void sim_step(KartState* karts, int count, const KartInput* inputs, const float* arena_half, float dt);
+/* 返回 0=OK；-1 空指针/数量；-2 dt 非法；-3 tuning 非法；-4 track 非法 */
+int sim_step(KartState* karts, int count, const KartInput* inputs,
+             const uint8_t* track_blob, int track_len,
+             const Tuning* tuning, float dt);
 #ifdef __cplusplus
 }
 #endif
