@@ -1,0 +1,258 @@
+-- S2 规则层：数值校验与打包、发车状态、事件与稳定名次、完赛与结果表。
+-- 约定：karts / race_slots / inputs / prev_laps / last_lap_ms / finished / finish_time_ms
+-- 均为 1 基数组，下标 i 对应 slot = i - 1、karts[i].id = i - 1；
+-- finished_order 的元素是 karts 的下标 i（1..n），不是 pid 或 slot。
+local cfg = require "config"
+
+local M = {}
+
+M.TUNING_FIELDS = {
+	"MAX_SPEED", "ACCEL", "BRAKE", "DRAG", "REVERSE_MAX_SPEED", "REVERSE_ACCEL",
+	"OVERSPEED_DECEL", "TURN_RATE", "GRIP_MIN", "DRIFT_CHARGE_TIME", "DRIFT_MIN_SPEED",
+	"DRIFT_MIN_STEER", "DRIFT_DECEL_START", "DRIFT_DECEL_END", "DRIFT_TURN_GAIN",
+	"BOOST_TIME", "BOOST_MAX_SPEED_FACTOR", "BOOST_ACCEL", "WALL_LOSS", "WALL_COOLDOWN",
+	"CAR_RADIUS", "CAR_LOSS",
+}
+
+local function is_finite(v)
+	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+-- 与 simcore/src/sim.cpp tuning_valid 一致：
+-- 字段齐全且为有限数；仅 DRIFT_MIN_STEER 允许为 0，其余必须 > 0；DRIFT_DECEL_END >= DRIFT_DECEL_START。
+function M.validate_tuning(t)
+	if type(t) ~= "table" then
+		return nil, "tuning must be a table"
+	end
+	for _, k in ipairs(M.TUNING_FIELDS) do
+		local v = t[k]
+		if not is_finite(v) then
+			return nil, "field " .. k .. " must be a finite number"
+		end
+		if k == "DRIFT_MIN_STEER" then
+			if v < 0 then
+				return nil, "field " .. k .. " must be >= 0"
+			end
+		elseif v <= 0 then
+			return nil, "field " .. k .. " must be > 0"
+		end
+	end
+	if t.DRIFT_DECEL_END < t.DRIFT_DECEL_START then
+		return nil, "field DRIFT_DECEL_END must be >= DRIFT_DECEL_START"
+	end
+	return true
+end
+
+-- 88B：22 个 f32 按 TUNING_FIELDS 顺序打包（调用方保证已通过 validate_tuning）。
+-- Lua 5.4 string.pack 不支持重复计数（<22f 会报 invalid format option），故动态生成格式串。
+function M.pack_tuning(t)
+	local args = {}
+	local n = #M.TUNING_FIELDS
+	for i = 1, n do
+		args[i] = t[M.TUNING_FIELDS[i]]
+	end
+	return string.pack("<" .. string.rep("f", n), table.unpack(args, 1, n))
+end
+
+-- 发车初始状态：karts[i].id = i - 1，spawns[i] 来自 rules.track.load(id).spawns（1 基）。
+function M.make_karts(spawns, length, n)
+	local karts = {}
+	for i = 1, n do
+		local sp = spawns[i]
+		karts[i] = {
+			id = i - 1,
+			x = sp.x, y = 0, z = sp.z, yaw = sp.yaw,
+			speed = 0, last_input_tick = 0,
+			s = sp.s / length,
+			drift_t = 0, boost_t = 0, wall_cd = 0,
+			laps_done = 0, next_cp = 1, rank = i, drift_state = 0, flags = 0,
+			seg = 0xFFFF, reserved = 0,
+		}
+	end
+	return karts
+end
+
+-- n×50B：<BfffffI4ffffBBBBBHH
+function M.pack_karts(karts, n)
+	local parts = {}
+	for i = 1, n do
+		local k = karts[i]
+		parts[i] = string.pack("<BfffffI4ffffBBBBBHH",
+			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
+			k.last_input_tick or 0, k.s or 0, k.drift_t or 0, k.boost_t or 0, k.wall_cd or 0,
+			k.laps_done or 0, k.next_cp or 1, k.rank or i, k.drift_state or 0, k.flags or 0,
+			k.seg or 0xFFFF, k.reserved or 0)
+	end
+	return table.concat(parts)
+end
+
+function M.unpack_karts(blob, n)
+	local karts = {}
+	for i = 1, n do
+		local id, x, y, z, yaw, speed, lit, s, drift_t, boost_t, wall_cd,
+			laps_done, next_cp, rank, drift_state, flags, seg, reserved =
+			string.unpack("<BfffffI4ffffBBBBBHH", blob, (i - 1) * 50 + 1)
+		karts[i] = {
+			id = id, x = x, y = y, z = z, yaw = yaw, speed = speed,
+			last_input_tick = lit, s = s, drift_t = drift_t, boost_t = boost_t, wall_cd = wall_cd,
+			laps_done = laps_done, next_cp = next_cp, rank = rank,
+			drift_state = drift_state, flags = flags, seg = seg, reserved = reserved,
+		}
+	end
+	return karts
+end
+
+-- n×13B：<fffB（inputs[i] = {steer, throttle, brake, buttons}）
+function M.pack_inputs(inputs, n)
+	local parts = {}
+	for i = 1, n do
+		local inp = inputs[i]
+		parts[i] = string.pack("<fffB", inp.steer or 0, inp.throttle or 0, inp.brake or 0, inp.buttons or 0)
+	end
+	return table.concat(parts)
+end
+
+-- n×29B：<BfffffI4BBBB（不含外层 u32 tick + u8 n）
+function M.pack_snapshot_karts(karts, n)
+	local parts = {}
+	for i = 1, n do
+		local k = karts[i]
+		parts[i] = string.pack("<BfffffI4BBBB",
+			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
+			k.last_input_tick or 0, k.laps_done or 0, k.rank or i, k.drift_state or 0, k.flags or 0)
+	end
+	return table.concat(parts)
+end
+
+-- 圈事件：laps_done 相对上一 tick 增加时发 {type="lap", id=pid, laps_done, lap_ms}，
+-- 并同步更新 prev_laps / last_lap_ms（重复调用不重复发事件）。
+function M.lap_events(karts, n, race_slots, prev_laps, last_lap_ms, now_ms)
+	local events = {}
+	for i = 1, n do
+		local cur = karts[i].laps_done or 0
+		local prev = prev_laps[i] or 0
+		if cur > prev then
+			local last = last_lap_ms[i] or 0
+			events[#events + 1] = {
+				type = "lap", id = race_slots[i].pid, laps_done = cur, lap_ms = now_ms - last,
+			}
+			last_lap_ms[i] = now_ms
+		end
+		prev_laps[i] = cur
+	end
+	return events
+end
+
+-- 完赛判定：按上一 tick 名次升序遍历（同 tick 多车达到 TOTAL_LAPS 时顺序稳定），
+-- 标记 finished、追加 finished_order、记录 finish_time_ms 并发 finish 事件。
+function M.mark_finishes(karts, n, race_slots, finished, finished_order, finish_time_ms, now_ms)
+	local idx = {}
+	for i = 1, n do idx[i] = i end
+	table.sort(idx, function(a, b)
+		local ra, rb = karts[a].rank or a, karts[b].rank or b
+		if ra ~= rb then return ra < rb end
+		return a < b
+	end)
+	local events = {}
+	for _, i in ipairs(idx) do
+		if not finished[i] and (karts[i].laps_done or 0) >= cfg.TOTAL_LAPS then
+			finished[i] = true
+			finished_order[#finished_order + 1] = i
+			local rank = #finished_order
+			finish_time_ms[i] = now_ms
+			events[#events + 1] = {
+				type = "finish", id = race_slots[i].pid, rank = rank, time_ms = now_ms,
+			}
+		end
+	end
+	return events
+end
+
+-- 稳定名次：finished_order 固化在前；其余按 (laps_done + s) 降序、上一 tick 名次升序、下标升序；
+-- 写回 karts[i].rank = 1..n 并返回下标顺序。
+function M.rank_karts(karts, n, finished_order)
+	local used = {}
+	local order = {}
+	for _, i in ipairs(finished_order) do
+		if not used[i] and i >= 1 and i <= n then
+			used[i] = true
+			order[#order + 1] = i
+		end
+	end
+	local rest = {}
+	for i = 1, n do
+		if not used[i] then
+			rest[#rest + 1] = {
+				i = i,
+				progress = (karts[i].laps_done or 0) + (karts[i].s or 0),
+				prev = karts[i].rank or i,
+			}
+		end
+	end
+	table.sort(rest, function(a, b)
+		if a.progress ~= b.progress then return a.progress > b.progress end
+		if a.prev ~= b.prev then return a.prev < b.prev end
+		return a.i < b.i
+	end)
+	for _, r in ipairs(rest) do
+		order[#order + 1] = r.i
+	end
+	for rank, i in ipairs(order) do
+		karts[i].rank = rank
+	end
+	return order
+end
+
+-- 名次变化事件：old_rank[i] 为上一 tick 名次，只列变化项并按 to 升序。
+function M.rank_changes(karts, n, race_slots, old_rank)
+	local changes = {}
+	for i = 1, n do
+		local from = old_rank[i]
+		local to = karts[i].rank or i
+		if from ~= nil and from ~= to then
+			changes[#changes + 1] = { id = race_slots[i].pid, from = from, to = to }
+		end
+	end
+	table.sort(changes, function(a, b)
+		if a.to ~= b.to then return a.to < b.to end
+		return a.id < b.id
+	end)
+	return changes
+end
+
+-- 结束条件：除 abandoned[i] 外的车全部完赛（无活跃车时返回 true）。
+function M.all_finished(n, finished_order, abandoned)
+	local done = {}
+	for _, i in ipairs(finished_order) do done[i] = true end
+	for i = 1, n do
+		if not done[i] and not (abandoned and abandoned[i]) then
+			return false
+		end
+	end
+	return true
+end
+
+-- 结果表：全部参赛槽位（含离场/超时未完赛）；按最终 rank 升序；未完赛 time_ms=0、finished=false。
+function M.build_results(race_slots, karts, finished_order, finish_time_ms, n)
+	local done = {}
+	for _, i in ipairs(finished_order) do done[i] = true end
+	local results = {}
+	for i = 1, n do
+		local slot = race_slots[i] or {}
+		local k = karts[i] or {}
+		local is_fin = done[i] == true
+		results[#results + 1] = {
+			id = slot.pid, name = slot.name or "", rank = k.rank or i,
+			laps = k.laps_done or 0,
+			time_ms = is_fin and (finish_time_ms[i] or 0) or 0,
+			finished = is_fin,
+		}
+	end
+	table.sort(results, function(a, b)
+		if a.rank ~= b.rank then return a.rank < b.rank end
+		return (a.id or 0) < (b.id or 0)
+	end)
+	return results
+end
+
+return M

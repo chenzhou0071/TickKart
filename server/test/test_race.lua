@@ -1,0 +1,229 @@
+local skynet = require "skynet"
+local race = require "rules.race"
+local track_rules = require "rules.track"
+local default_tuning = require "rules.tuning"
+local cfg = require "config"
+
+skynet.start(function()
+    -- ---------- config 常量 ----------
+    assert(cfg.TOTAL_LAPS == 3, "TOTAL_LAPS")
+    assert(cfg.RACE_TIMEOUT_S == 240, "RACE_TIMEOUT_S")
+    assert(cfg.RESULTS_DURATION_S == 5, "RESULTS_DURATION_S")
+    assert(cfg.TUNING_PATH == "service/rules/tuning.lua", "TUNING_PATH")
+
+    -- ---------- tuning 校验与打包 ----------
+    assert(race.validate_tuning(default_tuning) == true, "default tuning must be valid")
+    assert(#race.TUNING_FIELDS == 22, "TUNING_FIELDS must have 22 fields")
+    local tun = race.pack_tuning(default_tuning)
+    assert(#tun == 88, "tuning blob must be 88B")
+    local vals = { string.unpack("<" .. string.rep("f", 22), tun) }
+    assert(math.abs(vals[1] - default_tuning.MAX_SPEED) < 1e-4, "tuning[1] MAX_SPEED")
+    assert(math.abs(vals[11] - default_tuning.DRIFT_MIN_SPEED) < 1e-4, "tuning[11] DRIFT_MIN_SPEED")
+    assert(math.abs(vals[12] - default_tuning.DRIFT_MIN_STEER) < 1e-4, "tuning[12] DRIFT_MIN_STEER")
+    assert(math.abs(vals[22] - default_tuning.CAR_LOSS) < 1e-4, "tuning[22] CAR_LOSS")
+
+    local function clone_tuning(overrides)
+        local t = {}
+        for k, v in pairs(default_tuning) do t[k] = v end
+        for k, v in pairs(overrides or {}) do t[k] = v end
+        return t
+    end
+    assert(race.validate_tuning(clone_tuning({ DRIFT_MIN_STEER = 0 })) == true, "DRIFT_MIN_STEER=0 allowed")
+    assert(race.validate_tuning(clone_tuning({ DRIFT_DECEL_END = 4.0 })) == true, "END==START allowed")
+    local ok, err
+    ok, err = race.validate_tuning(clone_tuning({ MAX_SPEED = 0 }))
+    assert(ok == nil and tostring(err):find("MAX_SPEED"), "MAX_SPEED=0 rejected")
+    ok, err = race.validate_tuning(clone_tuning({ ACCEL = -1 }))
+    assert(ok == nil and tostring(err):find("ACCEL"), "negative rejected")
+    ok, err = race.validate_tuning(clone_tuning({ BRAKE = "20" }))
+    assert(ok == nil and tostring(err):find("BRAKE"), "non-number rejected")
+    ok, err = race.validate_tuning(clone_tuning({ BOOST_ACCEL = 0 / 0 }))
+    assert(ok == nil and tostring(err):find("BOOST_ACCEL"), "NaN rejected")
+    ok, err = race.validate_tuning(clone_tuning({ DRIFT_MIN_STEER = -0.1 }))
+    assert(ok == nil and tostring(err):find("DRIFT_MIN_STEER"), "negative DRIFT_MIN_STEER rejected")
+    ok, err = race.validate_tuning(clone_tuning({ DRIFT_DECEL_START = 16, DRIFT_DECEL_END = 15 }))
+    assert(ok == nil and tostring(err):find("DRIFT_DECEL_END"), "END < START rejected")
+    local t_missing = clone_tuning()
+    t_missing.DRAG = nil
+    ok, err = race.validate_tuning(t_missing)
+    assert(ok == nil and tostring(err):find("DRAG"), "missing field rejected")
+
+    -- ---------- 发车初始化 / KartState 50B 打包往返 ----------
+    local track = track_rules.load("track01")
+    local n = 4
+    local karts = race.make_karts(track.spawns, track.length, n)
+    assert(#karts == n, "kart count")
+    for i = 1, n do
+        local k = karts[i]
+        local sp = track.spawns[i]
+        assert(k.id == i - 1, "id")
+        assert(k.x == sp.x and k.z == sp.z and k.yaw == sp.yaw, "spawn pose")
+        assert(k.y == 0 and k.speed == 0 and k.last_input_tick == 0, "initial motion")
+        assert(math.abs(k.s - sp.s / track.length) < 1e-6, "initial s")
+        assert(k.laps_done == 0 and k.next_cp == 1 and k.rank == i, "initial progress")
+        assert(k.drift_t == 0 and k.boost_t == 0 and k.wall_cd == 0, "initial timers")
+        assert(k.drift_state == 0 and k.flags == 0 and k.seg == 0xFFFF and k.reserved == 0, "initial misc")
+    end
+    local kb = race.pack_karts(karts, n)
+    assert(#kb == n * 50, "karts blob size")
+    local unpacked = race.unpack_karts(kb, n)
+    assert(#unpacked == n, "unpacked count")
+    for i = 1, n do
+        for field, v in pairs(karts[i]) do
+            assert(unpacked[i][field] ~= nil, "unpacked missing " .. field)
+            assert(math.abs(unpacked[i][field] - v) < 1e-4, "roundtrip " .. field)
+        end
+    end
+
+    -- ---------- KartInput 13B 打包 ----------
+    local inputs = {
+        { steer = 0.5, throttle = 1.0, brake = 0.0, buttons = 1 },
+        { steer = -1.0, throttle = 0.0, brake = 0.5, buttons = 0 },
+        { steer = 0.0, throttle = 0.0, brake = 1.0, buttons = 0 },
+        { steer = 0.25, throttle = 0.75, brake = 0.0, buttons = 0x06 },
+    }
+    local ib = race.pack_inputs(inputs, n)
+    assert(#ib == n * 13, "inputs blob size")
+    for i = 1, n do
+        local st, th, br, bt = string.unpack("<fffB", ib, (i - 1) * 13 + 1)
+        assert(math.abs(st - inputs[i].steer) < 1e-6 and math.abs(th - inputs[i].throttle) < 1e-6
+            and math.abs(br - inputs[i].brake) < 1e-6 and bt == inputs[i].buttons, "input roundtrip")
+    end
+
+    -- ---------- 快照单车 29B 打包 ----------
+    karts[1].laps_done = 2
+    karts[1].rank = 1
+    karts[1].drift_state = 2
+    karts[1].flags = 3
+    karts[1].last_input_tick = 123
+    local sb = race.pack_snapshot_karts(karts, n)
+    assert(#sb == n * 29, "snapshot karts blob size")
+    local id, x, y, z, yaw, speed, lit, laps, rank, ds, fl = string.unpack("<BfffffI4BBBB", sb)
+    assert(id == 0 and math.abs(x - karts[1].x) < 1e-5 and math.abs(z - karts[1].z) < 1e-5
+        and math.abs(yaw - karts[1].yaw) < 1e-5 and speed == 0 and lit == 123
+        and laps == 2 and rank == 1 and ds == 2 and fl == 3, "snapshot kart fields")
+    assert(string.unpack("<B", sb, 30) == 1, "snapshot kart 1 starts at byte 30")
+
+    local race_slots = {
+        { pid = 101, name = "A" }, { pid = 102, name = "B" },
+        { pid = 103, name = "C" }, { pid = 104, name = "D" },
+    }
+    local function mk(ranks)
+        local ks = {}
+        for i = 1, #ranks do
+            ks[i] = { id = i - 1, laps_done = 0, s = 0, rank = ranks[i] }
+        end
+        return ks
+    end
+
+    -- ---------- 稳定名次排序 ----------
+    -- 同进度保持上一 tick 名次顺序
+    local ks = mk({ 2, 1, 4, 3 })
+    local order = race.rank_karts(ks, 4, {})
+    assert(table.concat(order, ",") == "2,1,4,3", "stable tie order")
+    assert(ks[2].rank == 1 and ks[1].rank == 2 and ks[4].rank == 3 and ks[3].rank == 4, "ranks written")
+    -- 进度优先：laps_done + s 降序
+    ks = mk({ 1, 2, 3, 4 })
+    ks[1].s = 0.5
+    ks[2].s = 0.9
+    ks[3].laps_done = 1
+    ks[3].s = 0.1
+    ks[4].s = 0.9
+    order = race.rank_karts(ks, 4, {})
+    assert(table.concat(order, ",") == "3,2,4,1", "progress order")
+    -- 已完成车辆名次固化在未完赛车辆之前
+    ks = mk({ 1, 2, 3, 4 })
+    ks[1].laps_done = 3
+    ks[2].laps_done = 2
+    ks[2].s = 0.9
+    ks[3].laps_done = 3
+    order = race.rank_karts(ks, 4, { 3 })
+    assert(table.concat(order, ",") == "3,1,2,4", "finished order fixed")
+    assert(ks[3].rank == 1 and ks[2].rank == 3, "finished rank protected")
+
+    -- ---------- 完赛判定 ----------
+    ks = mk({ 2, 1, 3, 4 })
+    ks[1].laps_done = cfg.TOTAL_LAPS
+    ks[2].laps_done = cfg.TOTAL_LAPS
+    local finished, finished_order, finish_time_ms = {}, {}, {}
+    local events = race.mark_finishes(ks, 4, race_slots, finished, finished_order, finish_time_ms, 5000)
+    assert(#events == 2, "two finish events")
+    assert(events[1].type == "finish" and events[1].id == 102 and events[1].rank == 1 and events[1].time_ms == 5000, "finish 1")
+    assert(events[2].id == 101 and events[2].rank == 2, "finish 2")
+    assert(finished[1] == true and finished[2] == true and not finished[3], "finished flags")
+    assert(#finished_order == 2 and finished_order[1] == 2 and finished_order[2] == 1, "finished_order")
+    assert(finish_time_ms[1] == 5000 and finish_time_ms[2] == 5000, "finish times")
+    local again = race.mark_finishes(ks, 4, race_slots, finished, finished_order, finish_time_ms, 6000)
+    assert(#again == 0, "no duplicate finish")
+    ks[3].laps_done = cfg.TOTAL_LAPS
+    local ev3 = race.mark_finishes(ks, 4, race_slots, finished, finished_order, finish_time_ms, 9000)
+    assert(#ev3 == 1 and ev3[1].id == 103 and ev3[1].rank == 3 and ev3[1].time_ms == 9000, "third finish")
+    assert(finish_time_ms[3] == 9000, "third finish time")
+
+    -- ---------- 圈事件 ----------
+    ks = mk({ 1, 2, 3, 4 })
+    local prev_laps = { 0, 0, 0, 0 }
+    local last_lap_ms = { 0, 0, 0, 0 }
+    ks[2].laps_done = 1
+    local lev = race.lap_events(ks, 4, race_slots, prev_laps, last_lap_ms, 12345)
+    assert(#lev == 1 and lev[1].type == "lap" and lev[1].id == 102 and lev[1].laps_done == 1 and lev[1].lap_ms == 12345, "lap event")
+    assert(last_lap_ms[2] == 12345 and last_lap_ms[1] == 0 and prev_laps[2] == 1, "lap state updated")
+    local lev2 = race.lap_events(ks, 4, race_slots, prev_laps, last_lap_ms, 13000)
+    assert(#lev2 == 0, "unchanged laps no event")
+    ks[2].laps_done = 2
+    ks[4].laps_done = 1
+    local lev3 = race.lap_events(ks, 4, race_slots, prev_laps, last_lap_ms, 20000)
+    assert(#lev3 == 2, "multi lap events")
+    assert(lev3[1].id == 102 and lev3[1].laps_done == 2 and lev3[1].lap_ms == 20000 - 12345, "lap event 1")
+    assert(lev3[2].id == 104 and lev3[2].laps_done == 1 and lev3[2].lap_ms == 20000, "lap event 2")
+    assert(last_lap_ms[2] == 20000 and last_lap_ms[4] == 20000, "last_lap_ms second")
+
+    -- ---------- 名次变化事件 ----------
+    ks = mk({ 1, 2, 3, 4 })
+    local old_rank = { 1, 2, 3, 4 }
+    ks[1].rank = 2
+    ks[2].rank = 1
+    local changes = race.rank_changes(ks, 4, race_slots, old_rank)
+    assert(#changes == 2, "two rank changes")
+    assert(changes[1].id == 102 and changes[1].from == 2 and changes[1].to == 1, "change 1")
+    assert(changes[2].id == 101 and changes[2].from == 1 and changes[2].to == 2, "change 2")
+    assert(#race.rank_changes(mk({ 1, 2, 3, 4 }), 4, race_slots, old_rank) == 0, "no rank change")
+
+    -- ---------- 全员完赛判定（忽略 abandoned） ----------
+    assert(race.all_finished(4, {}, {}) == false, "none finished")
+    assert(race.all_finished(4, { 1, 2, 3, 4 }, {}) == true, "all finished")
+    assert(race.all_finished(4, { 1, 2 }, {}) == false, "half finished")
+    local abandoned = { [3] = true, [4] = true }
+    assert(race.all_finished(4, { 1, 2 }, abandoned) == true, "active finished, abandoned ignored")
+    assert(race.all_finished(4, { 1 }, abandoned) == false, "one active unfinished")
+    local all_abandoned = { [1] = true, [2] = true, [3] = true, [4] = true }
+    assert(race.all_finished(4, {}, all_abandoned) == true, "no active karts ends race")
+
+    -- ---------- 结果表（超时/未完赛/保留离场条目） ----------
+    ks = mk({ 1, 2, 3, 4 })
+    ks[1].laps_done = 3
+    ks[1].rank = 1
+    ks[2].laps_done = 1
+    ks[2].rank = 3
+    ks[3].laps_done = 2
+    ks[3].rank = 2
+    ks[4].laps_done = 0
+    ks[4].rank = 4
+    finished = { [1] = true }
+    finished_order = { 1 }
+    finish_time_ms = { [1] = 77777 }
+    local results = race.build_results(race_slots, ks, finished_order, finish_time_ms, 4)
+    assert(#results == 4, "results count")
+    assert(results[1].id == 101 and results[1].name == "A" and results[1].rank == 1
+        and results[1].laps == 3 and results[1].time_ms == 77777 and results[1].finished == true, "result 1")
+    assert(results[2].id == 103 and results[2].rank == 2 and results[2].laps == 2
+        and results[2].finished == false and results[2].time_ms == 0, "result 2 unfinished")
+    assert(results[3].id == 102 and results[3].rank == 3 and results[3].laps == 1, "result 3 DNF")
+    assert(results[4].id == 104, "result 4")
+    local timeout_results = race.build_results(race_slots, ks, {}, {}, 4)
+    assert(timeout_results[1].finished == false and timeout_results[1].time_ms == 0
+        and timeout_results[1].laps == 3, "timeout results keep laps and DNF")
+
+    skynet.error("RACE_TEST_OK", string.format("fields=%d results=%d", #race.TUNING_FIELDS, #results))
+    skynet.exit()
+end)
