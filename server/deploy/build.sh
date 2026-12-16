@@ -29,7 +29,7 @@ echo "[build] stage package"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE/skynet/luaclib" "$STAGE/skynet/cservice" "$STAGE/luaclib" "$STAGE/etc" "$STAGE/service" "$STAGE/test"
+mkdir -p "$STAGE/skynet/luaclib" "$STAGE/skynet/cservice" "$STAGE/luaclib" "$STAGE/etc" "$STAGE/service" "$STAGE/test" "$STAGE/shared/tracks"
 cp "$SERVER_DIR/skynet/skynet" "$STAGE/skynet/skynet"
 cp -r "$SERVER_DIR/skynet/lualib" "$STAGE/skynet/lualib"
 cp -r "$SERVER_DIR/skynet/service" "$STAGE/skynet/service"
@@ -37,8 +37,9 @@ cp "$SERVER_DIR"/skynet/luaclib/*.so "$STAGE/skynet/luaclib/"
 cp "$SERVER_DIR"/skynet/cservice/*.so "$STAGE/skynet/cservice/"
 cp "$SERVER_DIR"/luaclib/*.so "$STAGE/luaclib/"
 cp -r "$SERVER_DIR/etc/." "$STAGE/etc/"
-cp "$SERVER_DIR"/service/*.lua "$STAGE/service/"
+cp -r "$SERVER_DIR/service/." "$STAGE/service/"
 cp -r "$SERVER_DIR/test/." "$STAGE/test/"
+cp "$REPO_DIR/shared/tracks/track01.json" "$STAGE/shared/tracks/track01.json"
 
 mkdir -p "$OUT_DIR"
 tar -czf "$ARCHIVE" -C "$STAGE" .
