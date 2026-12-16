@@ -84,5 +84,70 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(1f, sampled[0].X, 1e-4f);
             Assert.AreEqual(2f, sampled[0].Z, 1e-4f);
         }
+
+        // S2：插值帧的离散字段取较早帧 a（避免名次/圈数随插值跳变）
+        [Test]
+        public void SampleCarriesDiscreteFieldsFromEarlierFrame()
+        {
+            var buf = new SnapshotBuffer();
+            const float rtt = 0.04f;
+            buf.Push(1, new[]
+            {
+                new Protocol.KartState
+                {
+                    Id = 0, X = 0f, Y = 0f, Z = 0f, Yaw = 0f, Speed = 30f, LastInputTick = 11,
+                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 5,
+                }
+            }, 1.0, rtt);
+            buf.Push(4, new[]
+            {
+                new Protocol.KartState
+                {
+                    Id = 0, X = 3f, Y = 0f, Z = 0f, Yaw = 0f, Speed = 30f, LastInputTick = 14,
+                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 6,
+                }
+            }, 1.1, rtt);
+
+            var sampled = new SnapshotBuffer.SampledKart[4];
+            int n = buf.Sample(1.15, sampled); // 与 SampleLerpsPositionAndShortestArcYaw 同一渲染时刻，t=0.7
+            Assert.AreEqual(1, n);
+            Assert.AreEqual(2.1f, sampled[0].X, 1e-4f);
+            Assert.AreEqual(11u, sampled[0].LastInputTick);
+            Assert.AreEqual(1, sampled[0].LapsDone);
+            Assert.AreEqual(2, sampled[0].Rank);
+            Assert.AreEqual(1, sampled[0].DriftState);
+            Assert.AreEqual(5, sampled[0].Flags);
+        }
+
+        // S2：外推与定格帧取最新帧的离散字段
+        [Test]
+        public void ExtrapolatedAndFrozenKeepLatestDiscreteFields()
+        {
+            var buf = new SnapshotBuffer();
+            buf.Push(10, new[]
+            {
+                new Protocol.KartState
+                {
+                    Id = 0, X = 5f, Y = 0f, Z = 7f, Yaw = 0f, Speed = 30f, LastInputTick = 40,
+                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 3,
+                }
+            }, 1.0, 0.04f);
+
+            var sampled = new SnapshotBuffer.SampledKart[4];
+            buf.Sample(1.1, sampled); // ≤100ms 外推
+            Assert.IsTrue(sampled[0].Extrapolated);
+            Assert.AreEqual(40u, sampled[0].LastInputTick);
+            Assert.AreEqual(2, sampled[0].LapsDone);
+            Assert.AreEqual(1, sampled[0].Rank);
+            Assert.AreEqual(2, sampled[0].DriftState);
+            Assert.AreEqual(3, sampled[0].Flags);
+
+            buf.Sample(1.25, sampled); // >100ms 定格
+            Assert.IsTrue(buf.NetworkWarning);
+            Assert.AreEqual(5f, sampled[0].X, 1e-4f);
+            Assert.AreEqual(7f, sampled[0].Z, 1e-4f);
+            Assert.AreEqual(2, sampled[0].LapsDone);
+            Assert.AreEqual(3, sampled[0].Flags);
+        }
     }
 }

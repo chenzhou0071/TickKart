@@ -9,7 +9,7 @@ using UnityEngine;
 namespace TickKart.Tests
 {
     /// <summary>
-    /// Task 12：协议层与原生模拟插件黄金测试（EditMode）。
+    /// S2：协议 v2 与原生模拟插件黄金测试（EditMode）。
     /// 黄金样本直接读仓库 shared/vectors/golden.json（与 C++ gtest 共用同一份）。
     /// </summary>
     public class ProtocolGoldenTests
@@ -26,7 +26,6 @@ namespace TickKart.Tests
             return -1;
         }
 
-        // 十六进制字符串 → 字节数组（忽略空白）
         private static byte[] Hex(string s)
         {
             var list = new List<byte>();
@@ -43,7 +42,6 @@ namespace TickKart.Tests
             return list.ToArray();
         }
 
-        // 从 golden.json 的 section（header/input/snapshot）里取 "hex" 字符串
         private static byte[] GoldenHex(string section)
         {
             Assert.IsTrue(File.Exists(GoldenPath), "golden.json missing: " + GoldenPath);
@@ -58,11 +56,13 @@ namespace TickKart.Tests
             return Hex(json.Substring(q1 + 1, q2 - q1 - 1));
         }
 
-        // ---------- 协议黄金对拍 ----------
+        // ---------- 协议 v2 黄金对拍 ----------
 
         [Test]
         public void HeaderMatchesGolden()
         {
+            Assert.AreEqual(2, Protocol.Version);
+            Assert.AreEqual(29, Protocol.KartWireSize);
             var bytes = Protocol.EncodeHeader(Protocol.ChUnreliable, 1, 0, 0xDEADBEEF);
             CollectionAssert.AreEqual(GoldenHex("header"), bytes);
             Assert.AreEqual(Protocol.HeaderSize, bytes.Length);
@@ -105,10 +105,12 @@ namespace TickKart.Tests
             {
                 new Protocol.KartState
                 {
-                    Id = 1, X = 1.5f, Y = 0f, Z = -2f, Yaw = 0.5f, Speed = 3f, LastInputTick = 6
+                    Id = 1, X = 1.5f, Y = 0f, Z = -2f, Yaw = 0.5f, Speed = 3f, LastInputTick = 6,
+                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 1,
                 }
             };
             var bytes = Protocol.EncodeSnapshot(7, karts);
+            Assert.AreEqual(5 + 29, bytes.Length);
             CollectionAssert.AreEqual(GoldenHex("snapshot"), bytes);
 
             Assert.IsTrue(Protocol.DecodeSnapshot(bytes, out uint tick, out var outKarts));
@@ -121,28 +123,45 @@ namespace TickKart.Tests
             Assert.AreEqual(0.5f, outKarts[0].Yaw);
             Assert.AreEqual(3f, outKarts[0].Speed);
             Assert.AreEqual(6u, outKarts[0].LastInputTick);
+            Assert.AreEqual(1, outKarts[0].LapsDone);
+            Assert.AreEqual(2, outKarts[0].Rank);
+            Assert.AreEqual(1, outKarts[0].DriftState);
+            Assert.AreEqual(1, outKarts[0].Flags);
+
+            Assert.IsFalse(Protocol.DecodeSnapshot(bytes, 0, bytes.Length - 1, out _, out _));
         }
 
-        // ---------- 原生插件 simcore.dll ----------
+        // ---------- 原生插件 simcore.dll（S2 新签名：50B state / 24B track header / 88B tuning） ----------
 
-        private const int StateSize = 25; // KartState wire: u8 + 5×f32 + u32
-        private const int InputSize = 13; // KartInput wire: 3×f32 + u8
+        private const int StateSize = 50;
+        private const int InputSize = 13;
+        private const int TuningSize = 88;
+        private const int TrackHeaderSize = 24;
+        private const int TrackPointSize = 12;
 
         private static void WriteF32(byte[] b, int off, float v)
         {
-            var v8 = BitConverter.GetBytes(v);
-            Buffer.BlockCopy(v8, 0, b, off, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(v), 0, b, off, 4);
         }
 
         private static void WriteU32(byte[] b, int off, uint v)
         {
-            var v8 = BitConverter.GetBytes(v);
-            Buffer.BlockCopy(v8, 0, b, off, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(v), 0, b, off, 4);
+        }
+
+        private static void WriteU16(byte[] b, int off, ushort v)
+        {
+            b[off] = (byte)(v & 0xFF);
+            b[off + 1] = (byte)((v >> 8) & 0xFF);
         }
 
         private static float ReadF32(byte[] b, int off) => BitConverter.ToSingle(b, off);
 
-        private static byte[] MakeState(byte id, float x, float y, float z, float yaw, float speed)
+        // 50B KartState：id@0, x@1,y@5,z@9,yaw@13,speed@17, last_input_tick@21,
+        // s@25, drift_t@29,boost_t@33,wall_cd@37, laps_done@41,next_cp@42,rank@43,drift_state@44,flags@45,
+        // seg@46(0xFFFF=无缓存), reserved@48
+        private static byte[] MakeState(byte id, float x, float y, float z, float yaw, float speed,
+            float s = 0f, ushort seg = 0xFFFF)
         {
             var b = new byte[StateSize];
             b[0] = id;
@@ -152,6 +171,17 @@ namespace TickKart.Tests
             WriteF32(b, 13, yaw);
             WriteF32(b, 17, speed);
             WriteU32(b, 21, 0);
+            WriteF32(b, 25, s);
+            WriteF32(b, 29, 0f);
+            WriteF32(b, 33, 0f);
+            WriteF32(b, 37, 0f);
+            b[41] = 0;
+            b[42] = 1;
+            b[43] = 1;
+            b[44] = 0;
+            b[45] = 0;
+            WriteU16(b, 46, seg);
+            WriteU16(b, 48, 0);
             return b;
         }
 
@@ -165,80 +195,164 @@ namespace TickKart.Tests
             return b;
         }
 
+        // 88B Tuning：字段顺序与 simcore/include/simcore/sim.h 完全一致
+        private static byte[] MakeTuning()
+        {
+            float[] v =
+            {
+                30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.6f, 0.4f, 1.2f, 5f, 0.2f,
+                4f, 15f, 1.35f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f,
+            };
+            var b = new byte[TuningSize];
+            for (int i = 0; i < v.Length; ++i) WriteF32(b, i * 4, v[i]);
+            return b;
+        }
+
+        // TKT1 小测试赛道：20m×20m 方形 (0,0)→(0,20)→(20,20)→(20,0)→(0,0)，
+        // 周长 80m，N=160，步长 0.5m，road_width=10（半宽 5）。
+        private static byte[] MakeTrack()
+        {
+            const int n = 160;
+            var b = new byte[TrackHeaderSize + n * TrackPointSize];
+            WriteU32(b, 0, 0x31544B54u); // magic 'TKT1'
+            WriteU16(b, 4, 1);           // version
+            WriteU16(b, 6, 0);           // reserved
+            WriteU32(b, 8, (uint)n);
+            WriteU32(b, 12, 8);          // checkpoint_count
+            WriteF32(b, 16, 80f);        // length
+            WriteF32(b, 20, 10f);        // road_width
+            for (int k = 0; k < n; ++k)
+            {
+                float s = k * 0.5f;
+                int e = (int)(s / 20f);
+                float t = s - e * 20f;
+                float x, z;
+                switch (e)
+                {
+                    case 0: x = 0f; z = t; break;
+                    case 1: x = t; z = 20f; break;
+                    case 2: x = 20f; z = 20f - t; break;
+                    default: x = 20f - t; z = 0f; break;
+                }
+                int off = TrackHeaderSize + k * TrackPointSize;
+                WriteF32(b, off, x);
+                WriteF32(b, off + 4, z);
+                WriteF32(b, off + 8, s);
+            }
+            return b;
+        }
+
         [Test]
         public void SimOneStepMatchesCppFormula()
         {
-            // sim.cpp: speed += (throttle*12 - brake*20 - 1.5)*dt，dt=1/30；yaw=0 朝 +z
-            var state = MakeState(1, 0, 0, 0, 0, 0);
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            // 边 0 中心线 (0,5)，yaw=0 朝 +z：speed=(12-1.5)/30=0.35，前进 0.35/30
+            var state = MakeState(1, 0f, 0f, 5f, 0f, 0f, 5f / 80f);
             var input = MakeInput(0f, 1f, 0f, 0);
-            SimNative.SimStep(state, input, 1, 50f, 50f);
+            SimNative.SimStep(state, input, 1, track, tuning);
 
             float dt = 1f / 30f;
             float speed = (12f - 1.5f) * dt;
-            float z = speed * dt;
-            Assert.AreEqual(0f, ReadF32(state, 1), 1e-6f);      // x
-            Assert.AreEqual(0f, ReadF32(state, 5), 1e-6f);      // y
-            Assert.AreEqual(z, ReadF32(state, 9), 1e-5f);       // z
-            Assert.AreEqual(0f, ReadF32(state, 13), 1e-6f);     // yaw
-            Assert.AreEqual(speed, ReadF32(state, 17), 1e-5f);  // speed
+            float z = 5f + speed * dt;
+            Assert.AreEqual(0f, ReadF32(state, 1), 1e-6f);       // x
+            Assert.AreEqual(0f, ReadF32(state, 5), 1e-6f);       // y
+            Assert.AreEqual(z, ReadF32(state, 9), 1e-5f);        // z
+            Assert.AreEqual(0f, ReadF32(state, 13), 1e-6f);      // yaw
+            Assert.AreEqual(speed, ReadF32(state, 17), 1e-5f);   // speed
+            Assert.AreEqual(z / 80f, ReadF32(state, 25), 1e-5f); // s
+            Assert.AreEqual(0, state[41]);                       // laps_done
+            Assert.AreEqual(1, state[42]);                       // next_cp
+            Assert.AreEqual(1, state[43]);                       // rank
+            Assert.AreEqual(0, state[44]);                       // drift_state
+            Assert.AreEqual(0, state[45]);                       // flags
         }
 
         [Test]
         public void SimThrottleMovesForward()
         {
-            // 与 C++ gtest test_sim.cpp ThrottleMovesForward 同断言
-            var state = MakeState(1, 0, 0, 0, 0, 0);
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            var state = MakeState(1, 0f, 0f, 5f, 0f, 0f);
             var input = MakeInput(0f, 1f, 0f, 0);
-            for (int i = 0; i < 30; ++i) SimNative.SimStep(state, input, 1, 50f, 50f);
-            Assert.AreEqual(0f, ReadF32(state, 1), 1e-5f);
-            float z = ReadF32(state, 9);
-            Assert.Greater(z, 3f);
-            Assert.Less(z, 15f);
+            for (int i = 0; i < 30; ++i) SimNative.SimStep(state, input, 1, track, tuning);
+            Assert.AreEqual(0f, ReadF32(state, 1), 1e-4f);
+            float dz = ReadF32(state, 9) - 5f;
+            Assert.Greater(dz, 3f);
+            Assert.Less(dz, 15f);
+            Assert.Greater(ReadF32(state, 17), 9f);
         }
 
         [Test]
         public void SimSteeringTurnsYaw()
         {
-            var state = MakeState(1, 0, 0, 0, 0, 10f);
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            var state = MakeState(1, 0f, 0f, 5f, 0f, 10f);
             var input = MakeInput(1f, 1f, 0f, 0);
-            for (int i = 0; i < 15; ++i) SimNative.SimStep(state, input, 1, 50f, 50f);
+            for (int i = 0; i < 15; ++i) SimNative.SimStep(state, input, 1, track, tuning);
             Assert.Greater(ReadF32(state, 13), 0.05f);
         }
 
         [Test]
-        public void SimBrakeStopsAndClampsZero()
+        public void SimBrakeStopsThenReverses()
         {
-            var state = MakeState(1, 0, 0, 0, 0, 5f);
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            var state = MakeState(1, 0f, 0f, 10f, 0f, 5f);
             var input = MakeInput(0f, 0f, 1f, 0);
-            for (int i = 0; i < 60; ++i) SimNative.SimStep(state, input, 1, 50f, 50f);
+            // 刹车 20 m/s²：5 m/s 在 8 tick 内归零（不反向）
+            for (int i = 0; i < 8; ++i) SimNative.SimStep(state, input, 1, track, tuning);
             Assert.AreEqual(0f, ReadF32(state, 17), 1e-6f);
+            // 停住后继续按刹车：倒车加速 6 m/s²，封顶 -6 m/s
+            for (int i = 0; i < 60; ++i) SimNative.SimStep(state, input, 1, track, tuning);
+            Assert.AreEqual(-6f, ReadF32(state, 17), 1e-3f);
         }
 
         [Test]
-        public void SimArenaClampSlows()
+        public void SimWallClampSlidesAndSlows()
         {
-            // yaw = pi/2 朝 +x，speed=30 一步必然撞 x=50 墙
-            var state = MakeState(1, 49.9f, 0, 0, 1.5707964f, 30f);
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            // 边 0 中心线 x=0，半宽 5；贴近右缘 yaw=pi/2 朝 +x，一步冲过路沿
+            // 带合法 seg=10（z=5 所在段），否则方形赛道角落投影会歧义到底边
+            var state = MakeState(1, 4.9f, 0f, 5f, 1.5707964f, 30f, 5f / 80f, 10);
             var input = MakeInput(0f, 1f, 0f, 0);
-            SimNative.SimStep(state, input, 1, 50f, 50f);
-            Assert.LessOrEqual(ReadF32(state, 1), 50f);
-            Assert.Less(ReadF32(state, 17), 30f);
+            SimNative.SimStep(state, input, 1, track, tuning);
+            Assert.AreEqual(5f, ReadF32(state, 1), 1e-3f);       // x 夹回路沿
+            Assert.AreEqual(22.5f, ReadF32(state, 17), 1e-2f);   // 30 × WALL_LOSS(0.75)
+            Assert.AreEqual(0.25f, ReadF32(state, 37), 1e-4f);   // wall_cd
         }
 
         [Test]
         public void SimMultipleKartsStepIndependently()
         {
+            var track = MakeTrack();
+            var tuning = MakeTuning();
             var state = new byte[2 * StateSize];
-            Buffer.BlockCopy(MakeState(1, 0, 0, 0, 0, 0), 0, state, 0, StateSize);
-            Buffer.BlockCopy(MakeState(2, 0, 0, 0, 0, 0), 0, state, StateSize, StateSize);
+            Buffer.BlockCopy(MakeState(0, 0f, 0f, 5f, 0f, 0f), 0, state, 0, StateSize);
+            Buffer.BlockCopy(MakeState(1, 0f, 0f, 15f, 0f, 0f), 0, state, StateSize, StateSize);
             var input = new byte[2 * InputSize];
             Buffer.BlockCopy(MakeInput(0f, 1f, 0f, 0), 0, input, 0, InputSize);
             Buffer.BlockCopy(MakeInput(0f, 0f, 0f, 0), 0, input, InputSize, InputSize);
 
-            SimNative.SimStep(state, input, 2, 50f, 50f);
+            SimNative.SimStep(state, input, 2, track, tuning);
 
-            Assert.Greater(ReadF32(state, 9), 0f);                                    // 车1 前进
-            Assert.AreEqual(0f, ReadF32(state, StateSize + 9), 1e-6f);                // 车2 原地
+            Assert.Greater(ReadF32(state, 9), 5f);                            // 车0 前进
+            Assert.AreEqual(15f, ReadF32(state, StateSize + 9), 1e-6f);      // 车1 原地
+        }
+
+        [Test]
+        public void SimStepRejectsBadBlobsAndNativeErrors()
+        {
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            var state = MakeState(0, 0f, 0f, 5f, 0f, 0f);
+            var input = MakeInput(0f, 1f, 0f, 0);
+            Assert.Throws<ArgumentException>(() => SimNative.SimStep(new byte[10], input, 1, track, tuning));
+            Assert.Throws<ArgumentException>(() => SimNative.SimStep(state, input, 1, track, new byte[8]));
+            Assert.Throws<ArgumentException>(() => SimNative.SimStep(state, input, 1, new byte[8], tuning));
+            Assert.Throws<InvalidOperationException>(() => SimNative.SimStep(state, input, 1, track, tuning, 0f));
         }
     }
 }

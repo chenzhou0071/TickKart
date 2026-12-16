@@ -9,7 +9,7 @@ namespace TickKart.Net
     public static class Protocol
     {
         public const ushort Magic = 0x544B;
-        public const byte Version = 1;
+        public const byte Version = 2;
 
         public const byte ChUnreliable = 0;
         public const byte ChKcp = 1;
@@ -20,7 +20,7 @@ namespace TickKart.Net
         public const byte MsgSnapshot = 2;
 
         public const int HeaderSize = 16;
-        public const int KartWireSize = 25;
+        public const int KartWireSize = 29;
         public const int InputWireSize = 8; // u32 tick + i8 steer + u8 throttle + u8 brake + u8 buttons
 
         public struct Header
@@ -31,12 +31,13 @@ namespace TickKart.Net
             public uint TokenHash;
         }
 
-        /// <summary>快照里的一辆车（线上 25B：u8 id + 5×f32 + u32 last_input_tick）。</summary>
+        /// <summary>快照里的一辆车（线上 29B：u8 id + 5×f32 + u32 last_input_tick + 4×u8 离散状态）。</summary>
         public struct KartState
         {
             public byte Id;
             public float X, Y, Z, Yaw, Speed;
             public uint LastInputTick;
+            public byte LapsDone, Rank, DriftState, Flags;
         }
 
         /// <summary>编码 16B 包头：magic(2) version(1) channel(1) seq(4) ack(4) token_hash(4)。</summary>
@@ -131,7 +132,7 @@ namespace TickKart.Net
             return true;
         }
 
-        /// <summary>编码 SNAPSHOT payload：u32 tick, u8 n, n×KartState(25B，小端逐字段)。</summary>
+        /// <summary>编码 SNAPSHOT payload：u32 tick, u8 n, n×KartState(29B，小端逐字段)。</summary>
         public static byte[] EncodeSnapshot(uint tick, KartState[] karts)
         {
             if (karts == null) throw new ArgumentNullException(nameof(karts));
@@ -150,6 +151,10 @@ namespace TickKart.Net
                 PutF32(buf, p, k.Yaw); p += 4;
                 PutF32(buf, p, k.Speed); p += 4;
                 PutU32(buf, p, k.LastInputTick); p += 4;
+                buf[p++] = k.LapsDone;
+                buf[p++] = k.Rank;
+                buf[p++] = k.DriftState;
+                buf[p++] = k.Flags;
             }
             return buf;
         }
@@ -185,6 +190,10 @@ namespace TickKart.Net
                 k.Yaw = GetF32(data, p); p += 4;
                 k.Speed = GetF32(data, p); p += 4;
                 k.LastInputTick = GetU32(data, p); p += 4;
+                k.LapsDone = data[p++];
+                k.Rank = data[p++];
+                k.DriftState = data[p++];
+                k.Flags = data[p++];
                 outKarts[i] = k;
             }
             tick = t;

@@ -25,6 +25,8 @@ namespace TickKart.Interp
         {
             public byte Id;
             public float X, Y, Z, Yaw, Speed;
+            public uint LastInputTick;
+            public byte LapsDone, Rank, DriftState, Flags;
             public bool Extrapolated;
         }
 
@@ -186,6 +188,12 @@ namespace TickKart.Interp
                     Z = ka.Z + (kb.Z - ka.Z) * t,
                     Yaw = ka.Yaw + yawDelta * t,
                     Speed = ka.Speed + (kb.Speed - ka.Speed) * t,
+                    // 离散字段取较早帧 a，避免名次/圈数/状态随插值抖动
+                    LastInputTick = ka.LastInputTick,
+                    LapsDone = ka.LapsDone,
+                    Rank = ka.Rank,
+                    DriftState = ka.DriftState,
+                    Flags = ka.Flags,
                     Extrapolated = false,
                 };
             }
@@ -208,6 +216,11 @@ namespace TickKart.Interp
                     Z = k.Z + dz,
                     Yaw = k.Yaw,
                     Speed = k.Speed,
+                    LastInputTick = k.LastInputTick,
+                    LapsDone = k.LapsDone,
+                    Rank = k.Rank,
+                    DriftState = k.DriftState,
+                    Flags = k.Flags,
                     Extrapolated = true,
                 };
             }
@@ -227,6 +240,11 @@ namespace TickKart.Interp
                     Z = k.Z,
                     Yaw = k.Yaw,
                     Speed = k.Speed,
+                    LastInputTick = k.LastInputTick,
+                    LapsDone = k.LapsDone,
+                    Rank = k.Rank,
+                    DriftState = k.DriftState,
+                    Flags = k.Flags,
                     Extrapolated = extrapolated,
                 };
             }
