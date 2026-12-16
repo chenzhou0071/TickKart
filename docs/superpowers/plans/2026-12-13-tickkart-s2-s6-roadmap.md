@@ -22,7 +22,7 @@
 
 **依赖**：S1 的 room tick、sim_core blob 管线、快照协议。
 
-> **进度（2026-12-15）**：S2 正式 spec 已写入 `docs/superpowers/specs/2026-12-15-tickkart-s2-vehicle-progress-design.md`（待用户审阅）。已敲定：倒车 6 m/s（20% 极速）、漂移蓄力递增手刹减速（4→15 m/s²，按越久越猛）、8 检查点均分、赛道 track01 多弯环道周长约 1001 m（22 顶点圆角，最小半径 22.2 m，3 圈约 1.8–2 分钟）、RACE_TIMEOUT_S=240s、协议 v2、tuning 22 项（88B）热重载；客户端 S2 带迷你 IMGUI 大厅/准备面板与战绩结算弹窗（S6 做完整大厅+历史战绩页），赛中 offline 即 abandoned（其余完赛提前结算），赛中重连保留房间座位并观战（鼠标左键上一人/右键下一人）且完赛时照常弹出结果，赛末仍未回来者自动踢出房间（收不到本局弹窗，结果仅留 S6 战绩页查看）。下一步：writing-plans 生成 S2 详细计划。**（2026-12-16 补充，用户确认）S2 计划 Task11/12 在右上角「剩余时间」面板正下方加入 IMGUI 基础小地图（赛道轮廓 + 本机朝向箭头 + 其他车辆圆点，观战时高亮目标并随左/右键切换；不改协议）；S6-3 再统一优化 HUD/小地图 UI 与美术风格。**
+> **进度（2026-12-15）**：S2 正式 spec 已写入 `docs/superpowers/specs/2026-12-15-tickkart-s2-vehicle-progress-design.md`（待用户审阅）。已敲定：倒车 6 m/s（20% 极速）、漂移蓄力递增手刹减速（4→15 m/s²，按越久越猛）、8 检查点均分、赛道 track01 多弯环道周长约 1001 m（22 顶点圆角，最小半径 22.2 m，3 圈约 1.8–2 分钟）、RACE_TIMEOUT_S=240s、协议 v2、tuning 22 项（88B）热重载；客户端 S2 带迷你 IMGUI 大厅/准备面板与战绩结算弹窗（S6 做完整大厅+历史战绩页），赛中 offline 即 abandoned（其余完赛提前结算），赛中重连保留房间座位并观战（鼠标左键上一人/右键下一人）且完赛时照常弹出结果，赛末仍未回来者自动踢出房间（收不到本局弹窗，结果仅留 S6 战绩页查看）。下一步：writing-plans 生成 S2 详细计划。**（2026-12-16 补充，用户确认）S2 计划 Task11/12 在右上角「剩余时间」面板正下方加入 IMGUI 基础小地图（赛道轮廓 + 本机朝向箭头 + 其他车辆圆点，观战时高亮目标并随左/右键切换；不改协议）；S6-3 再统一优化 HUD/小地图 UI 与美术风格。**（2026-12-16 更新）S2 Task 1 已完成并提交（`a0426a2`：`track01.json` 路宽 12 m、四车单排按路宽四等分均匀发车格）；BlueFlash 卡丁车模型（4 配色 FBX，`TickKart/Assets/Art/Karts/BlueFlash/`，Resources 桥接预置体 `TickKart/Assets/Resources/Karts/Kart_*.prefab`）已交付并接入工程，S2 客户端车辆渲染改用真车模（新增 `KartView`，按 slot 选配色，车轮按 speed/滚动半径绕本地 X 轴旋转；S2 计划 Task10/12 已同步）；车手人物与场景/UI 美术仍留 S6。**
 
 ### 任务清单
 
@@ -34,7 +34,7 @@
 | S2-4 | 协议 v2：快照增量字段（speed、laps_done、rank、drift_state、buttons 状态位）；黄金样本更新（C++/C# 双端测试同步） | `simcore/include/simcore/protocol.h`、`shared/vectors/golden.json` | 双端黄金测试全绿 |
 | S2-5 | room 比赛状态机落地 Lua：Ready→Countdown→Racing→Finished(全员完赛或超时 240s)→Results；3 圈制；名次稳定排序（完赛者按时间定死）；lap/rank_change/finish/race_end 事件；赛中 offline 即 abandoned（其余完赛提前结算），赛中重连观战，赛末仍 offline 自动踢出房间（不发 race_end） | `server/service/room.lua`、`server/service/rules/race.lua`、`server/service/agent.lua` | Lua 规则单测（skynet test service）：排序、回绕圈数、完赛名次固化、离线提前结算、赛末踢出但保留结果条目 |
 | S2-6 | 数值配置表热重载：`server/service/rules/tuning.lua` + hotfix 注入 | 同上 | 比赛中改极速 reload，下一 tick 生效且房间不掉线 |
-| S2-7 | 客户端表现：赛道占位渲染（按 JSON 生成路面带/护栏）、本车第三人称相机与观战切换（鼠标左键上一人/右键下一人）、简单 HUD（左上圈数/名次、开局中央 3-2-1 倒计时、右上角 240s 剩余时间、右上剩余时间下方基础小地图〔赛道轮廓+本机朝向箭头+其他车圆点，观战高亮目标；S6 再优化 UI〕、右下角圆形速度表、战绩结算弹窗）、迷你大厅/准备 IMGUI 面板（S6 替换为完整大厅+战绩页面） | `TickKart/Assets/Scripts/Game/TrackVisual.cs`、`Hud.cs`、`Minimap.cs`、`LobbyPanel.cs` | 2 客户端从面板进房准备、完整跑完 3 圈并在结算面板看到战绩；速度表指针随加速/漂移/Boost/倒车变化；右上剩余时间下方显示基础小地图且本机标记随车移动、观战切换目标时高亮同步；赛中重连观战且可切换视角 |
+| S2-7 | 客户端表现：赛道占位渲染（按 JSON 生成路面带/护栏）、车辆使用 BlueFlash 卡丁车模型（4 配色按 slot 选模，车轮按 speed 本地旋转；S6 再补车手与场景模型）、本车第三人称相机与观战切换（鼠标左键上一人/右键下一人）、简单 HUD（左上圈数/名次、开局中央 3-2-1 倒计时、右上角 240s 剩余时间、右上剩余时间下方基础小地图〔赛道轮廓+本机朝向箭头+其他车圆点，观战高亮目标；S6 再优化 UI〕、右下角圆形速度表、战绩结算弹窗）、迷你大厅/准备 IMGUI 面板（S6 替换为完整大厅+战绩页面） | `TickKart/Assets/Scripts/Game/TrackVisual.cs`、`KartView.cs`、`Hud.cs`、`Minimap.cs`、`LobbyPanel.cs` | 2 客户端从面板进房准备、完整跑完 3 圈并在结算面板看到战绩；速度表指针随加速/漂移/Boost/倒车变化；右上剩余时间下方显示基础小地图且本机标记随车移动、观战切换目标时高亮同步；赛中重连观战且可切换视角 |
 | S2-8 | 端到端验收：4 人（2 真人+2 bot）完整比赛；超车名次即时变化；跨终点圈数正确；撞墙撞车减速可感知 | — | 记录到验收报告（`docs/superpowers/reports/`） |
 
 ### spec 展开时需敲定
@@ -127,7 +127,7 @@
 
 | # | 任务 | 关键文件/接口 | 验收 |
 |---|---|---|---|
-| S6-1 | Blender 低模资产：卡丁车（盒体+4 圆柱轮+车手，4 配色）、道具箱（六面 X）、香蕉、导弹、护栏/路肩模块、树/看台（可选）；每件 ≤1h 预算 + `look` 检查图验收 | `TickKart/Assets/Art/...` | 用户看图验收（按记忆：助手生成占位素材、用户验收） |
+| S6-1 | Blender 低模资产：~~卡丁车（盒体+4 圆柱轮+车手，4 配色）~~ **卡丁车模型已提前交付并接入 S2**（BlueFlash_Kart：4 配色 FBX，含 4 轮 `WheelSpin_Loop` 动画，位于 `TickKart/Assets/Art/Karts/BlueFlash/`；车手暂缺）；剩余：车手（Driver，与车分离的独立 Prefab，可做可换衣服/头盔）、道具箱（六面 X）、香蕉、导弹、护栏/路肩模块、树/看台（可选）；每件 ≤1h 预算 + `look` 检查图验收 | `TickKart/Assets/Art/...` | 用户看图验收（按记忆：助手生成占位素材、用户验收） |
 | S6-2 | 赛道场景：模块化路面沿样条拼接、起终点门、检查点旗、边界护栏碰撞与 S2 数据对齐 | `TickKart/Assets/Scenes/Race.unity` | 视觉路面与逻辑边界一致（贴着护栏能滑） |
 | S6-3 | HUD/UI 定稿与优化（在 S2 基础 HUD 与小地图上统一风格）：**右下速度表**、左上圈数/名次、中下道具槽、顶部/右上剩余时间、样条小地图（将 S2 右上剩余时间下方的基础小地图升级为正式美术/UI，可加赛道纹理与更清晰标记）、倒计时、结算板；整体 UI 视觉统一优化 | `TickKart/Assets/Scripts/UI/*` | 所有信息取自快照/事件，无客户端自算；小地图位置仍在右上剩余时间下方且视觉与正式 HUD 统一 |
 | S6-4 | 完整大厅与菜单流：主菜单→昵称+房间 key→完整大厅(成员/ready/创建加入)→比赛→战绩结算页面→回大厅；**历史战绩页面**（最近对局列表/单局详情，服务端持久化保留）；替换 S2 迷你 IMGUI 大厅与结算面板；设置页按键重绑（↑↓←→/空格/Z 默认，Input System rebinding，持久化） | `TickKart/Assets/Scenes/Menu.unity`、`TickKart/Assets/Scripts/UI/*` | 改键后重启仍生效；完整大厅与历史战绩可查看 |
