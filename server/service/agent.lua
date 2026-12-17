@@ -211,6 +211,15 @@ skynet.start(function()
 			-- S1 可靠通道回环测试（Task 11）：原字节反转回发（PING→PONG）；S2 起由比赛事件逻辑处理
 			local body = ...
 			skynet.send("kcp_rt", "lua", "send", token, body:reverse())
+		elseif cmd == "room_kicked" then
+			-- 房间在比赛结束时自动踢出仍暂离的成员（防卡人）：
+			-- 清空房间引用并通知客户端；不注销 token（保留到原 60s 重连宽限到期）
+			local reason = ...
+			skynet.send("udp_rt", "lua", "set_room", skynet.self(), false)
+			room = nil
+			room_key = nil
+			skynet.error("AGENT_ROOM_KICKED reason=" .. tostring(reason), name_)
+			push({ type = "room_kicked", reason = reason })
 		elseif cmd == "disconnect" then
 			local gid = ...
 			if gid ~= conn_id then

@@ -1,23 +1,40 @@
 -- 房间服务：一个房间一个实例（key 由 newservice 参数传入）。
--- Task 8：成员管理 + Ready/Countdown/Racing 状态机。
--- Task 10：Racing 后 30Hz tick 跑 sim_core，经 udp_rt 广播快照。
+-- 成员管理 + Ready/Countdown/Racing/Finished/Results 状态机；
+-- Racing 期间 30Hz tick 调 sim_core（v2 物理 + 赛道进度），经 udp_rt 广播 v2 快照；
+-- 圈/完赛/名次事件走 TCP push；比赛结束后 5s 自动回 Ready，赛末仍 offline 成员自动踢出。
 local skynet = require "skynet"
 local cfg = require "config"
 local core = require "tickkart_core"
+local track_rules = require "rules.track"
+local race = require "rules.race"
 
 local key = ... -- 房间 key
-local members = {} -- 数组：{ pid, name, token, ready }
+local members = {} -- 数组：{ pid, name, token, ready, offline }
 local index = {} -- pid -> member
 local state = "Ready"
-local countdown_gen = 0 -- 倒计时代号：成员变化时 +1，旧定时器作废
+local countdown_gen = 0 -- 倒计时/结算定时器代号：变化时 +1，旧定时器作废
 local RACE_TRACK = "track01"
-local ARENA_HALF_X, ARENA_HALF_Z = 60, 60
 
--- ---- Racing 数据（Task 10）----
-local karts = {} -- 1..n：{ id(=slot), x, y, z, yaw, speed, last_input_tick }
-local slot_input = {} -- 1..n：归一化后的最新输入 { steer, throttle, brake, buttons, tick }
+-- ---- 赛道与数值表（启动时加载/订阅 hotfix）----
+local track_blob = nil
+local track_length = 0
+local spawns = nil
+local current_tuning = nil
+local tuning_blob = nil
+
+-- ---- 比赛数据（1 基数组，下标 i 对应 slot=i-1）----
+local karts = {} -- 1..n：KartState 同名字段表（rules.race）
+local slot_input = {} -- 1..n：{ steer, throttle, brake, buttons, tick }
 local slot_of = {} -- pid -> 槽位下标 1..n
-local spectator = {} -- pid -> true：赛中暂离/重连者，仅观战（输入忽略直到本局结束）
+local spectator = {} -- pid -> true：赛中暂离/重连观战（输入忽略直到本局结束）
+local race_slots = {} -- 1..n：{ pid, name } 开赛名单快照（离场/被踢仍保留）
+local abandoned = {} -- i -> true：离线/离场/被踢（不计入全员完赛，结果记 finished=false）
+local finished = {} -- i -> true
+local finished_order = {} -- 完赛下标顺序（固化名次）
+local finish_time_ms = {} -- i -> ms
+local prev_laps = {} -- i -> 上一 tick 圈数
+local last_lap_ms = {} -- i -> 最近一次过线时刻（ms）
+local last_now_ms = 0 -- 最近 tick 的比赛时间（ms）
 local tick_count = 0
 local TICK_INTERVALS = { 3, 3, 4 } -- 单位 1/100s，平均 3.33 → 30Hz
 local tick_idx = 1
@@ -66,42 +83,56 @@ local function cancel_countdown()
 	end
 end
 
--- ---- Task 10：快照打包 / 输入归一化 / 30Hz tick ----
-
-local function pack_karts() -- KartState 25B：u8 id, 5×f32, u32
-	local parts = {}
-	for i, k in ipairs(karts) do
-		parts[i] = string.pack("<BfffffI4", k.id, k.x, k.y, k.z, k.yaw, k.speed, k.last_input_tick)
-	end
-	return table.concat(parts)
+local function clear_race_data()
+	karts, slot_input, slot_of, spectator = {}, {}, {}, {}
+	race_slots, abandoned, finished, finished_order, finish_time_ms = {}, {}, {}, {}, {}
+	prev_laps, last_lap_ms = {}, {}
+	tick_count, tick_idx, last_now_ms = 0, 1, 0
 end
 
-local function unpack_karts(blob)
-	for i = 1, #karts do
-		local off = (i - 1) * 25 + 1
-		local id, x, y, z, yaw, speed, lit = string.unpack("<BfffffI4", blob, off)
-		local k = karts[i]
-		k.id, k.x, k.y, k.z, k.yaw, k.speed, k.last_input_tick = id, x, y, z, yaw, speed, lit
+local function remove_member(pid)
+	local m = index[pid]
+	if not m then
+		return false
 	end
+	index[pid] = nil
+	for i, x in ipairs(members) do
+		if x == m then
+			table.remove(members, i)
+			break
+		end
+	end
+	return true
 end
 
-local function pack_inputs() -- KartInput 13B：3×f32 + u8
-	local parts = {}
-	for i, v in ipairs(slot_input) do
-		parts[i] = string.pack("<fffB", v.steer, v.throttle, v.brake, v.buttons)
+local function quit_room()
+	skynet.send("hotfix", "lua", "unsubscribe")
+	skynet.send("room_mgr", "lua", "empty", key, skynet.self())
+	skynet.exit()
+end
+
+-- ---- 快照 / 输入 / 30Hz tick ----
+
+local function send_snapshot()
+	local n = #karts
+	-- v2 快照 = u32 tick, u8 n, n×SnapshotKart(29B)；udp_rt 只发给已绑定 UDP 的玩家
+	local blob = string.pack("<I4B", tick_count, n) .. race.pack_snapshot_karts(karts, n)
+	local pids = {}
+	for i, m in ipairs(members) do
+		pids[i] = m.pid
 	end
-	return table.concat(parts)
+	skynet.send("udp_rt", "lua", "snapshot", skynet.self(), pids, blob)
 end
 
 -- udp_rt 转发来的输入体：u8 count + count×(u32 tick, i8 steer, u8 throttle, u8 brake, u8 buttons)
 local function on_inputs(pid, body)
 	local s = slot_of[pid]
 	if not s then
-		return -- 非本局参赛者/尚未开赛/已离场
+		return -- 非本局参赛者/尚未开赛
 	end
 	local m = index[pid]
-	if not m or m.offline or spectator[pid] then
-		return -- 暂离或观战：输入忽略（车位保持静止/由服务端控制）
+	if not m or m.offline or spectator[pid] or abandoned[s] then
+		return -- 暂离/观战/已离场：输入忽略（车位静止）
 	end
 	local count = body:byte(1)
 	if not count or count == 0 or #body < 1 + count * 8 then
@@ -121,26 +152,128 @@ end
 local tick -- 前置声明（next_tick 与其互递归）
 
 local function next_tick()
+	if state ~= "Racing" then
+		return
+	end
 	local iv = TICK_INTERVALS[tick_idx]
 	tick_idx = tick_idx % 3 + 1
 	skynet.timeout(iv, tick)
 end
 
+-- 结束流程（§7.4）：停 tick → Finished → 踢 offline → 结果/race_end → Results → 5s 后 Ready
+local function finish_race(reason, race_time_ms)
+	state = "Finished"
+	countdown_gen = countdown_gen + 1
+	-- 1) 自动踢出仍 offline 的成员（防卡人）；被踢者收不到本局 race_end
+	local kicked = {}
+	for _, m in ipairs(members) do
+		if m.offline then
+			kicked[#kicked + 1] = m
+		end
+	end
+	for _, m in ipairs(kicked) do
+		local pid = m.pid
+		local s = slot_of[pid]
+		if s then
+			abandoned[s] = true
+			slot_of[pid] = nil
+		end
+		spectator[pid] = nil
+		remove_member(pid)
+		skynet.send(pid, "lua", "room_kicked", "race_end_offline")
+		skynet.error("ROOM_KICK_OFFLINE", "pid=" .. tostring(pid), "key=" .. key)
+	end
+	if #members == 0 then
+		quit_room()
+		return
+	end
+	-- 2) 结果表：按开赛名单全部 slot（含离场/被踢/超时未完赛）
+	local results = race.build_results(race_slots, karts, finished_order, finish_time_ms, #race_slots)
+	local race_end = {
+		type = "race_end",
+		reason = reason,
+		race_time_ms = race_time_ms,
+		results = results,
+	}
+	broadcast(race_end)
+	local parts = {}
+	for i, r in ipairs(results) do
+		parts[i] = tostring(r.id) .. ":" .. tostring(r.rank)
+	end
+	skynet.error("ROOM_RACE_FINISH", "reason=" .. reason,
+		"race_time_ms=" .. tostring(race_time_ms), "results=" .. table.concat(parts, ","))
+	-- 3) Results 5s 后回 Ready 并清理比赛数据
+	state = "Results"
+	broadcast_room_state()
+	local gen = countdown_gen
+	skynet.timeout(cfg.RESULTS_DURATION_S * 100, function()
+		if gen ~= countdown_gen or state ~= "Results" then
+			return
+		end
+		state = "Ready"
+		for _, m in ipairs(members) do
+			m.ready = false
+		end
+		clear_race_data()
+		broadcast_room_state()
+		skynet.error("ROOM_RESULTS_DONE", key)
+	end)
+end
+
 tick = function()
-	tick_count = tick_count + 1
+	if state ~= "Racing" then
+		return
+	end
 	local n = #karts
+	-- 记录上一 tick 名次（rank_change 事件）并写入本 tick 的输入序号
+	local old_rank = {}
 	for i = 1, n do
+		old_rank[i] = karts[i].rank or i
 		karts[i].last_input_tick = slot_input[i].tick
 	end
-	local st = core.sim_step(pack_karts(), pack_inputs(), n, ARENA_HALF_X, ARENA_HALF_Z, cfg.TICK_DT)
-	unpack_karts(st)
-	-- 快照 = u32 tick, u8 n, n×KartState；udp_rt 只发给已绑定 UDP 的玩家
-	local blob = string.pack("<I4B", tick_count, n) .. st
-	local pids = {}
-	for i, m in ipairs(members) do
-		pids[i] = m.pid
+	local st = core.sim_step(race.pack_karts(karts, n), race.pack_inputs(slot_input, n), n,
+		track_blob, tuning_blob, cfg.TICK_DT)
+	local unpacked = race.unpack_karts(st, n)
+	for i = 1, n do
+		karts[i] = unpacked[i]
 	end
-	skynet.send("udp_rt", "lua", "snapshot", skynet.self(), pids, blob)
+
+	tick_count = tick_count + 1
+	local ms = math.floor(tick_count * cfg.TICK_DT * 1000 + 0.5)
+	last_now_ms = ms
+
+	-- 圈事件
+	local lap_events = race.lap_events(karts, n, race_slots, prev_laps, last_lap_ms, ms)
+	for _, ev in ipairs(lap_events) do
+		broadcast(ev)
+		skynet.error("ROOM_EVENT lap", ev.id, ev.laps_done, ev.lap_ms)
+	end
+	-- 完赛判定（按上一 tick 名次稳定定序）
+	local finish_events = race.mark_finishes(karts, n, race_slots, finished, finished_order, finish_time_ms, ms)
+	for _, ev in ipairs(finish_events) do
+		broadcast(ev)
+		skynet.error("ROOM_EVENT finish", ev.id, ev.rank, ev.time_ms)
+	end
+	-- 稳定名次 + 名次变化事件
+	race.rank_karts(karts, n, finished_order)
+	local changes = race.rank_changes(karts, n, race_slots, old_rank)
+	if #changes > 0 then
+		broadcast({ type = "rank_change", changes = changes })
+		local txt = {}
+		for i, c in ipairs(changes) do
+			txt[i] = string.format("%s:%d->%d", tostring(c.id), c.from, c.to)
+		end
+		skynet.error("ROOM_EVENT rank_change", table.concat(txt, ","))
+	end
+
+	-- 先广播本 tick 快照，再判断是否结束
+	send_snapshot()
+
+	local timed_out = ms >= cfg.RACE_TIMEOUT_S * 1000
+	if timed_out or race.all_finished(n, finished_order, abandoned) then
+		finish_race(timed_out and "timeout" or "all_finished", ms)
+		return
+	end
 	next_tick()
 end
 
@@ -155,46 +288,37 @@ local function maybe_start()
 	broadcast({ type = "countdown", seconds = 3 })
 	skynet.timeout(300, function() -- 300 x 1/100s = 3s
 		if gen ~= countdown_gen or state ~= "Countdown" then
-			return -- 已被取消/重建
+			return -- 已被取消/重建/人员变化
 		end
-		state = "Racing"
+		clear_race_data()
 		local n = #members
-		karts, slot_input, slot_of = {}, {}, {}
 		for i, m in ipairs(members) do
 			slot_of[m.pid] = i
-			karts[i] = { id = i - 1, x = 0, y = 0, z = 0, yaw = 0, speed = 0, last_input_tick = 0 }
+			race_slots[i] = { pid = m.pid, name = m.name }
 			slot_input[i] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 }
+			abandoned[i] = false
+			finished[i] = false
+			prev_laps[i] = 0
+			last_lap_ms[i] = 0
 		end
-		tick_count, tick_idx = 0, 1
+		karts = race.make_karts(spawns, track_length, n)
+		state = "Racing"
 		skynet.error("ROOM_RACE_START", key, n)
-		-- 每人一条带自己槽位号的 race_start（slot = 快照里 KartState.id）
+		-- 每人一条带自己槽位号的 race_start（slot = 快照里 SnapshotKart.id = 下标-1）
 		for i, m in ipairs(members) do
-			skynet.send(m.pid, "lua", "push", { type = "race_start", track = RACE_TRACK, slot = i - 1 })
+			skynet.send(m.pid, "lua", "push", {
+				type = "race_start", track = RACE_TRACK, slot = i - 1, timeout_s = cfg.RACE_TIMEOUT_S,
+			})
 		end
 		next_tick() -- 启动 30Hz tick
 	end)
-end
-
-local function remove_member(pid)
-	local m = index[pid]
-	if not m then
-		return false
-	end
-	index[pid] = nil
-	for i, x in ipairs(members) do
-		if x == m then
-			table.remove(members, i)
-			break
-		end
-	end
-	return true
 end
 
 local function on_enter(pid, name, token)
 	if index[pid] then -- 重复 enter（重连/重发）：幂等返回
 		return { ok = true, room_id = skynet.self(), members = member_view() }
 	end
-	if state == "Racing" then
+	if state == "Racing" or state == "Finished" or state == "Results" then
 		return { ok = false, code = "IN_RACE" }
 	end
 	if #members >= cfg.MAX_PLAYERS_PER_ROOM then
@@ -211,7 +335,8 @@ local function on_enter(pid, name, token)
 	return { ok = true, room_id = skynet.self(), members = member_view() }
 end
 
--- Task 14：暂离（TCP 断/UDP 5s 无包）——保留座位与槽位，取消准备；赛中将其输入清零并转观战
+-- 暂离（TCP 断/UDP 5s 无包）——保留座位与槽位，取消准备；
+-- 赛中：该 slot 标记 abandoned、输入清零、转观战（车位静止保留在快照中，不计入全员完赛）
 local function on_offline(pid)
 	local m = index[pid]
 	if not m or m.offline then
@@ -226,11 +351,15 @@ local function on_offline(pid)
 	if state == "Racing" then
 		local s = slot_of[pid]
 		if s then
+			abandoned[s] = true
 			spectator[pid] = true
-			slot_input[s] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 } -- 车位静止
+			slot_input[s] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 }
 		end
 	end
 	broadcast_room_state()
+	if state == "Racing" and race.all_finished(#karts, finished_order, abandoned) then
+		finish_race("all_finished", last_now_ms)
+	end
 end
 
 local function on_online(pid)
@@ -249,7 +378,7 @@ local function on_ready(pid, value)
 		return
 	end
 	if state == "Racing" then
-		-- 赛中重连：以观战身份同步画面（slot 用于认车；输入被忽略直到本局结束，S1 无结算）
+		-- 赛中重连：以观战身份同步画面（slot 用于认车；本局不可操作，在线到结束可收 race_end）
 		if value then
 			spectator[pid] = true
 			local s = slot_of[pid]
@@ -258,10 +387,14 @@ local function on_ready(pid, value)
 				track = RACE_TRACK,
 				slot = (s and (s - 1)) or -1,
 				spectator = true,
+				timeout_s = cfg.RACE_TIMEOUT_S,
 			})
 			skynet.error("ROOM_SPECTATE", key, pid)
 		end
 		return
+	end
+	if state == "Finished" or state == "Results" then
+		return -- 结束后到回 Ready 前忽略 ready
 	end
 	m.ready = value and true or false
 	if not m.ready and state == "Countdown" then
@@ -272,25 +405,35 @@ local function on_ready(pid, value)
 end
 
 local function on_leave(pid)
+	local m = index[pid]
+	if not m then
+		return
+	end
+	local s = slot_of[pid]
 	if not remove_member(pid) then
 		return
 	end
 	spectator[pid] = nil
-	if state == "Racing" then
-		local s = slot_of[pid]
-		if s then
-			slot_of[pid] = nil
-			slot_input[s] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 } -- 离场车位静止
+	if s then
+		slot_of[pid] = nil
+		if state == "Racing" then
+			abandoned[s] = true
+		end
+		if state == "Racing" or state == "Finished" or state == "Results" then
+			slot_input[s] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 } -- 车位静止保留
 		end
 	end
 	skynet.error("ROOM_LEAVE", key, pid, #members)
 	if #members == 0 then
-		skynet.send("room_mgr", "lua", "empty", key, skynet.self())
-		skynet.exit()
+		quit_room()
 		return
 	end
 	if state == "Countdown" then
 		cancel_countdown()
+	end
+	if state == "Racing" and race.all_finished(#karts, finished_order, abandoned) then
+		finish_race("all_finished", last_now_ms)
+		return
 	end
 	broadcast_room_state()
 	maybe_start()
@@ -298,6 +441,15 @@ end
 
 skynet.start(function()
 	skynet.error("ROOM_LAUNCH", key, skynet.self())
+	-- 启动加载赛道并订阅数值表（hotfix 由 main 在 room_mgr 之前启动）
+	local tk = track_rules.load(RACE_TRACK)
+	track_blob = tk.blob
+	track_length = tk.length
+	spawns = tk.spawns
+	skynet.error(string.format("TRACK_LOAD id=%s points=%d length=%.2f spawns=%d",
+		RACE_TRACK, #tk.points, tk.length, #tk.spawns))
+	current_tuning = skynet.call("hotfix", "lua", "subscribe")
+	tuning_blob = race.pack_tuning(current_tuning)
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "enter" then
 			local pid, name, token = ...
@@ -320,6 +472,14 @@ skynet.start(function()
 		elseif cmd == "online" then
 			local pid = ...
 			on_online(pid)
+		elseif cmd == "tuning_update" then
+			-- hotfix 推送的新数值表：下一 tick 生效（不重启房间/不断线）
+			local t = ...
+			if type(t) == "table" then
+				current_tuning = t
+				tuning_blob = race.pack_tuning(current_tuning)
+				skynet.error("ROOM_TUNING_UPDATE", key, string.format("max_speed=%g", current_tuning.MAX_SPEED))
+			end
 		end
 	end)
 end)

@@ -7,7 +7,7 @@ require "skynet.manager" -- 这版 skynet.register 在 manager 模块里
 local socket = require "skynet.socket"
 local cfg = require "config"
 
-local MAGIC, VER = 0x544B, 1
+local MAGIC, VER = 0x544B, 2
 local HDR_FMT = "<HBBI4I4I4" -- 16B
 local MAX_PKT = 512 -- 包长上限（规格 5.5）
 
