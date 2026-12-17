@@ -50,7 +50,7 @@ cd server
 前台运行，日志输出到 stdout/stderr（关键行：`TICKKART_BOOT_OK`、`TEST_BOOTSTRAP_OK`、`CORE_STEP_OK`、`GATE_LISTEN 9001`、`UDP_RT_LISTEN 9002`、`AGENT_LOGIN`/`AGENT_OFFLINE`/`AGENT_PONG_TIMEOUT` 等）。
 
 协议要点：
-- TCP 9001：`u32 大端长度 + UTF-8 JSON`；`login` → `session{player_id, token, udp_port}`；`join_room{key}` → `room_joined`；`ready` → `room_state`/`countdown`(3s)/`race_start{slot}`；心跳 `ping{t}` ↔ `pong{t}`（服务端每 5s 发 ping，15s 无 pong 断开并暂离）。
+- TCP 9001：`u32 大端长度 + UTF-8 JSON`；`login` → `session{player_id, token, udp_port}`；`join_room{key, animal?}` → `room_joined`；`set_animal{animal}`（仅 `Ready`/`Countdown` 可改，成功广播 `room_state`；未进房 `NOT_IN_ROOM`、非法值 `BAD_ANIMAL`、比赛中 `IN_RACE`）；`ready` → `room_state`/`countdown`(3s)/`race_start{slot}`；`room_joined`/`room_state.members[{id,name,ready,offline,animal}]`（`animal` 白名单 `fika/mimi/mochi/pudding`，缺省/非法回退 `fika`，暂离/重连保留）；心跳 `ping{t}` ↔ `pong{t}`（服务端每 5s 发 ping，15s 无 pong 断开并暂离）。
 - UDP 9002：16B 小端头（`<HBBIII`: magic `0x544B`、ver `1`、ch、seq、ack、token_hash）+ payload；ch=0 首字节 `0=HELLO`、`1=INPUT`、`2=SNAPSHOT`；ch=1 为 KCP 包。
 
 参数见 `service/config.lua`：
@@ -64,6 +64,7 @@ cd server
 | `UDP_AWAY_S` | 5 | UDP 无包多久标记暂离（2s 告警阈值见规格） |
 | `TCP_PING_INTERVAL_S` | 5 | 控制面心跳 ping 间隔 |
 | `TCP_PONG_TIMEOUT_S` | 15 | 超过该时长无 pong 断开并暂离 |
+| `ANIMALS` / `DEFAULT_ANIMAL` | `fika/mimi/mochi/pudding` / `fika` | 房间成员动物选择白名单与默认值（全房间可见） |
 
 ## 冒烟与验收（仓库根目录）
 

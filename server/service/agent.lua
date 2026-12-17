@@ -120,7 +120,7 @@ local function handle_client_msg(msg)
 			push({ type = "room_joined", room_id = ret.room_id, members = ret.members, state = ret.state })
 			return
 		end
-		local ret = skynet.call("room_mgr", "lua", "join", key, skynet.self(), name_, token)
+		local ret = skynet.call("room_mgr", "lua", "join", key, skynet.self(), name_, token, msg.animal)
 		if ret.ok then
 			room = ret.room_id
 			room_key = key
@@ -133,6 +133,16 @@ local function handle_client_msg(msg)
 	elseif t == "ready" then
 		if room then
 			skynet.send(room, "lua", "ready", skynet.self(), msg.value ~= false)
+		else
+			push({ type = "error", code = "NOT_IN_ROOM" })
+		end
+	elseif t == "set_animal" then
+		-- 大厅切换动物（全房间可见）：房间校验状态/白名单并广播 room_state，失败码原样回 error
+		if room then
+			local ret = skynet.call(room, "lua", "set_animal", skynet.self(), msg.animal)
+			if not ret.ok then
+				push({ type = "error", code = ret.code })
+			end
 		else
 			push({ type = "error", code = "NOT_IN_ROOM" })
 		end

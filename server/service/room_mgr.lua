@@ -13,7 +13,7 @@ skynet.start(function()
 	skynet.error("ROOM_MGR_READY")
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "join" then
-			local key, pid, name, token = ...
+			local key, pid, name, token, animal = ...
 			local ret = lock(function()
 				local addr = rooms[key]
 				if not addr then
@@ -22,7 +22,7 @@ skynet.start(function()
 					skynet.error("ROOM_CREATE", key, addr)
 				end
 				-- 准入判断（满员/比赛中）在 room 内做，room_mgr 只负责找房
-				return skynet.call(addr, "lua", "enter", pid, name, token)
+				return skynet.call(addr, "lua", "enter", pid, name, token, animal)
 			end)
 			skynet.ret(skynet.pack(ret))
 		elseif cmd == "empty" then

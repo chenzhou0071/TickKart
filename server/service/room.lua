@@ -9,11 +9,23 @@ local track_rules = require "rules.track"
 local race = require "rules.race"
 
 local key = ... -- 房间 key
-local members = {} -- 数组：{ pid, name, token, ready, offline }
+local members = {} -- 数组：{ pid, name, token, ready, offline, animal }
 local index = {} -- pid -> member
 local state = "Ready"
 local countdown_gen = 0 -- 倒计时/结算定时器代号：变化时 +1，旧定时器作废
 local RACE_TRACK = "track01"
+
+-- animal 白名单：成员携带的动物 ID（全房间可见；缺省/非法回退默认）
+local ANIMAL_SET = {}
+for _, a in ipairs(cfg.ANIMALS) do
+	ANIMAL_SET[a] = true
+end
+local function valid_animal(a)
+	if type(a) == "string" and ANIMAL_SET[a] then
+		return a
+	end
+	return nil
+end
 
 -- ---- 赛道与数值表（启动时加载/订阅 hotfix）----
 local track_blob = nil
@@ -42,7 +54,7 @@ local tick_idx = 1
 local function member_view()
 	local arr = {}
 	for i, m in ipairs(members) do
-		arr[i] = { id = m.pid, name = m.name, ready = m.ready, offline = m.offline == true }
+		arr[i] = { id = m.pid, name = m.name, ready = m.ready, offline = m.offline == true, animal = m.animal }
 	end
 	return arr
 end
@@ -314,8 +326,8 @@ local function maybe_start()
 	end)
 end
 
-local function on_enter(pid, name, token)
-	if index[pid] then -- 重复 enter（重连/重发）：幂等返回
+local function on_enter(pid, name, token, animal)
+	if index[pid] then -- 重复 enter（重连/重发）：幂等返回，保留房间内已存的 animal
 		return { ok = true, room_id = skynet.self(), members = member_view() }
 	end
 	if state == "Racing" or state == "Finished" or state == "Results" then
@@ -324,7 +336,10 @@ local function on_enter(pid, name, token)
 	if #members >= cfg.MAX_PLAYERS_PER_ROOM then
 		return { ok = false, code = "ROOM_FULL" }
 	end
-	local m = { pid = pid, name = name, token = token, ready = false, offline = false }
+	local m = {
+		pid = pid, name = name, token = token, ready = false, offline = false,
+		animal = valid_animal(animal) or cfg.DEFAULT_ANIMAL,
+	}
 	members[#members + 1] = m
 	index[pid] = m
 	if state == "Countdown" then
@@ -333,6 +348,28 @@ local function on_enter(pid, name, token)
 	skynet.error("ROOM_ENTER", key, pid, name, #members)
 	broadcast_room_state()
 	return { ok = true, room_id = skynet.self(), members = member_view() }
+end
+
+-- 大厅切换动物（animal 全房间可见）：仅 Ready/Countdown 允许；
+-- 成功写入并广播 room_state（Countdown 中不清准备/不取消倒计时），失败返回 code 由 agent 回 error
+local function on_set_animal(pid, animal)
+	local m = index[pid]
+	if not m then
+		return { ok = false, code = "NOT_IN_ROOM" }
+	end
+	if state == "Racing" or state == "Finished" or state == "Results" then
+		return { ok = false, code = "IN_RACE" }
+	end
+	local a = valid_animal(animal)
+	if not a then
+		return { ok = false, code = "BAD_ANIMAL" }
+	end
+	if m.animal ~= a then
+		m.animal = a
+		skynet.error("ROOM_ANIMAL", key, pid, a)
+		broadcast_room_state()
+	end
+	return { ok = true, animal = a }
 end
 
 -- 暂离（TCP 断/UDP 5s 无包）——保留座位与槽位，取消准备；
@@ -452,8 +489,11 @@ skynet.start(function()
 	tuning_blob = race.pack_tuning(current_tuning)
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "enter" then
-			local pid, name, token = ...
-			skynet.ret(skynet.pack(on_enter(pid, name, token)))
+			local pid, name, token, animal = ...
+			skynet.ret(skynet.pack(on_enter(pid, name, token, animal)))
+		elseif cmd == "set_animal" then
+			local pid, animal = ...
+			skynet.ret(skynet.pack(on_set_animal(pid, animal)))
 		elseif cmd == "ready" then
 			local pid, value = ...
 			on_ready(pid, value)

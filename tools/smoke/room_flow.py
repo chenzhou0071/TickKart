@@ -65,18 +65,28 @@ sa = login(a, "flowA")
 b = connect()
 sb = login(b, "flowB")
 
-# A 进房 k1
-send(a, {"type": "join_room", "key": "k1"})
+# A 进房 k1（带 animal）；B 缺省 animal 回退默认 fika
+send(a, {"type": "join_room", "key": "k1", "animal": "mimi"})
 rj = recv_until(a, "room_joined")
 assert len(rj["members"]) == 1, rj
 assert rj["members"][0]["id"] == sa["player_id"], rj
+assert rj["members"][0]["animal"] == "mimi", rj
 
 # B 进房：B 收 room_joined(2 人)，A 收 room_state(2 人)
 send(b, {"type": "join_room", "key": "k1"})
 rj2 = recv_until(b, "room_joined")
 assert len(rj2["members"]) == 2, rj2
+assert [m["animal"] for m in rj2["members"]] == ["mimi", "fika"], rj2
 rs_a = recv_until(a, "room_state")
 assert len(rs_a["members"]) == 2, rs_a
+assert [m["animal"] for m in rs_a["members"]] == ["mimi", "fika"], rs_a
+
+# A 切换动物 set_animal：全房广播 room_state，A 变为 mochi、B 仍 fika
+send(a, {"type": "set_animal", "animal": "mochi"})
+rs_an_a = recv_until(a, "room_state")
+rs_an_b = recv_until(b, "room_state")
+assert [m["animal"] for m in rs_an_a["members"]] == ["mochi", "fika"], rs_an_a
+assert [m["animal"] for m in rs_an_b["members"]] == ["mochi", "fika"], rs_an_b
 
 # A ready 生效；B 也收到一封（A ready / B 未 ready），排掉
 send(a, {"type": "ready"})
@@ -128,6 +138,6 @@ dt = time.time() - t0
 assert race["track"] == "track01", race
 assert dt >= 2.5, f"countdown too short: {dt}"
 
-print("ROOM_FLOW_OK", {"dt": round(dt, 2), "members": len(rs_all["members"]), "track": race["track"], "cancel": True})
+print("ROOM_FLOW_OK", {"dt": round(dt, 2), "members": len(rs_all["members"]), "track": race["track"], "cancel": True, "animal": "mochi"})
 a.close()
 b.close()

@@ -127,10 +127,11 @@ S1 交付：两个客户端凭同一 key 进房、看到彼此的服务端权威
 ```
 [客户端启动] → TCP 连 gate:9001 → login{name}
   ← session{player_id, token}                       // token 用于 UDP 绑定与重连
-[输入房间 key] → join_room{key}
-  ← room_joined{room_id, members[]}                 // 空 key 创建房间；满 4 人拒绝
+[输入房间 key] → join_room{key, animal?}
+  ← room_joined{room_id, members[]}                 // 空 key 创建房间；满 4 人拒绝；animal 缺省/非法回退默认
 [UDP] udp_hello{token} → 服务端绑定 token↔UDP地址；此后每个 UDP 包携带 token_hash
-[ready 开关] → 广播 room_state{members[{id,name,ready}]}
+[ready 开关] → 广播 room_state{members[{id,name,ready,offline,animal}]}
+[大厅切换动物] → set_animal{animal} → 广播 room_state（仅 Ready/Countdown；成功后全房可见）
 全员 ready（人数 ≥2）→ 服务器 3-2-1 倒计时 → race_start{track}
 [比赛结束] → 结算通过 TCP 下发 → 回房间、ready 复位
 ```
@@ -153,9 +154,10 @@ S1 交付：两个客户端凭同一 key 进房、看到彼此的服务端权威
 |---|---|---|
 | C→S | `login` | name |
 | S→C | `session` | player_id, token |
-| C→S | `join_room` / `leave_room` | key |
-| S→C | `room_joined` / `room_state` | room_id, members[{id,name,ready}] |
-| S→C | `error` | code（ROOM_FULL / ROOM_NOT_FOUND / IN_RACE / BAD_NAME）, msg |
+| C→S | `join_room` / `leave_room` | key（`join_room` 可选 `animal`） |
+| C→S | `set_animal` | animal（`fika/mimi/mochi/pudding`；仅 Ready/Countdown 可改，成功广播 `room_state`） |
+| S→C | `room_joined` / `room_state` | room_id, members[{id,name,ready,offline,animal}] |
+| S→C | `error` | code（ROOM_FULL / ROOM_NOT_FOUND / IN_RACE / BAD_NAME / NOT_IN_ROOM / BAD_ANIMAL）, msg |
 | S→C | `countdown` / `race_start` | 3s 倒计时；track_id |
 | S→C | `race_end` | results[]（S5 起附 replay_id） |
 | C→S / S→C | `ping` / `pong` | t（5s 间隔，15s 超时） |
