@@ -8,7 +8,7 @@
 
 协议：
   TCP 9001：u32 BE 长度 + UTF-8 JSON
-  UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT）
+  UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT；v2 快照 29B/车）
 """
 import json
 import os
@@ -22,7 +22,7 @@ TCP_HOST = os.environ.get("TCP_HOST") or os.environ.get("HOST") or "127.0.0.1"
 TCP_PORT = int(os.environ.get("TCP_PORT", "9001"))
 UDP_HOST = os.environ.get("UDP_HOST") or TCP_HOST
 UDP_PORT = int(os.environ.get("UDP_PORT", "9002"))
-MAGIC, VER = 0x544B, 1
+MAGIC, VER = 0x544B, 2
 HDR_STRUCT = struct.Struct("<HBBIII")
 HDR_SIZE = HDR_STRUCT.size  # 16
 
@@ -128,7 +128,7 @@ class Client:
 
 
 class UdpEnd:
-    """UDP 实时面客户端：HELLO / INPUT(1 帧) / 解析 SNAPSHOT。"""
+    """UDP 实时面客户端：HELLO / INPUT(1 帧) / 解析 v2 SNAPSHOT（29B/车）。"""
 
     def __init__(self, token):
         self.th = token & 0xFFFFFFFF
@@ -170,12 +170,15 @@ class UdpEnd:
             karts = []
             ok = True
             for _ in range(n):
-                if off + 25 > len(data):
+                if off + 29 > len(data):
                     ok = False
                     break
-                kid, x, y, z, yaw, speed, lit = struct.unpack_from("<BfffffI", data, off)
-                off += 25
-                karts.append({"id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed, "lit": lit})
+                (kid, x, y, z, yaw, speed, lit, laps_done, rank,
+                 drift_state, flags) = struct.unpack_from("<BfffffI4B", data, off)  # 29B: 4B = 4×u8
+                off += 29
+                karts.append({"id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed,
+                              "lit": lit, "laps_done": laps_done, "rank": rank,
+                              "drift_state": drift_state, "flags": flags})
             if not ok:
                 continue
             snap = {"tick": tick, "seq": seq, "ack": ack, "karts": karts, "t": time.time()}
@@ -317,9 +320,9 @@ def test_udp_away():
         end = time.time() + seconds
         while time.time() < end:
             if send_e:
-                ue.input(steer=40)
+                ue.input(steer=0)
             if send_f:
-                uf.input(steer=40)
+                uf.input(steer=0)
             ue.pump()
             uf.pump()
             e.pump()
@@ -344,8 +347,8 @@ def test_udp_away():
     rs2 = None
     end = time.time() + 3.0
     while time.time() < end:
-        uf.input(steer=40)
-        ue.input(steer=40)
+        uf.input(steer=0)
+        ue.input(steer=0)
         ue.pump()
         uf.pump()
         e.pump()
@@ -382,8 +385,8 @@ def test_grace_resume():
     def drive(seconds):
         end = time.time() + seconds
         while time.time() < end:
-            ua.input(steer=40)
-            ub.input(steer=40)
+            ua.input(steer=0)
+            ub.input(steer=0)
             ua.pump()
             ub.pump()
             a.pump()
@@ -427,7 +430,7 @@ def test_grace_resume():
     b_speed0 = None
     end = time.time() + 2.5
     while time.time() < end:
-        ua.input(steer=40)
+        ua.input(steer=0)
         u2.input(steer=40, throttle=255)  # 观战输入应被忽略
         ua.pump()
         u2.pump()

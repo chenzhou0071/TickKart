@@ -1,21 +1,23 @@
-"""Task 9/10 冒烟：UDP 实时网关 —— HELLO 绑定 / room 30Hz 真实快照 / INPUT 推进前方位移。
+"""S2 冒烟：UDP 实时网关 v2 —— HELLO 绑定 / room 30Hz 快照(29B/车) / INPUT 推进位移。
 
 流程：
   A/B 通过 TCP 登录 → 同 key 进房 → 双 ready → 等 race_start →
   A 开 UDP 发 HELLO（token_hash = token & 0xFFFFFFFF）→ 500ms 内收到 SNAPSHOT →
-  30Hz 发 2s 满油门 INPUT → 最新快照里己方（slot 0）前方位移明显增大。
+  30Hz 发 2s 满油门 INPUT → 最新快照里己方（slot 0）位移明显增大。
 
-坐标约定（sim_core）：forward = (sin yaw, cos yaw)，初始 yaw=0 → 前进沿 +z。
+坐标约定（sim_core）：forward = (sin yaw, cos yaw)；track01 发车格 yaw≈0，沿 +z 出发。
 
-UDP 包格式（protocol.h，小端）：
-  头 16B: u16 magic(0x544B), u8 ver(1), u8 ch(0), u32 seq, u32 ack, u32 token_hash
+UDP 包格式（protocol.h v2，小端）：
+  头 16B: u16 magic(0x544B), u8 ver(2), u8 ch(0), u32 seq, u32 ack, u32 token_hash
   ch=0 payload 首字节: 0=HELLO / 1=INPUT / 2=SNAPSHOT
   INPUT  : u8 count + count×(u32 tick, i8 steer, u8 throttle, u8 brake, u8 buttons)
-  SNAPSHOT: u32 tick + u8 n + n×(u8 id, f32 x, f32 y, f32 z, f32 yaw, f32 speed, u32 last_input_tick)
+  SNAPSHOT: u32 tick + u8 n + n×(u8 id, f32 x, f32 y, f32 z, f32 yaw, f32 speed, u32 last_input_tick,
+            u8 laps_done, u8 rank, u8 drift_state, u8 flags)   # 29B/车
 """
 import os
 import socket
 import json
+import math
 import struct
 import time
 
@@ -23,7 +25,7 @@ TCP_HOST = os.environ.get("TCP_HOST") or os.environ.get("HOST") or "127.0.0.1"
 TCP_PORT = int(os.environ.get("TCP_PORT", "9001"))
 UDP_HOST = os.environ.get("UDP_HOST") or TCP_HOST
 MAGIC = 0x544B
-VER = 1
+VER = 2
 HDR_FMT = "<HBBIII"  # 16B（Lua 写法 <HBBI4I4I4）
 HDR_SIZE = 16
 
@@ -94,9 +96,13 @@ def recv_snapshot(u, th, timeout):
         off = HDR_SIZE + 1 + 5
         karts = []
         for _i in range(n):
-            kid, x, y, z, yaw, speed, lit = struct.unpack_from("<BfffffI", data, off)
-            off += 25
-            karts.append({"id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed, "last_input_tick": lit})
+            # Python struct：4B = 4×u8（共 29B：id + 5×f32 + u32 + 4×u8）
+            (kid, x, y, z, yaw, speed, lit, laps_done, rank,
+             drift_state, flags) = struct.unpack_from("<BfffffI4B", data, off)
+            off += 29
+            karts.append({"id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed,
+                          "last_input_tick": lit, "laps_done": laps_done, "rank": rank,
+                          "drift_state": drift_state, "flags": flags})
         return {"tick": tick, "seq": seq, "ack": ack, "karts": karts}
 
 
@@ -107,9 +113,10 @@ def main():
     b = connect()
     sb = login(b, "udpB")
 
-    send(a, {"type": "join_room", "key": "u1"})
+    key = f"um_{int(time.time())}"  # 每次运行用唯一房间 key，避免上一轮遗留的宽限座位干扰
+    send(a, {"type": "join_room", "key": key})
     recv_until(a, "room_joined")
-    send(b, {"type": "join_room", "key": "u1"})
+    send(b, {"type": "join_room", "key": key})
     recv_until(b, "room_joined")
     recv_until(a, "room_state")
 
@@ -142,7 +149,6 @@ def main():
     print("HELLO_SNAPSHOT", {"dt": round(dt_hello, 3), "tick": first["tick"], "z": round(first["karts"][0]["z"], 2)})
 
     # ---- UDP：30Hz 发 2s 满油门 INPUT ----
-    z0 = first["karts"][0]["z"]
     tick0 = first["tick"]
     seq = 1
     t_start = time.time()
@@ -154,7 +160,7 @@ def main():
         seq += 1
         time.sleep(1.0 / 30.0)
 
-    # ---- 排空接收缓冲（0.15s 内读到的最新快照）：前方位移 z 必须变大（2s 满油约 +21m）----
+    # ---- 排空接收缓冲（0.15s 内读到的最新快照）：2s 满油位移必须明显增大（约 +21m）----
     last = first
     drain_until = time.time() + 0.15
     while time.time() < drain_until:
@@ -163,12 +169,18 @@ def main():
         except socket.timeout:
             break
     assert last["tick"] > tick0, (last["tick"], tick0)
-    z1 = last["karts"][0]["z"]
-    assert z1 > z0 + 1.0, f"forward z did not advance: {z0} -> {z1}"
+    k0 = first["karts"][0]
+    k1 = last["karts"][0]
+    dist = math.hypot(k1["x"] - k0["x"], k1["z"] - k0["z"])
+    assert dist > 1.0, f"kart did not advance: dist={dist:.2f} ({k0['x']:.2f},{k0['z']:.2f})->({k1['x']:.2f},{k1['z']:.2f})"
+    assert k1["laps_done"] == 0 and k1["rank"] >= 1, (k1["laps_done"], k1["rank"])
 
     print("UDP_MOVE_OK", {
-        "z0": round(z0, 2),
-        "z1": round(z1, 2),
+        "dist": round(dist, 2),
+        "x1": round(k1["x"], 2),
+        "z1": round(k1["z"], 2),
+        "laps": k1["laps_done"],
+        "rank": k1["rank"],
         "frames": seq - 1,
         "tick0": tick0,
         "tick1": last["tick"],

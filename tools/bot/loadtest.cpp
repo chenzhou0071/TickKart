@@ -371,7 +371,7 @@ void run_bot(const Args& a, int room, int bot, BotResult& r, SharedStats& sh) {
             int h = tc_decode_header(rbuf, rn, &ch, &sseq, &sack, &sth);
             if (h != TC_HEADER_SIZE || ch != TC_CH_UNRELIABLE || sth != th || rn <= h || rbuf[h] != TC_MSG_SNAPSHOT)
                 continue;
-            KartState ks[64];
+            SnapshotKart ks[64];
             uint32_t tick = 0;
             int n = 0;
             if (tc_decode_snapshot(rbuf + h + 1, rn - h - 1, &tick, ks, &n) <= 0) continue;
@@ -420,7 +420,7 @@ void run_bot(const Args& a, int room, int bot, BotResult& r, SharedStats& sh) {
             }
 
             // 本车位运动统计
-            const KartState* self = nullptr;
+            const SnapshotKart* self = nullptr;
             for (int i = 0; i < n; ++i) {
                 if (ks[i].id == r.slot) {
                     self = &ks[i];

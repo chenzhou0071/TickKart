@@ -1,14 +1,15 @@
-// Task 10/11/14 C++ bot（Windows/POSIX 通用）。
-// 常规模式（默认）：TCP login → join_room → ready → 等 race_start（带 slot）→
-//       UDP HELLO → 30Hz INPUT（恒定油门，可选转向）→ 收 SNAPSHOT → 每秒打印己方车位姿 → 到时退出。
-//       Task 14：--loss/--delay 在普通模式同样生效（出/入 UDP 包丢包与固定延迟，HELLO 不模拟），
-//       用于验收 DoD② 混合房（bot 弱网 100ms/2% + 真人客户端）。
+// S2 C++ bot（Windows/POSIX 通用）。
+// 常规模式（默认）：TCP login → join_room → ready → 等 race_start（带 slot/timeout_s）→
+//       UDP HELLO → 30Hz INPUT（恒定油门/转向，或 --autopilot track 赛道纯追踪）→ 收 v2 SNAPSHOT →
+//       每秒打印己方车位姿/圈数/名次 → 收到 race_end 打印名次并退出（未收到则到 --seconds 打印 BOT_DONE）。
+//       --loss/--delay 在普通模式同样生效（出/入 UDP 包丢包与固定延迟，HELLO 不模拟）。
 // KCP 测试模式（--kcp-test N）：TCP login → UDP HELLO → ch=1 KCP 发 N 条 PING
 //       期待服务端回反转字节的 PONG，校验按序不重不漏后退出（不进房）。
 // 用法：tickkart_bot --room k1 --throttle 1 --seconds 5 [--steer 0.45]
+//       或：tickkart_bot --autopilot track --room s2 --seconds 300 --name bot1 [--track shared/tracks/track01.json]
 //       或：tickkart_bot --kcp-test 100 --loss 0.3 --delay 100
 //       可选：--host 127.0.0.1（TCP）--udp-host X（默认同 host）--tcp-port 9001 --name bot
-// 心跳（Task 14 补齐规格 §5.3/§5.5）：全程收到 TCP ping 即回 pong；kcp-test 期间由后台线程维持。
+// 心跳：全程收到 TCP ping 即回 pong；kcp-test 期间由后台线程维持。
 #include "kcp_client.h"
 #include "net.h"
 #include "simcore/protocol.h"
@@ -22,24 +23,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
+
+constexpr double kPi = 3.14159265358979323846;
 
 struct Args {
     std::string host = "127.0.0.1";  // TCP 控制面地址
     std::string udp_host;            // UDP 地址；空 = 同 host
     std::string room = "k1";
     std::string name = "bot";
+    std::string autopilot;           // ""=恒定输入；"track"=赛道纯追踪
+    std::string track_path = "shared/tracks/track01.json";
     int tcp_port = 9001;
     double throttle = 1.0;
-    double steer = 0.0;  // 归一化转向 -1..1（i8 = steer×127；0.45 约可绕 60×60 场地画圈）
+    double steer = 0.0;    // 非 autopilot：恒定归一化转向；autopilot：追踪增益（>0.05 生效，默认 2.5）
     double seconds = 5.0;
-    int kcp_test = 0;    // >0：KCP 事件回环测试条数（跳过房间流程）
-    double loss = 0.0;   // 出/入双向 UDP 丢包率模拟（0..1）
-    int delay_ms = 0;    // 出/入双向 UDP 延迟模拟（ms）
+    int kcp_test = 0;      // >0：KCP 事件回环测试条数（跳过房间流程）
+    double loss = 0.0;     // 出/入双向 UDP 丢包率模拟（0..1）
+    int delay_ms = 0;      // 出/入双向 UDP 延迟模拟（ms）
 };
 
 Args parse_args(int argc, char** argv) {
@@ -61,6 +69,8 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--udp-host") a.udp_host = next("--udp-host");
         else if (k == "--tcp-port") a.tcp_port = std::atoi(next("--tcp-port"));
         else if (k == "--name") a.name = next("--name");
+        else if (k == "--autopilot") a.autopilot = next("--autopilot");
+        else if (k == "--track") a.track_path = next("--track");
         else if (k == "--kcp-test") a.kcp_test = std::atoi(next("--kcp-test"));
         else if (k == "--loss") a.loss = std::atof(next("--loss"));
         else if (k == "--delay") a.delay_ms = std::atoi(next("--delay"));
@@ -99,6 +109,41 @@ long long json_int(const std::string& body, const char* key, long long def = -1)
     return neg ? -v : v;
 }
 
+double json_num(const std::string& body, const char* key, double def = -1.0) {
+    std::string pat = std::string("\"") + key + "\":";
+    size_t p = body.find(pat);
+    if (p == std::string::npos) return def;
+    p += pat.size();
+    // track01.json 为缩进格式（"length": 1001.06），跳过冒号后的空白
+    while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) ++p;
+    size_t start = p;
+    if (p < body.size() && (body[p] == '-' || body[p] == '+')) ++p;
+    bool any = false;
+    while (p < body.size()) {
+        char c = body[p];
+        if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E') {
+            any = true;
+            ++p;
+        } else if ((c == '-' || c == '+') && p > start && (body[p - 1] == 'e' || body[p - 1] == 'E')) {
+            ++p;
+        } else {
+            break;
+        }
+    }
+    if (!any) return def;
+    return std::atof(body.substr(start, p - start).c_str());
+}
+
+std::string json_str(const std::string& body, const char* key) {
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = body.find(pat);
+    if (p == std::string::npos) return "";
+    p += pat.size();
+    size_t e = body.find('"', p);
+    if (e == std::string::npos) return "";
+    return body.substr(p, e - p);
+}
+
 // ---- TCP 帧：u32 大端长度 + JSON 体 ----
 bool tcp_send_json(TcpConn& t, const std::string& body) {
     uint8_t hdr[4] = {
@@ -116,7 +161,7 @@ bool tcp_recv_json(TcpConn& t, std::string& body) {
     return len == 0 || t.recv_exact(&body[0], (int)len);
 }
 
-// 心跳（规格 §5.3/§5.5）：服务端每 5s 发 ping，必须回 pong；15s 无 pong 会被断开
+// 心跳（规格 5.3/5.5）：服务端每 5s 发 ping，必须回 pong；15s 无 pong 会被断开
 std::string tcp_pong_body(const std::string& ping_body) {
     long long t = json_int(ping_body, "t", -1);
     return t >= 0 ? "{\"type\":\"pong\",\"t\":" + std::to_string(t) + "}" : "{\"type\":\"pong\"}";
@@ -138,18 +183,187 @@ bool tcp_wait_type(TcpConn& t, const char* typ, std::string& out) {
     return false;
 }
 
-// 非阻塞处理 TCP 控制面：收到的 ping 立即回 pong；返回 false 表示连接已断
-bool tcp_service(TcpConn& t, long long* pings_rx = nullptr) {
+// ---- 比赛事件统计（S2）----
+struct RaceEvents {
+    int lap_events = 0;
+    int finish_events = 0;
+    int rank_changes = 0;
+    bool race_end = false;
+    bool kicked = false;
+    std::string reason;
+    long long race_time_ms = -1;
+    long long my_rank = -1;
+    long long my_laps = -1;
+    long long my_time_ms = -1;
+    bool my_finished = false;
+};
+
+bool parse_result_for(const std::string& body, int pid, RaceEvents& ev) {
+    size_t rp = body.find("\"results\"");
+    if (rp == std::string::npos) return false;
+    size_t lb = body.find('[', rp);
+    if (lb == std::string::npos) return false;
+    size_t p = lb + 1;
+    while (true) {
+        while (p < body.size() && (body[p] == ' ' || body[p] == ',' || body[p] == '\n')) ++p;
+        if (p >= body.size() || body[p] == ']') break;
+        if (body[p] != '{') break;
+        size_t oe = body.find('}', p);
+        if (oe == std::string::npos) break;
+        std::string obj = body.substr(p, oe - p + 1);
+        if (json_int(obj, "id", -1) == pid) {
+            ev.my_rank = json_int(obj, "rank", -1);
+            ev.my_laps = json_int(obj, "laps", -1);
+            ev.my_time_ms = json_int(obj, "time_ms", -1);
+            ev.my_finished = obj.find("\"finished\":true") != std::string::npos;
+            return true;
+        }
+        p = oe + 1;
+    }
+    return false;
+}
+
+// 非阻塞处理 TCP 控制面：ping 回 pong；收集 lap/finish/rank_change/race_end/room_kicked
+bool tcp_poll(TcpConn& t, long long* pings_rx, RaceEvents* ev, int player_id) {
     while (t.readable(0)) {
         std::string body;
         if (!tcp_recv_json(t, body)) return false;
         if (body_has_type(body, "ping")) {
             if (!tcp_send_json(t, tcp_pong_body(body))) return false;
             if (pings_rx) ++*pings_rx;
+        } else if (ev) {
+            if (body_has_type(body, "lap")) {
+                ++ev->lap_events;
+            } else if (body_has_type(body, "finish")) {
+                ++ev->finish_events;
+            } else if (body_has_type(body, "rank_change")) {
+                ++ev->rank_changes;
+            } else if (body_has_type(body, "race_end")) {
+                ev->race_end = true;
+                ev->reason = json_str(body, "reason");
+                ev->race_time_ms = json_int(body, "race_time_ms", -1);
+                parse_result_for(body, player_id, *ev);
+                std::printf("BOT_RACE_END reason=%s rank=%lld laps=%lld finished=%d time_ms=%lld race_time_ms=%lld lap_events=%d finish_events=%d rank_changes=%d\n",
+                            ev->reason.c_str(), ev->my_rank, ev->my_laps, ev->my_finished ? 1 : 0,
+                            ev->my_time_ms, ev->race_time_ms, ev->lap_events, ev->finish_events, ev->rank_changes);
+                std::fflush(stdout);
+            } else if (body_has_type(body, "room_kicked")) {
+                ev->kicked = true;
+                std::string rs = json_str(body, "reason");
+                std::printf("BOT_KICKED reason=%s\n", rs.c_str());
+                std::fflush(stdout);
+            }
         }
     }
     return true;
 }
+
+// 兼容 kcp-test 后台线程调用（只回 pong）
+bool tcp_service(TcpConn& t, long long* pings_rx = nullptr) {
+    return tcp_poll(t, pings_rx, nullptr, 0);
+}
+
+// ---- 赛道读取（仅需 points 的 x/z/s 与 length）与纯追踪 ----
+struct TrackData {
+    double length = 0.0;
+    std::vector<double> x, z, s;
+};
+
+bool load_track(const std::string& path, TrackData& out) {
+    std::ifstream f(path.c_str(), std::ios::binary);
+    if (!f) return false;
+    std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    out.length = json_num(body, "length", -1.0);
+    size_t p = body.find("\"points\"");
+    if (p == std::string::npos) return false;
+    p = body.find('[', p);
+    if (p == std::string::npos) return false;
+    ++p;
+    while (true) {
+        size_t lb = body.find('{', p);
+        if (lb == std::string::npos) return false;
+        size_t rb = body.find('}', lb);
+        if (rb == std::string::npos) return false;
+        std::string obj = body.substr(lb, rb - lb + 1);
+        out.x.push_back(json_num(obj, "x", 0.0));
+        out.z.push_back(json_num(obj, "z", 0.0));
+        out.s.push_back(json_num(obj, "s", 0.0));
+        size_t q = rb + 1;
+        while (q < body.size() && (body[q] == ' ' || body[q] == '\n' || body[q] == '\r' || body[q] == '\t' || body[q] == ',')) ++q;
+        if (q >= body.size() || body[q] == ']') break;
+        p = q;
+    }
+    return out.x.size() >= 16 && out.length > 0.0;
+}
+
+bool load_track_candidates(const std::string& given, TrackData& out) {
+    std::vector<std::string> cands{given};
+    if (!given.empty() && given[0] != '/' && given[0] != '\\') {
+        cands.push_back("../" + given);
+        cands.push_back("../../" + given);
+        cands.push_back("../../../" + given);
+    }
+    for (const auto& p : cands) {
+        if (load_track(p, out)) return true;
+    }
+    return false;
+}
+
+struct Pursuit {
+    const TrackData* tr = nullptr;
+    int last_idx = 0;
+    bool has_idx = false;
+    double gain = 2.5;
+    double lookahead = 8.0;
+    double lane = 0.0;  // 车道偏移（米，右正）：按槽位奇偶取 -1.5/+1.5，避免同排车并线相撞
+
+    void control(double x, double z, double yaw, double& steer, double& throttle, double& brake) {
+        const int n = (int)tr->x.size();
+        int best = last_idx;
+        double best_d2 = 1e300;
+        int lo = has_idx ? last_idx - 60 : 0;
+        int hi = has_idx ? last_idx + 60 : n - 1;
+        for (int k = lo; k <= hi; ++k) {
+            int i = ((k % n) + n) % n;
+            double dx = tr->x[i] - x, dz = tr->z[i] - z;
+            double d2 = dx * dx + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = i;
+            }
+        }
+        last_idx = best;
+        has_idx = true;
+        int ti = best;
+        double acc = 0.0;
+        for (int k = 0; k < n; ++k) {
+            int ni = (ti + 1) % n;
+            double ds = tr->s[ni] - tr->s[ti];
+            if (ds < 0.0) ds += tr->length;
+            acc += ds;
+            ti = ni;
+            if (acc >= lookahead) break;
+        }
+        // 前视点沿中心线切线的右侧法线 (tz, -tx) 平移 lane 米得到车道目标点
+        int ni = (ti + 1) % n;
+        double tx = tr->x[ni] - tr->x[ti], tz = tr->z[ni] - tr->z[ti];
+        double tl = std::hypot(tx, tz);
+        if (tl > 1e-9) { tx /= tl; tz /= tl; } else { tx = 0.0; tz = 1.0; }
+        double target_x = tr->x[ti] + tz * lane;
+        double target_z = tr->z[ti] - tx * lane;
+        double dx = target_x - x, dz = target_z - z;
+        double err = std::atan2(dx, dz) - yaw;
+        while (err > kPi) err -= 2.0 * kPi;
+        while (err < -kPi) err += 2.0 * kPi;
+        steer = std::clamp(err * gain, -1.0, 1.0);
+        throttle = 1.0;
+        brake = 0.0;
+        if (std::fabs(err) > 0.7) {
+            throttle = 0.0;
+            brake = 0.25;
+        }
+    }
+};
 
 }  // namespace
 
@@ -158,6 +372,23 @@ int main(int argc, char** argv) {
     if (!net_init()) {
         std::fprintf(stderr, "net_init failed\n");
         return 1;
+    }
+
+    TrackData track;
+    Pursuit pursuit;
+    const bool auto_track = (a.autopilot == "track");
+    if (auto_track) {
+        if (!load_track_candidates(a.track_path, track)) {
+            std::fprintf(stderr, "track load failed: %s\n", a.track_path.c_str());
+            return 2;
+        }
+        pursuit.tr = &track;
+        pursuit.gain = a.steer > 0.05 ? a.steer : 2.5;
+        std::printf("BOT_TRACK points=%d length=%.2f gain=%.2f\n", (int)track.x.size(), track.length, pursuit.gain);
+        std::fflush(stdout);
+    } else if (!a.autopilot.empty()) {
+        std::fprintf(stderr, "unknown autopilot: %s\n", a.autopilot.c_str());
+        return 2;
     }
 
     // ---- TCP 控制面 ----
@@ -185,8 +416,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     if (a.kcp_test > 0) {
-        // ---- KCP 事件回环测试（Task 11）：登录 + HELLO 后直接测 ch=1，不进房 ----
-        // 心跳：KCP 测试可能超过 15s（条数多/高延迟），后台线程持续回 pong 保活
+        // ---- KCP 事件回环测试：登录 + HELLO 后直接测 ch=1，不进房 ----
         std::atomic<bool> kcp_done{false};
         std::atomic<bool> tcp_alive{true};
         std::atomic<long long> hb_pings{0};
@@ -234,8 +464,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "no race_start\n");
         return 1;
     }
-    int slot = (int)json_int(race, "slot", 0);  // 槽位 = 快照里的 KartState.id
-    std::printf("BOT_RACE_START slot=%d\n", slot);
+    int slot = (int)json_int(race, "slot", 0);  // 槽位 = 快照里的 SnapshotKart.id
+    long long timeout_s = json_int(race, "timeout_s", 0);
+    bool spectator = race.find("\"spectator\":true") != std::string::npos;
+    if (auto_track) pursuit.lane = slot >= 0 ? ((slot % 2 == 0) ? -1.5 : 1.5) : 0.0;  // 偶左/奇右车道
+    std::printf("BOT_RACE_START slot=%d timeout_s=%lld spectator=%d lane=%.2f\n", slot, timeout_s,
+                spectator ? 1 : 0, pursuit.lane);
     std::fflush(stdout);
 
     // ---- UDP 实时面 ----
@@ -246,16 +480,15 @@ int main(int argc, char** argv) {
     pkt[hn0++] = TC_MSG_HELLO;
     udp.send_to(pkt, hn0, a.udp_host.c_str(), (uint16_t)udp_port);
 
-    uint8_t thr_u8 = (uint8_t)(std::clamp(a.throttle, 0.0, 1.0) * 255.0 + 0.5);
-    int8_t steer_i8 = (int8_t)std::lround(std::clamp(a.steer, -1.0, 1.0) * 127.0);
     uint32_t seq = 0, ack = 0, snap_tick = 0;
-    KartState karts[64] = {};
+    SnapshotKart karts[64] = {};
     int nk = 0, snap_rx = 0;
     bool mono = true;
-    double last_z = -1e9;
     uint32_t last_snap_tick = 0;
     double moved = 0.0, prev_x = 0.0, prev_z = 0.0, max_speed = 0.0;
     bool have_pos = false;
+    int self_laps = 0, self_rank = 0;
+    RaceEvents ev;
 
     auto handle_packet = [&](const uint8_t* data, int len) {
         uint8_t ch = 0;
@@ -263,18 +496,18 @@ int main(int argc, char** argv) {
         int h = tc_decode_header(data, len, &ch, &sseq, &sack, &sth);
         if (h != TC_HEADER_SIZE || ch != TC_CH_UNRELIABLE || sth != th || len <= h || data[h] != TC_MSG_SNAPSHOT)
             return;
-        KartState ks[64];
+        SnapshotKart ks[64];
         uint32_t tick = 0;
         int n = 0;
         if (tc_decode_snapshot(data + h + 1, len - h - 1, &tick, ks, &n) <= 0) return;
         snap_tick = tick;
         ack = sseq;  // 回执最新快照的包序号
         nk = n;
-        std::memcpy(karts, ks, sizeof(KartState) * (size_t)n);
+        std::memcpy(karts, ks, sizeof(SnapshotKart) * (size_t)n);
         ++snap_rx;
         if (tick == last_snap_tick) return;  // 重复 tick 不重复累计位移
         last_snap_tick = tick;
-        const KartState* self = nullptr;
+        const SnapshotKart* self = nullptr;
         for (int i = 0; i < n; ++i) {
             if (ks[i].id == slot) {
                 self = &ks[i];
@@ -282,13 +515,15 @@ int main(int argc, char** argv) {
             }
         }
         if (!self) return;
-        if (have_pos) moved += std::hypot(self->x - prev_x, self->z - prev_z);
+        double step = have_pos ? std::hypot(self->x - prev_x, self->z - prev_z) : 0.0;
+        if (have_pos && step > 3.0) mono = false;  // 30m/s 单 tick 位移 ≤1m；>3m 视为瞬移异常
+        if (have_pos) moved += step;
         prev_x = self->x;
         prev_z = self->z;
         have_pos = true;
         if (self->speed > max_speed) max_speed = self->speed;
-        if (self->z + 1e-3 < last_z) mono = false;  // 非降（满油直行 5s 会顶到 z=60 墙后保持）
-        last_z = self->z;
+        self_laps = self->laps_done;
+        self_rank = self->rank;
     };
 
     using clock = std::chrono::steady_clock;
@@ -299,7 +534,7 @@ int main(int argc, char** argv) {
     long long pings_rx = 0;
     bool tcp_dead = false;
 
-    // Task 14：普通模式弱网模拟（固定种子可复现；HELLO 不经模拟保证首次绑定）
+    // 普通模式弱网模拟（固定种子可复现；HELLO 不经模拟保证首次绑定）
     std::mt19937 rng(20261215u ^ th);
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     auto dropped = [&]() { return a.loss > 0.0 && uni(rng) < a.loss; };
@@ -315,11 +550,31 @@ int main(int argc, char** argv) {
         double el = std::chrono::duration<double>(now - t0).count();
         if (el >= a.seconds) break;
 
-        // 30Hz 上行 INPUT：count=1，恒定油门 thr_u8（可选转向 steer_i8）
+        // 30Hz 上行 INPUT：count=1
         if (now >= next_send) {
+            double steer_d = a.steer, thr_d = a.throttle, brk_d = 0.0;
+            if (auto_track) {
+                const SnapshotKart* self = nullptr;
+                for (int i = 0; i < nk; ++i) {
+                    if (karts[i].id == slot) {
+                        self = &karts[i];
+                        break;
+                    }
+                }
+                if (self && have_pos) {
+                    pursuit.control(self->x, self->z, self->yaw, steer_d, thr_d, brk_d);
+                } else {
+                    steer_d = 0.0;
+                    thr_d = 0.0;
+                    brk_d = 0.0;
+                }
+            }
+            uint8_t thr_u8 = (uint8_t)(std::clamp(thr_d, 0.0, 1.0) * 255.0 + 0.5);
+            uint8_t brk_u8 = (uint8_t)(std::clamp(brk_d, 0.0, 1.0) * 255.0 + 0.5);
+            int8_t steer_i8 = (int8_t)std::lround(std::clamp(steer_d, -1.0, 1.0) * 127.0);
+            uint8_t btn_u8 = 0;
             ++seq;
             uint32_t tk = seq;
-            uint8_t brk_u8 = 0, btn_u8 = 0;
             int hn2 = tc_encode_header(pkt, (int)sizeof(pkt), TC_CH_UNRELIABLE, seq, ack, th);
             pkt[hn2++] = TC_MSG_INPUT;
             int bn = tc_encode_input(pkt + hn2, (int)sizeof(pkt) - hn2, &tk, &steer_i8, &thr_u8, &brk_u8, &btn_u8, 1);
@@ -364,10 +619,11 @@ int main(int argc, char** argv) {
             rx_q.pop_front();
         }
 
-        // 控制面心跳：每轮非阻塞检查 TCP 并回 pong（否则 15s 后被服务端断开暂离）
-        if (!tcp_dead && !tcp_service(tcp, &pings_rx)) tcp_dead = true;
+        // 控制面心跳与比赛事件
+        if (!tcp_dead && !tcp_poll(tcp, &pings_rx, &ev, player_id)) tcp_dead = true;
+        if (ev.race_end) break;
 
-        // 每秒打印一次己方车位姿
+        // 每秒打印一次己方车位姿/圈数/名次
         if (now >= next_print) {
             int idx = 0;
             for (int i = 0; i < nk; ++i) {
@@ -376,10 +632,10 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            const KartState& k = karts[idx];
+            const SnapshotKart& k = karts[idx];
             ++sec;
-            std::printf("t=%ds tick=%u slot=%d id=%u x=%.3f z=%.3f speed=%.3f snaps=%d moved=%.2f mono=%s drop_tx=%llu drop_rx=%llu\n",
-                        sec, snap_tick, slot, k.id, k.x, k.z, k.speed, snap_rx, moved,
+            std::printf("t=%ds tick=%u slot=%d id=%u x=%.3f z=%.3f speed=%.3f laps=%d rank=%d snaps=%d moved=%.2f mono=%s drop_tx=%llu drop_rx=%llu\n",
+                        sec, snap_tick, slot, k.id, k.x, k.z, k.speed, self_laps, self_rank, snap_rx, moved,
                         (mono && snap_rx > 0) ? "ok" : "NO", drop_tx, drop_rx);
             std::fflush(stdout);
             next_print += std::chrono::seconds(1);
@@ -394,13 +650,16 @@ int main(int argc, char** argv) {
             break;
         }
     }
-    const KartState& k = karts[idx];
-    bool ok = snap_rx > 0 && moved > 1.0 && !tcp_dead;
-    std::printf("BOT_DONE slot=%d id=%u x=%.3f z=%.3f tick=%u snaps=%d karts=%d moved=%.2f maxSpeed=%.2f mono=%s drop_tx=%llu drop_rx=%llu pings=%lld tcp=%s\n",
-                slot, k.id, k.x, k.z, snap_tick, snap_rx, nk, moved, max_speed,
+    const SnapshotKart& k = karts[idx];
+    bool got_end = ev.race_end && ev.my_rank > 0;
+    bool old_ok = snap_rx > 0 && moved > 1.0 && !tcp_dead;
+    std::printf("BOT_DONE slot=%d id=%u x=%.3f z=%.3f laps=%d rank=%d tick=%u snaps=%d karts=%d moved=%.2f maxSpeed=%.2f mono=%s drop_tx=%llu drop_rx=%llu pings=%lld tcp=%s race_end=%s\n",
+                slot, k.id, k.x, k.z, self_laps, self_rank, snap_tick, snap_rx, nk, moved, max_speed,
                 (mono && snap_rx > 0) ? "ok" : "NO", drop_tx, drop_rx, pings_rx,
-                tcp_dead ? "closed" : "ok");
+                tcp_dead ? "closed" : "ok", ev.race_end ? (got_end ? "ok" : "NO_RESULT") : "NO");
     std::fflush(stdout);
     net_shutdown();
-    return ok ? 0 : 3;
+    if (ev.race_end) return got_end ? 0 : 3;
+    if (auto_track) return 3;  // autopilot 到点仍未收 race_end 视为失败
+    return old_ok ? 0 : 3;
 }
