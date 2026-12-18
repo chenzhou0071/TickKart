@@ -1,7 +1,7 @@
 """Task 9 S2 DoD 验收脚本（跑在 WSL 内，连本机 skynet 服务端）。
 
 模式：
-  python3 tools/smoke/dod_s2.py full       # 4 人完整 3 圈 + 事件/名次/结算/Results→Ready/再开一局
+  python3 tools/smoke/dod_s2.py full       # 4 人完整 2 圈 + 事件/名次/结算/Results→Ready/再开一局
   python3 tools/smoke/dod_s2.py spectate   # 掉线暂离、重连观战（输入忽略）、赛末踢出、Results 面板与重新进房
   python3 tools/smoke/dod_s2.py all        # 全部（约 3–5 分钟）
 
@@ -25,6 +25,7 @@ UDP_PORT = int(os.environ.get("UDP_PORT", "9002"))
 TRACK_PATH = os.environ.get("TRACK_PATH", "shared/tracks/track01.json")
 
 MAGIC, VER = 0x544B, 2
+TOTAL_LAPS = 2  # 与服务端 config.lua TOTAL_LAPS 一致
 HDR_STRUCT = struct.Struct("<HBBIII")
 HDR_SIZE = HDR_STRUCT.size  # 16
 # Python struct：4B = 4×u8；共 29B：id + 5×f32 + u32 + 4×u8
@@ -478,7 +479,7 @@ def test_full():
             assert own is not None, (d.name, d.slot)
             prev = seen_laps.get(d.name)
             if prev is not None:
-                assert prev <= own["laps_done"] <= 3, (d.name, prev, own["laps_done"])
+                assert prev <= own["laps_done"] <= TOTAL_LAPS, (d.name, prev, own["laps_done"])
             seen_laps[d.name] = own["laps_done"]
 
     drive_until(drivers, 250.0,
@@ -504,7 +505,7 @@ def test_full():
         assert {r["name"] for r in results} == {"full1", "full2", "full3", "full4"}, results
         for r in results:
             assert r.get("finished") is True, r
-            assert r["laps"] == 3, r
+            assert r["laps"] == TOTAL_LAPS, r
             assert isinstance(r.get("time_ms"), int) and r["time_ms"] > 0, r
         times = [r["time_ms"] for r in results]
         assert times == sorted(times), times  # 名次按完赛用时升序
@@ -515,17 +516,17 @@ def test_full():
         assert re_by[d.name]["results"] == base, (d.name, re_by[d.name]["results"], base)
     res_by_id = {r["id"]: r for r in base}
 
-    # 每个客户端各收 12 条 lap（4 人×3 圈）、4 条 finish；lap_ms 递增圈事件正数
+    # 每个客户端各收 8 条 lap（4 人×2 圈）、4 条 finish；lap_ms 递增圈事件正数
     for d in drivers:
         laps = d.events.get("lap", [])
-        assert len(laps) == 12, (d.name, len(laps), laps)
+        assert len(laps) == 4 * TOTAL_LAPS, (d.name, len(laps), laps)
         by_pid = {}
         for ev in laps:
             assert ev.get("id") in pids, ev
             by_pid.setdefault(ev["id"], []).append(ev)
         assert set(by_pid) == pids, (d.name, by_pid)
         for pid, evs in by_pid.items():
-            assert [e.get("laps_done") for e in evs] == [1, 2, 3], (d.name, pid, evs)
+            assert [e.get("laps_done") for e in evs] == list(range(1, TOTAL_LAPS + 1)), (d.name, pid, evs)
             assert all(isinstance(e.get("lap_ms"), int) and e["lap_ms"] > 0 for e in evs), evs
 
     a = drivers[0]
@@ -558,7 +559,7 @@ def test_full():
     final_rank = {r["id"]: r["rank"] for r in base}
     assert sim_rank == final_rank, (sim_rank, final_rank)
 
-    # 最终快照：4 车均 3 圈，kart(slot) 名次与 results 一致
+    # 最终快照：4 车均 2 圈，kart(slot) 名次与 results 一致
     for d in drivers:
         last = d.u.last
         assert last is not None and len(last["karts"]) == 4, (d.name, last)
@@ -566,7 +567,7 @@ def test_full():
         for x in drivers:
             k = by_slot.get(x.slot)
             assert k is not None, (d.name, x.slot)
-            assert k["laps_done"] == 3, (d.name, x.name, k)
+            assert k["laps_done"] == TOTAL_LAPS, (d.name, x.name, k)
             assert k["rank"] == res_by_id[x.pid]["rank"], (d.name, x.name, k, res_by_id[x.pid])
 
     # Results 5s 后回 Ready；Ready 成员全部 false；随后可再 ready 开新一局
@@ -624,7 +625,7 @@ def test_full():
     print("DOD_S2_FULL_OK", {
         "race_time_ms": re_by["full1"]["race_time_ms"],
         "results": [(r["name"], r["rank"], r["time_ms"]) for r in base],
-        "lap_events": 12,
+        "lap_events": 4 * TOTAL_LAPS,
         "finish_events": 4,
         "rank_changes": len(changes),
         "results_to_ready_s": round(dt_ready, 2),
@@ -670,9 +671,9 @@ def test_spectate():
         k = own_kart(dr)
         if k is None:
             return False
-        if k["laps_done"] >= 3:
+        if k["laps_done"] >= TOTAL_LAPS:
             return True
-        return k["laps_done"] == 2 and dr.auto.last_idx >= int(0.6 * len(tr["x"]))
+        return k["laps_done"] == TOTAL_LAPS - 1 and dr.auto.last_idx >= int(0.6 * len(tr["x"]))
 
     def on_tick(ds, now):
         # 重连后首个观测帧（验证此后 probe 输入不改变 lit/速度/位置）
@@ -774,7 +775,7 @@ def test_spectate():
         assert sorted(r["rank"] for r in dnf) == [3, 4], results
         for r in fin:
             assert r["finished"] is True, r
-            assert r["laps"] == 3, r
+            assert r["laps"] == TOTAL_LAPS, r
             assert isinstance(r["time_ms"], int) and r["time_ms"] > 0, r
         for r in dnf:
             assert r["finished"] is False, r
@@ -803,7 +804,7 @@ def test_spectate():
             k = by_slot[x.slot]
             r = res_by_id[x.pid]
             assert k["rank"] == r["rank"], (dr.name, x.name, k, r)
-            assert k["laps_done"] == (3 if r["finished"] else 0), (dr.name, x.name, k, r)
+            assert k["laps_done"] == (TOTAL_LAPS if r["finished"] else 0), (dr.name, x.name, k, r)
     kd = kart_of(d.u.last, d.slot)
     assert kd is not None, (d.slot, d.u.last)
     assert kd["lit"] == 0, f"spectator input must not update last_input_tick: {kd}"
