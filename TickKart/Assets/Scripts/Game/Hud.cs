@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 
 namespace TickKart.Game
@@ -7,12 +8,14 @@ namespace TickKart.Game
     /// 左上「圈数 1/3」「名次 r/n」；中央倒计时 3/2/1/GO!；右上剩余时间 mm:ss（≤10s 标红，仅 Racing）；
     /// 右下 200×200 圆形速度表（0..150 km/h，270° 扫角，倒车指 0 并显示 R，覆盖 Boost 140.4 km/h）；
     /// 观战中顶部提示「观战中：目标名（左键上一人/右键下一人）」，速度表显示观战目标速度；
+    /// 本机跑完 3 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一「观战」按钮，选择后关闭）；
     /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
     /// 无快照/网络告警显示「等待数据...」。
     /// </summary>
     public sealed class Hud : MonoBehaviour
     {
         public HudModel Model = new HudModel();
+        public Action<string> OnFinishChoice; // 完赛弹窗按钮回调："spectate"（观战未完赛者）
 
         private const float DialSize = 200f;
         private const float DialMargin = 20f;
@@ -27,6 +30,7 @@ namespace TickKart.Game
         private bool _built;
         private GUIStyle _hudText, _timerStyle, _bigText, _midText, _titleText, _spectateStyle;
         private GUIStyle _dialLabel, _dialValue, _revStyle, _tableHeader, _tableCell, _warnStyle;
+        private GUIStyle _finishBtn, _finishHint;
 
         private void OnGUI()
         {
@@ -76,6 +80,12 @@ namespace TickKart.Game
                 GUI.Label(new Rect(0f, 18f, Screen.width, 34f), st, _spectateStyle);
             }
 
+            // 完赛弹窗（本机跑完 3 圈等待选择，结算面板出现后关闭）
+            if (Model.FinishPopupVisible && Model.RaceEnd == null)
+            {
+                DrawFinishPopup();
+            }
+
             if (Model.RaceVisible)
             {
                 DrawSpeedometer();
@@ -84,6 +94,30 @@ namespace TickKart.Game
             if (Model.RaceEnd != null)
             {
                 DrawResults(Model.RaceEnd);
+            }
+        }
+
+        private void DrawFinishPopup()
+        {
+            float w = Mathf.Min(420f, Screen.width - 80f);
+            const float h = 240f;
+            float x = (Screen.width - w) * 0.5f;
+            float y = Mathf.Max(60f, (Screen.height - h) * 0.36f);
+            DrawPanel(new Rect(x, y, w, h), new Color(0.04f, 0.05f, 0.08f, 0.92f));
+
+            _titleText.normal.textColor = new Color(1f, 0.85f, 0.28f);
+            GUI.Label(new Rect(x, y + 12f, w, 44f), "完赛！", _titleText);
+            _midText.normal.textColor = Color.white;
+            GUI.Label(new Rect(x, y + 58f, w, 30f), "第 " + Mathf.Max(1, Model.FinishRank) + " 名", _midText);
+            _midText.normal.textColor = new Color(0.85f, 0.88f, 0.92f);
+            GUI.Label(new Rect(x, y + 92f, w, 28f), "用时 " + HudMath.FormatRaceTime(Model.FinishTimeMs), _midText);
+            _finishHint.normal.textColor = new Color(0.70f, 0.76f, 0.86f);
+            GUI.Label(new Rect(x + 10f, y + 126f, w - 20f, 22f), "点击观战查看尚未完赛的玩家", _finishHint);
+
+            const float bw = 190f;
+            if (GUI.Button(new Rect(x + (w - bw) * 0.5f, y + 164f, bw, 48f), "观战", _finishBtn))
+            {
+                if (OnFinishChoice != null) OnFinishChoice("spectate");
             }
         }
 
@@ -195,6 +229,11 @@ namespace TickKart.Game
             _tableHeader = MakeStyle(16, FontStyle.Bold, TextAnchor.MiddleCenter);
             _tableCell = MakeStyle(17, FontStyle.Normal, TextAnchor.MiddleCenter);
             _warnStyle = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _finishHint = MakeStyle(14, FontStyle.Normal, TextAnchor.MiddleCenter);
+            _finishBtn = new GUIStyle(GUI.skin.button);
+            if (_font != null) _finishBtn.font = _font;
+            _finishBtn.fontSize = 19;
+            _finishBtn.fontStyle = FontStyle.Bold;
         }
 
         private GUIStyle MakeStyle(int size, FontStyle fs, TextAnchor anchor)

@@ -51,6 +51,9 @@ namespace TickKart.Game
         public bool Spectating;
         public string SpectateName = "";
         public long LocalPid = -1;
+        public bool FinishPopupVisible; // 本机跑完全 3 圈等待选择（观战）
+        public int FinishRank;
+        public int FinishTimeMs;
     }
 
     /// <summary>小地图上一辆参赛车的位置/朝向（NetworkRunner 从插值快照填充）。</summary>

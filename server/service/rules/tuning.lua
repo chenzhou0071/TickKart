@@ -1,9 +1,10 @@
--- 默认玩法数值表（唯一数值来源；每 tick 由 room.lua 打包为 22×f32=88B 传给 sim_core）。
+-- 默认玩法数值表（唯一数值来源；每 tick 由 room.lua 打包为 23×f32=92B 传给 sim_core）。
 -- 字段声明顺序必须与 simcore/include/simcore/sim.h 的 Tuning 结构体完全一致：
 -- MAX_SPEED, ACCEL, BRAKE, DRAG, REVERSE_MAX_SPEED, REVERSE_ACCEL, OVERSPEED_DECEL,
 -- TURN_RATE, GRIP_MIN, DRIFT_CHARGE_TIME, DRIFT_MIN_SPEED, DRIFT_MIN_STEER,
 -- DRIFT_DECEL_START, DRIFT_DECEL_END, DRIFT_TURN_GAIN, BOOST_TIME,
--- BOOST_MAX_SPEED_FACTOR, BOOST_ACCEL, WALL_LOSS, WALL_COOLDOWN, CAR_RADIUS, CAR_LOSS
+-- BOOST_MAX_SPEED_FACTOR, BOOST_ACCEL, WALL_LOSS, WALL_COOLDOWN, CAR_RADIUS, CAR_LOSS,
+-- TURN_SPEED_FACTOR
 -- 校验规则（rules/race.lua validate_tuning / hotfix.lua 共用）：全部为有限正数；
 -- 仅 DRIFT_MIN_STEER 允许为 0；DRIFT_DECEL_END >= DRIFT_DECEL_START。
 return {
@@ -29,4 +30,5 @@ return {
     WALL_COOLDOWN = 0.25,         -- s 撞墙减速冷却
     CAR_RADIUS = 1.2,             -- m 车车碰撞半径
     CAR_LOSS = 0.85,              -- 车车碰撞速度保留系数
+    TURN_SPEED_FACTOR = 22.0 / 30.0, -- 普通态满打转向极速倍率（30→22 m/s；漂移蓄力/Boost 不减上限）
 }

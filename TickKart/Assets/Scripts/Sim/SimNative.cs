@@ -14,7 +14,7 @@ namespace TickKart.Sim
         public const float TickDt = 1f / 30f;
         public const int KartStateSize = 50;
         public const int KartInputSize = 13;
-        public const int TuningSize = 88;
+        public const int TuningSize = 92;
         public const int TrackHeaderSize = 24;
         public const int TrackPointSize = 12;
 
@@ -27,7 +27,7 @@ namespace TickKart.Sim
         /// <summary>
         /// 推进 n 辆车一帧（默认 dt = 1/30）。
         /// state: n×50B KartState（pack 1）；input: n×13B KartInput；
-        /// trackBlob: TKT1（24B 头 + 12B×N 点）；tuningBlob: 22×f32=88B。
+        /// trackBlob: TKT1（24B 头 + 12B×N 点）；tuningBlob: 23×f32=92B。
         /// 参数不合法抛 ArgumentException；原生返回非 0（如 dt 非法 rc=-2）抛 InvalidOperationException。
         /// </summary>
         public static void SimStep(byte[] state, byte[] input, int n,
@@ -41,7 +41,7 @@ namespace TickKart.Sim
             if (state.Length < n * KartStateSize) throw new ArgumentException("state buffer too small", nameof(state));
             if (input.Length < n * KartInputSize) throw new ArgumentException("input buffer too small", nameof(input));
             if (trackBlob.Length < TrackHeaderSize) throw new ArgumentException("track blob too small", nameof(trackBlob));
-            if (tuningBlob.Length != TuningSize) throw new ArgumentException("tuning blob must be 88 bytes", nameof(tuningBlob));
+            if (tuningBlob.Length != TuningSize) throw new ArgumentException("tuning blob must be 92 bytes", nameof(tuningBlob));
 
             GCHandle hState = default;
             GCHandle hInput = default;

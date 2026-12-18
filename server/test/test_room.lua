@@ -49,6 +49,10 @@ skynet.start(function()
 	local snm = skynet.call(room, "lua", "set_animal", p3, "mimi")
 	assert(snm.ok == false and snm.code == "NOT_IN_ROOM", "set_animal rejects non-member")
 
+	-- finish_action 仅 Racing 且完赛后可用：Ready 返回 NOT_RACING
+	local fa0 = skynet.call(room, "lua", "finish_action", me, "spectate")
+	assert(fa0.ok == false and fa0.code == "NOT_RACING", "finish_action rejected outside Racing")
+
 	-- 单人 ready 不启动；双人 ready 进入 Countdown；取消准备回到 Ready
 	skynet.send(room, "lua", "ready", me, true)
 	skynet.sleep(2)
@@ -82,6 +86,12 @@ skynet.start(function()
 	-- Racing 中 set_animal 被拒绝（IN_RACE），animal 保持不变
 	local srace = skynet.call(room, "lua", "set_animal", me, "mimi")
 	assert(srace.ok == false and srace.code == "IN_RACE", "set_animal rejected in race")
+
+	-- finish_action：未完赛返回 NOT_FINISHED；非成员返回 NOT_IN_ROOM
+	local fa1 = skynet.call(room, "lua", "finish_action", me, "spectate")
+	assert(fa1.ok == false and fa1.code == "NOT_FINISHED", "finish_action rejected before finish")
+	local fa2 = skynet.call(room, "lua", "finish_action", p3, "spectate")
+	assert(fa2.ok == false and fa2.code == "NOT_IN_ROOM", "finish_action rejects non-member")
 
 	-- Racing 中新玩家进房被拒绝
 	local r3 = skynet.call("room_mgr", "lua", "join", "room_test", p3, "C", 1003)

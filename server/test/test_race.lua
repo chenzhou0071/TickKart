@@ -13,14 +13,15 @@ skynet.start(function()
 
     -- ---------- tuning 校验与打包 ----------
     assert(race.validate_tuning(default_tuning) == true, "default tuning must be valid")
-    assert(#race.TUNING_FIELDS == 22, "TUNING_FIELDS must have 22 fields")
+    assert(#race.TUNING_FIELDS == 23, "TUNING_FIELDS must have 23 fields")
     local tun = race.pack_tuning(default_tuning)
-    assert(#tun == 88, "tuning blob must be 88B")
-    local vals = { string.unpack("<" .. string.rep("f", 22), tun) }
+    assert(#tun == 92, "tuning blob must be 92B")
+    local vals = { string.unpack("<" .. string.rep("f", 23), tun) }
     assert(math.abs(vals[1] - default_tuning.MAX_SPEED) < 1e-4, "tuning[1] MAX_SPEED")
     assert(math.abs(vals[11] - default_tuning.DRIFT_MIN_SPEED) < 1e-4, "tuning[11] DRIFT_MIN_SPEED")
     assert(math.abs(vals[12] - default_tuning.DRIFT_MIN_STEER) < 1e-4, "tuning[12] DRIFT_MIN_STEER")
-    assert(math.abs(vals[22] - default_tuning.CAR_LOSS) < 1e-4, "tuning[22] CAR_LOSS")
+    assert(math.abs(vals[23] - default_tuning.TURN_SPEED_FACTOR) < 1e-4, "tuning[23] TURN_SPEED_FACTOR")
+    assert(math.abs(default_tuning.TURN_SPEED_FACTOR - 22.0 / 30.0) < 1e-6, "turn speed cap 22 m/s")
 
     local function clone_tuning(overrides)
         local t = {}
@@ -41,6 +42,8 @@ skynet.start(function()
     assert(ok == nil and tostring(err):find("BOOST_ACCEL"), "NaN rejected")
     ok, err = race.validate_tuning(clone_tuning({ DRIFT_MIN_STEER = -0.1 }))
     assert(ok == nil and tostring(err):find("DRIFT_MIN_STEER"), "negative DRIFT_MIN_STEER rejected")
+    ok, err = race.validate_tuning(clone_tuning({ TURN_SPEED_FACTOR = 0 }))
+    assert(ok == nil and tostring(err):find("TURN_SPEED_FACTOR"), "TURN_SPEED_FACTOR=0 rejected")
     ok, err = race.validate_tuning(clone_tuning({ DRIFT_DECEL_START = 16, DRIFT_DECEL_END = 15 }))
     assert(ok == nil and tostring(err):find("DRIFT_DECEL_END"), "END < START rejected")
     local t_missing = clone_tuning()
@@ -177,6 +180,12 @@ skynet.start(function()
     assert(lev3[1].id == 102 and lev3[1].laps_done == 2 and lev3[1].lap_ms == 20000 - 12345, "lap event 1")
     assert(lev3[2].id == 104 and lev3[2].laps_done == 1 and lev3[2].lap_ms == 20000, "lap event 2")
     assert(last_lap_ms[2] == 20000 and last_lap_ms[4] == 20000, "last_lap_ms second")
+    -- 完赛槽位继续过线（laps_done 4）不再发圈事件，prev_laps 仍同步
+    ks[2].laps_done = 4
+    ks[1].laps_done = 1
+    local lev4 = race.lap_events(ks, 4, race_slots, prev_laps, last_lap_ms, 30000, { [2] = true })
+    assert(#lev4 == 1 and lev4[1].id == 101 and lev4[1].laps_done == 1, "finished slot no lap event")
+    assert(prev_laps[2] == 4 and last_lap_ms[2] == 20000, "finished slot lap state synced")
 
     -- ---------- 名次变化事件 ----------
     ks = mk({ 1, 2, 3, 4 })
@@ -223,6 +232,14 @@ skynet.start(function()
     local timeout_results = race.build_results(race_slots, ks, {}, {}, 4)
     assert(timeout_results[1].finished == false and timeout_results[1].time_ms == 0
         and timeout_results[1].laps == 3, "timeout results keep laps and DNF")
+    -- 完赛后继续跑：laps_done 超过 TOTAL_LAPS 时结果与圈数封顶为 3
+    ks[1].laps_done = 5
+    ks[3].laps_done = 3
+    finished_order = { 1, 3 }
+    finish_time_ms = { [1] = 77777, [3] = 88888 }
+    local capped = race.build_results(race_slots, ks, finished_order, finish_time_ms, 4)
+    assert(capped[1].id == 101 and capped[1].laps == 3 and capped[1].finished == true, "finished laps clamped")
+    assert(capped[2].id == 103 and capped[2].laps == 3 and capped[2].time_ms == 88888, "finished second clamped")
 
     skynet.error("RACE_TEST_OK", string.format("fields=%d results=%d", #race.TUNING_FIELDS, #results))
     skynet.exit()

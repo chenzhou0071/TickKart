@@ -131,11 +131,11 @@ namespace TickKart.Tests
             Assert.IsFalse(Protocol.DecodeSnapshot(bytes, 0, bytes.Length - 1, out _, out _));
         }
 
-        // ---------- 原生插件 simcore.dll（S2 新签名：50B state / 24B track header / 88B tuning） ----------
+        // ---------- 原生插件 simcore.dll（S2 新签名：50B state / 24B track header / 92B tuning） ----------
 
         private const int StateSize = 50;
         private const int InputSize = 13;
-        private const int TuningSize = 88;
+        private const int TuningSize = 92;
         private const int TrackHeaderSize = 24;
         private const int TrackPointSize = 12;
 
@@ -195,13 +195,13 @@ namespace TickKart.Tests
             return b;
         }
 
-        // 88B Tuning：字段顺序与 simcore/include/simcore/sim.h 完全一致
+        // 92B Tuning：字段顺序与 simcore/include/simcore/sim.h 完全一致
         private static byte[] MakeTuning()
         {
             float[] v =
             {
                 30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.6f, 0.4f, 1.2f, 5f, 0.2f,
-                4f, 15f, 1.35f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f,
+                4f, 15f, 1.35f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f, 22f / 30f,
             };
             var b = new byte[TuningSize];
             for (int i = 0; i < v.Length; ++i) WriteF32(b, i * 4, v[i]);

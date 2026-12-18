@@ -52,8 +52,10 @@ namespace TickKart.Game
                 return;
             }
 
-            const float w = 380f;
+            const float w = 440f;
             const float h = 300f;
+            const float fieldX = 104f;
+            const float fieldW = w - fieldX - 24f;
             var panel = new Rect((Screen.width - w) * 0.5f, Mathf.Max(40f, (Screen.height - h) * 0.35f), w, h);
             DrawPanel(panel, new Color(0.05f, 0.06f, 0.09f, 0.88f));
             _title.normal.textColor = Color.white;
@@ -61,12 +63,12 @@ namespace TickKart.Game
 
             _small.normal.textColor = new Color(0.82f, 0.86f, 0.92f);
             GUI.Label(new Rect(panel.x + 24f, panel.y + 64f, 80f, 28f), "昵称", _small);
-            Model.NameInput = GUI.TextField(new Rect(panel.x + 100f, panel.y + 64f, 250f, 30f), Model.NameInput ?? "", 20, _input);
+            Model.NameInput = GUI.TextField(new Rect(panel.x + fieldX, panel.y + 64f, fieldW, 30f), Model.NameInput ?? "", 20, _input);
             GUI.Label(new Rect(panel.x + 24f, panel.y + 106f, 80f, 28f), "房间 key", _small);
-            Model.RoomKeyInput = GUI.TextField(new Rect(panel.x + 100f, panel.y + 106f, 250f, 30f), Model.RoomKeyInput ?? "", 32, _input);
+            Model.RoomKeyInput = GUI.TextField(new Rect(panel.x + fieldX, panel.y + 106f, fieldW, 30f), Model.RoomKeyInput ?? "", 32, _input);
 
             GUI.Label(new Rect(panel.x + 24f, panel.y + 146f, 80f, 28f), "动物", _small);
-            DrawAnimalButtons(panel.x + 100f, panel.y + 146f, 250f, 28f);
+            DrawAnimalButtons(panel.x + fieldX, panel.y + 146f, fieldW, 28f);
 
             string name = (Model.NameInput ?? "").Trim();
             string key = (Model.RoomKeyInput ?? "").Trim();
@@ -195,7 +197,7 @@ namespace TickKart.Game
             _input.alignment = TextAnchor.MiddleLeft;
             _animalButton = new GUIStyle(GUI.skin.button);
             if (_font != null) _animalButton.font = _font;
-            _animalButton.fontSize = 15;
+            _animalButton.fontSize = 14;
         }
 
         private GUIStyle MakeLabelStyle(int size, FontStyle fs, TextAnchor anchor)

@@ -1,20 +1,27 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
 using TickKart.Interp;
 using TickKart.Net;
 using UnityEngine;
+using UnityEngine.InputSystem;
 
 namespace TickKart.Game
 {
     /// <summary>
-    /// S1 客户端主控（挂在 SampleScene 的 NetworkRunner 节点）：
-    /// TCP：login → join_room → ready → 等 race_start（slot）；
-    /// UDP：HELLO（token_hash）→ 30Hz INPUT（携带最近 5 帧冗余，含心跳式重发 HELLO 直到首个快照）
-    ///      → SNAPSHOT 入 SnapshotBuffer → 100ms 延迟插值驱动 PlaceholderRacer；
+    /// S2 客户端主控（挂在 SampleScene 的 NetworkRunner 节点）：
+    /// TCP：login（token 断线重连/改名 resume）→ join_room → ready → race_start / lap / finish / rank_change /
+    ///      race_end / room_kicked / error；
+    /// UDP：HELLO（token_hash）→ 30Hz INPUT（最近 5 帧冗余，含心跳式重发 HELLO 直到首个快照）
+    ///      → SNAPSHOT 入 SnapshotBuffer → 100ms 延迟插值驱动 KartView（BlueFlash 卡丁车模型 + 本车轮子旋转）；
+    /// 赛道：TrackData 加载 shared/tracks/track01.json + TrackVisual 占位渲染（加载失败回退 S1 场地）；
+    /// 角色：按槽位配色 + 成员 animal 实例化 Resources/Characters/<Animal>_<Color>.prefab 挂到 KartView 根下（缺失/非法回退占位）；
+    /// 表现：HUD（圈数/名次/倒计时/剩余时间/圆形速度表/结算面板）、基础小地图（右上剩余时间下方）与迷你大厅面板（IMGUI），自动驾驶（TrackPilot 赛道纯追踪）；
+    /// 完赛交互：跑完 3 圈后服务端忽略输入让车自然滑行，本地镜头拉近环绕车辆特写，中央弹窗显示成绩（第 N 名/用时）与唯一「观战」按钮；
+    /// 观战：赛中重连/赛中 ready/完赛点击观战进入观战（race_start.spectator=true），优先观战未完赛者，鼠标左键上一人/右键下一人；
     /// 断线检测 + 自动重连（凭上次 session token 恢复座位；服务端 60s 宽限过期则新会话重新 join）；
-    /// 本机弱网模拟（NetSimulator，发送侧 delay/loss）与短时自动退出（--tk-seconds）。
     /// 配置优先级：命令行 --tk-* > runtime-data/client.json（向仓库根查找）> Inspector 默认值。
     /// </summary>
     public sealed class NetworkRunner : MonoBehaviour
@@ -36,18 +43,20 @@ namespace TickKart.Game
 
         [Header("自动验收")]
         public bool autopilot = false;
-        public float autopilotSteer = 0.45f; // 满油门固定转向（绕场画圈）
-        public float dropTcpAtSeconds = 0f; // >0：开局后第 N 秒关闭 TCP 模拟断线，验证自动重连
+        public float autopilotSteer = 0.45f; // S1 固定转向调试值；S2 赛道跟随由 TrackPilot 控制，忽略此值
+        public float dropTcpAtSeconds = 0f; // >0：开局后第 N 秒关闭 TCP 模拟断线，验证自动重连/观战
         public float runSeconds = 0f; // >0：到时打印汇总并退出（Standalone 验收用）
 
         private enum Phase { Offline, Connecting, Online, Reconnecting }
+
+        private const string DefaultAnimal = "fika";
 
         private TcpGate _tcp;
         private UdpRt _udp;
         private SnapshotBuffer _buf;
         private NetSimulator _sim;
         private LocalInput _input;
-        private PlaceholderRacer[] _racers;
+        private KartView[] _racers;
         private Camera _cam;
         private StreamWriter _logWriter;
         private string _logPath;
@@ -70,6 +79,52 @@ namespace TickKart.Game
         private double _reconnectAt;
         private double _reconnectDelay = 1.0;
 
+        // S2：赛道 / 自动驾驶 / HUD / 大厅
+        private TrackData _track;
+        private TrackPilot _pilot;
+        private readonly HudModel _hudModel = new HudModel();
+        private readonly MinimapModel _minimapModel = new MinimapModel();
+        private readonly LobbyModel _lobbyModel = new LobbyModel();
+        private Hud _hud;
+        private Minimap _minimap;
+        private LobbyPanel _lobby;
+        private bool _inRoom;
+        private bool _wantRoom;            // 期望在房间中（自动模式或手动点击进入后）
+        private bool _joinPending;         // join_room 已发未回
+        private double _retryJoinAt;       // >0：到点重试 join_room（被踢 / IN_RACE / 房间满）
+        private double _renameReconnectAt; // >0：改名退房后延迟重连（等 leave_room 先到服务端）
+        private string _joinedKey = "";
+        private string _roomState = "";
+        private string _notice = "";       // 大厅/状态栏提示（被踢 / 房间满 / 服务器错误等）
+        private string _nameForLogin = ""; // 本次 login 使用的昵称（检测手动大厅改名）
+        private readonly List<MemberRow> _roomMembers = new List<MemberRow>();
+        private readonly List<string> _slotNames = new List<string>(); // 槽位→昵称（非比赛期按成员数组重建）
+        private readonly List<string> _slotAnimals = new List<string>(); // 槽位→动物（与 _slotNames 同步，冻结到本局结束）
+        private string _selectedAnimal = DefaultAnimal;  // 本地选择（未进房 / 乐观更新待服务端确认）
+        private string _confirmedAnimal = DefaultAnimal; // 服务端回传的本地成员 animal
+        private bool _animalSetPending;                  // set_animal 已发未收到 room_state
+        private int _timeoutSeconds = 240;
+        private uint _latestTick;
+        private Protocol.KartState[] _latestKarts;
+        private int _sampledCount;
+        private double _countdownStart = -1;
+        private int _countdownSeconds;
+        private double _goUntil;
+        private bool _spectating;
+        private int _spectateSlot = -1;
+        private bool _raceOver;
+        private RaceEndView _raceEndView;
+
+        // 完赛交互（跑完 3 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者
+        private const byte KartFlagHidden = 8; // KartState.flags bit3：完赛隐藏（服务端不参与碰撞；他人不可见，本人滑行期间仍可见自身，点击观战后自身隐藏）
+        private bool _selfFinished;
+        private bool _finishPopup;
+        private int _finishRank;
+        private int _finishTimeMs;
+        private double _finishCamStart;
+        private string _finishChoice = ""; // "" 等待选择 | "spectate" 观战
+        private string _finishChoiceAuto = ""; // 自动选择（--tk-finish / client.json finish_action：spectate；空=弹窗手动选择）
+
         // 30Hz 输入 + 最近 5 帧冗余（环形）
         private const int HistLen = UdpRt.RedundantFrames;
         private const float InputPeriod = 1f / 30f;
@@ -83,6 +138,14 @@ namespace TickKart.Game
         private uint _inputTick;
         private double _nextInputAt;
         private double _helloSendAt;
+        // 非比赛期（Ready/Countdown）UDP 保活：服务端 udp_rt 对在房玩家 UDP 静默 >=5s 即标暂离（不分房间状态）
+        private double _nextKeepaliveAt;
+        private bool _keepaliveHelloSent;
+        private readonly uint[] _kaTick = new uint[1];
+        private readonly sbyte[] _kaSteer = new sbyte[1];
+        private readonly byte[] _kaThr = new byte[1];
+        private readonly byte[] _kaBrk = new byte[1];
+        private readonly byte[] _kaBtn = new byte[1];
 
         // 采样/渲染/平滑度统计
         private readonly SnapshotBuffer.SampledKart[] _sampled = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
@@ -112,6 +175,8 @@ namespace TickKart.Game
             new Color(0.95f, 0.80f, 0.18f), // slot3 黄
         };
 
+        private static readonly string[] SlotColorNames = { "Red", "Blue", "Green", "Yellow" };
+
         private static double Now => Time.realtimeSinceStartupAsDouble;
         private string EffectiveUdpHost => string.IsNullOrEmpty(udpHost) ? tcpHost : udpHost;
 
@@ -130,10 +195,44 @@ namespace TickKart.Game
             _buf = new SnapshotBuffer();
             _input = new LocalInput { Autopilot = autopilot, AutopilotSteer = autopilotSteer };
             _tcp = new TcpGate();
-            _racers = new PlaceholderRacer[SnapshotBuffer.MaxKarts];
-            BuildArena();
+            _racers = new KartView[SnapshotBuffer.MaxKarts];
+
+            TrackData track;
+            string trackErr;
+            if (TrackData.TryLoadDefault(out track, out trackErr))
+            {
+                _track = track;
+                _pilot = new TrackPilot();
+                TrackVisual.Build(_track);
+                Log($"[TK] track loaded id={_track.Id} points={_track.Points.Count} length={_track.Length:0.0} spawns={_track.Spawns.Count}");
+            }
+            else
+            {
+                Log($"[TK] track load failed: {trackErr} (fallback to S1 arena)");
+                BuildArena();
+            }
             SetOverviewCamera();
-            Log($"[TK] start name={playerName} room={roomKey} tcp={tcpHost}:{tcpPort} udp={EffectiveUdpHost} delay={simDelayMs} loss={simLossPct}% autopilot={autopilot}");
+
+            _hudModel.TotalLaps = 3;
+            _hudModel.TimeoutSeconds = 240;
+            _lobbyModel.Visible = true;
+            _lobbyModel.NameInput = playerName;
+            _lobbyModel.RoomKeyInput = roomKey;
+            _lobbyModel.SelectedAnimal = _selectedAnimal;
+            _hud = gameObject.AddComponent<Hud>();
+            _hud.Model = _hudModel;
+            _hud.OnFinishChoice = OnFinishChoice;
+            _minimapModel.Track = _track;
+            _minimap = gameObject.AddComponent<Minimap>();
+            _minimap.Model = _minimapModel;
+            _lobby = gameObject.AddComponent<LobbyPanel>();
+            _lobby.Model = _lobbyModel;
+            _lobby.OnJoin = OnLobbyJoin;
+            _lobby.OnReady = OnLobbyReady;
+            _lobby.OnAnimalChanged = OnLobbyAnimalChanged;
+
+            _wantRoom = autoJoin;
+            Log($"[TK] start name={playerName} room={roomKey} tcp={tcpHost}:{tcpPort} udp={EffectiveUdpHost} delay={simDelayMs} loss={simLossPct}% autopilot={autopilot} autoJoin={autoJoin} autoReady={autoReady}");
             ConnectAndLogin();
         }
 
@@ -150,6 +249,13 @@ namespace TickKart.Game
                 _tcp.Close();
             }
 
+            if (_renameReconnectAt > 0 && now >= _renameReconnectAt)
+            {
+                _renameReconnectAt = 0;
+                Log("[TK] lobby rename reconnect");
+                ConnectAndLogin();
+            }
+
             if ((_phase == Phase.Online || _phase == Phase.Connecting) && !_tcp.IsConnected)
             {
                 HandleDisconnect(now);
@@ -161,12 +267,23 @@ namespace TickKart.Game
                 ConnectAndLogin();
             }
 
+            if (_phase == Phase.Online && _wantRoom && !_inRoom && !_joinPending && _retryJoinAt > 0 && now >= _retryJoinAt)
+            {
+                SendJoinRoom();
+            }
+
             if (_raceActive)
             {
+                if (_spectating && !_raceOver) HandleSpectateMouse();
                 UpdateInput(now);
                 UpdateRacers(now);
                 LogStatus(now);
             }
+            else
+            {
+                UpdateLobbyKeepalive(now);
+            }
+            SyncModels(now);
 
             if (runSeconds > 0f && now - _startedAt >= runSeconds)
             {
@@ -224,6 +341,7 @@ namespace TickKart.Game
                     case "--tk-steer": autopilotSteer = ParseFloat(v, autopilotSteer); break;
                     case "--tk-drop-at": dropTcpAtSeconds = ParseFloat(v, dropTcpAtSeconds); break;
                     case "--tk-seconds": runSeconds = ParseFloat(v, runSeconds); break;
+                    case "--tk-finish": _finishChoiceAuto = v == "spectate" ? v : ""; break;
                     case "--tk-log": _logPath = v; break;
                     default: Debug.LogWarning("[TK] unknown arg " + a); break;
                 }
@@ -239,6 +357,7 @@ namespace TickKart.Game
             if ((s = JsonLite.GetString(json, "room_key")) != null) roomKey = s;
             if ((s = JsonLite.GetString(json, "name")) != null) playerName = s;
             if ((s = JsonLite.GetString(json, "log_path")) != null) _logPath = s;
+            if ((s = JsonLite.GetString(json, "finish_action")) != null) _finishChoiceAuto = s == "spectate" ? s : "";
             long n;
             double d;
             if (JsonLite.TryGetLong(json, "tcp_port", out n)) tcpPort = (int)n;
@@ -293,9 +412,17 @@ namespace TickKart.Game
         private void ConnectAndLogin()
         {
             _phase = Phase.Connecting;
+            _nameForLogin = playerName;
             _sawSnapshot = false;
-            _raceActive = false;
-            _slot = -1;
+            _joinPending = false;
+            _retryJoinAt = 0;
+            _renameReconnectAt = 0;
+            _inRoom = false;
+            _roomState = "";
+            _joinedKey = "";
+            _roomMembers.Clear();
+            _notice = "";
+            ClearRaceState();
             if (!_tcp.Connect(tcpHost, tcpPort, 2000))
             {
                 string err;
@@ -306,7 +433,7 @@ namespace TickKart.Game
             Log($"[TK] tcp connected {tcpHost}:{tcpPort}");
             if (_token != 0)
             {
-                // 断线重连：带旧 token 请求服务端恢复暂离中的会话（保留房间座位）
+                // 断线重连/改名：带旧 token 请求服务端恢复暂离中的会话（保留房间座位；resume 时更新昵称）
                 SendTcp("{\"type\":\"login\",\"name\":\"" + EscapeJson(playerName) + "\",\"token\":" + _token.ToString(CultureInfo.InvariantCulture) + "}");
             }
             else
@@ -330,123 +457,457 @@ namespace TickKart.Game
 
         private void HandleTcpMsg(string json, double now)
         {
-            if (JsonLite.HasType(json, "session"))
+            Dictionary<string, object> msg;
+            try
             {
-                _playerId = (int)JsonLite.GetLong(json, "player_id", -1);
-                long token = JsonLite.GetLong(json, "token", 0);
-                bool resumed = JsonLite.GetLong(json, "resumed", 0) != 0;
-                _udpPort = (int)JsonLite.GetLong(json, "udp_port", 0);
-                _token = token;
-                _tokenHash = (uint)(token & 0xFFFFFFFFL);
-                _phase = Phase.Online;
-                _reconnectDelay = 1.0;
-                if (_hadDisconnect)
-                {
-                    _hadDisconnect = false;
-                    _reconnectOkCount++;
-                    Log($"[TK] reconnect ok pid={_playerId} token={_tokenHash} resumed={resumed}");
-                }
-                Log($"[TK] session pid={_playerId} token={_tokenHash} udp_port={_udpPort} resumed={resumed}");
-                _reconnectAttempts = 0;
-                // 新 token → 重开 UDP 端点（seq 从 HELLO=0 重新开始）
-                if (!_udp.Open(EffectiveUdpHost, _udpPort, _tokenHash))
-                {
-                    Log($"[TK] udp open failed: {EffectiveUdpHost}:{_udpPort} {_udp.LastError}");
-                }
-                if (autoJoin)
-                {
-                    SendTcp("{\"type\":\"join_room\",\"key\":\"" + EscapeJson(roomKey) + "\"}");
-                }
+                msg = MiniJson.AsObject(MiniJson.Parse(json));
             }
-            else if (JsonLite.HasType(json, "room_joined"))
+            catch (Exception e)
             {
-                Log($"[TK] room_joined room_id={JsonLite.GetRaw(json, "room_id") ?? "?"} key={roomKey} pid={_playerId}");
-                if (autoReady)
-                {
-                    SendTcp("{\"type\":\"ready\"}");
-                    Log("[TK] ready sent");
-                }
+                Log("[TK] bad tcp json: " + e.Message + " raw=" + json);
+                return;
             }
-            else if (JsonLite.HasType(json, "room_state"))
+            if (msg == null)
             {
-                string state = JsonLite.GetString(json, "state") ?? "?";
-                int members = JsonLite.CountArray(json, "members");
-                Log($"[TK] room_state state={state} members={members}");
-                if (state == "Ready" && _raceActive)
-                {
-                    // 倒计时被取消/房间重开：停表清屏，等待下一次 race_start
-                    _raceActive = false;
-                    _slot = -1;
-                    _buf.Clear();
-                }
+                Log("[TK] bad tcp json: not an object raw=" + json);
+                return;
             }
-            else if (JsonLite.HasType(json, "countdown"))
+            string type = MiniJson.Str(msg, "type", "");
+            switch (type)
             {
-                Log($"[TK] countdown seconds={JsonLite.GetLong(json, "seconds", 0)}");
+                case "session": OnSession(msg); break;
+                case "room_joined": OnRoomJoined(msg); break;
+                case "room_state": OnRoomState(msg); break;
+                case "countdown":
+                    _countdownStart = now;
+                    _countdownSeconds = (int)MiniJson.Long(msg, "seconds", 3);
+                    if (_countdownSeconds <= 0) _countdownSeconds = 3;
+                    if (_inRoom) _roomState = "Countdown";
+                    Log($"[TK] countdown seconds={_countdownSeconds}");
+                    break;
+                case "race_start": OnRaceStartMsg(msg, now); break;
+                case "lap":
+                    Log($"[TK] lap id={MiniJson.Long(msg, "id")} laps_done={MiniJson.Long(msg, "laps_done")} lap_ms={MiniJson.Long(msg, "lap_ms")}");
+                    break;
+                case "finish": OnFinishMsg(msg); break;
+                case "rank_change": LogRankChange(msg); break;
+                case "race_end": OnRaceEnd(msg); break;
+                case "room_kicked": OnRoomKicked(msg, now); break;
+                case "error": OnServerError(msg, now); break;
+                case "ping": OnServerPing(msg); break;
+                case "pong": break; // 客户端主动 ping 的回包（S2 客户端不主动发，忽略）
+                default: Log("[TK] tcp msg " + json); break;
             }
-            else if (JsonLite.HasType(json, "race_start"))
+        }
+
+        private void OnSession(Dictionary<string, object> msg)
+        {
+            _playerId = (int)MiniJson.Long(msg, "player_id", -1);
+            long token = MiniJson.Long(msg, "token", 0);
+            bool resumed = MiniJson.Bool(msg, "resumed", false);
+            _udpPort = (int)MiniJson.Long(msg, "udp_port", 0);
+            _token = token;
+            _tokenHash = (uint)(token & 0xFFFFFFFFL);
+            _phase = Phase.Online;
+            _reconnectDelay = 1.0;
+            if (_hadDisconnect)
             {
-                bool spectator = JsonLite.GetLong(json, "spectator", 0) != 0;
-                if (spectator) Log("[TK] race_start spectator=true (reconnected mid-race)");
-                OnRaceStart((int)JsonLite.GetLong(json, "slot", 0), JsonLite.GetString(json, "track") ?? "?", now);
+                _hadDisconnect = false;
+                _reconnectOkCount++;
+                Log($"[TK] reconnect ok pid={_playerId} token={_tokenHash} resumed={resumed}");
             }
-            else if (JsonLite.HasType(json, "error"))
+            Log($"[TK] session pid={_playerId} token={_tokenHash} udp_port={_udpPort} resumed={resumed}");
+            _reconnectAttempts = 0;
+            if (_nameForLogin != playerName)
             {
-                string code = JsonLite.GetString(json, "code") ?? "?";
-                Log($"[TK] error code={code} phase={_phase} race={_raceActive}");
-                if (code == "IN_RACE")
-                {
-                    // 重连宽限已过/座位已移出，且房间正在比赛：稍后重试（新会话无法加入 Racing 房间）
-                    Log("[TK] join rejected: room is Racing and no grace seat left");
-                    _phase = Phase.Reconnecting;
-                    _reconnectAt = now + 2.0;
-                }
+                // 连接过程中手动大厅改了昵称：带 token 立即重连，让服务端 resume 更新 name_
+                Log($"[TK] lobby rename {_nameForLogin} -> {playerName}, reconnecting to update session name");
+                _joinPending = false;
+                _retryJoinAt = 0;
+                ConnectAndLogin();
+                return;
             }
-            else if (JsonLite.HasType(json, "ping"))
+            // 新 token → 重开 UDP 端点（seq 从 HELLO=0 重新开始）
+            if (!_udp.Open(EffectiveUdpHost, _udpPort, _tokenHash))
             {
-                // 控制面心跳（规格 §5.3/§5.5）：5s 一次 ping，立即回 pong（t 回显）；
-                // 15s 无 pong 服务端会断开并暂离，故必须每条都回
-                _pingsRx++;
-                string t = JsonLite.GetRaw(json, "t");
-                SendTcp(string.IsNullOrEmpty(t)
-                    ? "{\"type\":\"pong\"}"
-                    : "{\"type\":\"pong\",\"t\":" + t + "}");
+                Log($"[TK] udp open failed: {EffectiveUdpHost}:{_udpPort} {_udp.LastError}");
             }
-            else if (JsonLite.HasType(json, "pong"))
+            _keepaliveHelloSent = false;
+            _nextKeepaliveAt = 0;
+            if (autoJoin || _wantRoom)
             {
-                // 客户端主动 ping 的回包（S1 客户端不主动发，忽略）
+                SendJoinRoom();
+            }
+        }
+
+        private void OnServerPing(Dictionary<string, object> msg)
+        {
+            // 控制面心跳（规格 §5.3/§5.5）：5s 一次 ping，立即回 pong（t 回显）；15s 无 pong 服务端会断开并暂离
+            _pingsRx++;
+            object tv;
+            if (msg.TryGetValue("t", out tv) && tv is double)
+            {
+                double t = (double)tv;
+                SendTcp("{\"type\":\"pong\",\"t\":" + t.ToString("0.######", CultureInfo.InvariantCulture) + "}");
+            }
+            else if (tv is string)
+            {
+                SendTcp("{\"type\":\"pong\",\"t\":\"" + EscapeJson((string)tv) + "\"}");
             }
             else
             {
-                Log("[TK] tcp msg " + json);
+                SendTcp("{\"type\":\"pong\"}");
             }
         }
 
-        private void HandleDisconnect(double now)
+        private void SendJoinRoom()
         {
-            Log($"[TK] tcp disconnected race={_raceActive} slot={_slot}");
-            _hadDisconnect = true;
-            _udp.Close();
-            _raceActive = false;
-            _slot = -1;
-            _buf.Clear();
-            ScheduleReconnect();
+            _joinPending = true;
+            _retryJoinAt = 0;
+            _selectedAnimal = NormalizeAnimal(_selectedAnimal);
+            SendTcp("{\"type\":\"join_room\",\"key\":\"" + EscapeJson(roomKey) + "\",\"animal\":\"" + _selectedAnimal + "\"}");
+            Log($"[TK] join_room sent key={roomKey} name={playerName} animal={_selectedAnimal}");
         }
 
-        private void ScheduleReconnect()
+        private void SendReady(bool value)
         {
-            _phase = Phase.Reconnecting;
-            _reconnectAt = Now + _reconnectDelay;
-            Log($"[TK] reconnect scheduled in {_reconnectDelay:0.0}s");
-            _reconnectDelay = Math.Min(_reconnectDelay * 1.5, 5.0);
+            if (value) SendTcp("{\"type\":\"ready\"}");
+            else SendTcp("{\"type\":\"ready\",\"value\":false}");
+            Log($"[TK] ready sent value={(value ? "true" : "false")}");
+        }
+
+        private void ApplyRoomMembers(Dictionary<string, object> msg, bool rebuildSlotNames)
+        {
+            _roomMembers.Clear();
+            List<object> arr = MiniJson.AsArray(msg != null && msg.ContainsKey("members") ? msg["members"] : null);
+            bool foundLocal = false;
+            string localAnimal = DefaultAnimal;
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    Dictionary<string, object> m = MiniJson.AsObject(arr[i]);
+                    if (m == null) continue;
+                    var member = new MemberRow
+                    {
+                        Id = MiniJson.Long(m, "id", -1),
+                        Name = MiniJson.Str(m, "name", ""),
+                        Ready = MiniJson.Bool(m, "ready", false),
+                        Offline = MiniJson.Bool(m, "offline", false),
+                        Animal = NormalizeAnimal(MiniJson.Str(m, "animal", DefaultAnimal)),
+                    };
+                    _roomMembers.Add(member);
+                    if (member.Id == _playerId)
+                    {
+                        foundLocal = true;
+                        localAnimal = member.Animal;
+                    }
+                }
+            }
+            if (foundLocal)
+            {
+                // 以服务端回传的成员 animal 为准（覆盖本地乐观值）
+                _confirmedAnimal = localAnimal;
+                _selectedAnimal = localAnimal;
+            }
+            _animalSetPending = false;
+            if (rebuildSlotNames) RebuildSlotNames();
+        }
+
+        private void RebuildSlotNames()
+        {
+            _slotNames.Clear();
+            _slotAnimals.Clear();
+            for (int i = 0; i < _roomMembers.Count; i++)
+            {
+                _slotNames.Add(_roomMembers[i].Name);
+                _slotAnimals.Add(NormalizeAnimal(_roomMembers[i].Animal));
+            }
+        }
+
+        private void OnRoomJoined(Dictionary<string, object> msg)
+        {
+            long roomId = MiniJson.Long(msg, "room_id", -1);
+            string st = MiniJson.Str(msg, "state", null);
+            ApplyRoomMembers(msg, !_raceActive);
+            _inRoom = true;
+            _wantRoom = true;
+            _joinPending = false;
+            _retryJoinAt = 0;
+            _notice = "";
+            _joinedKey = roomKey;
+            _keepaliveHelloSent = false;
+            _nextKeepaliveAt = 0;
+            if (!string.IsNullOrEmpty(st)) _roomState = st;
+            else if (string.IsNullOrEmpty(_roomState)) _roomState = "Ready";
+            Log($"[TK] room_joined room_id={roomId} key={_joinedKey} pid={_playerId} state={_roomState} members={_roomMembers.Count}");
+            if (_roomState == "Racing" || _roomState == "Countdown")
+            {
+                // Racing：请求观战 race_start{spectator=true}；Countdown：恢复准备（离线会清 ready）
+                SendReady(true);
+            }
+            else if (autoReady && _roomState == "Ready")
+            {
+                SendReady(true);
+            }
+        }
+
+        private void OnRoomState(Dictionary<string, object> msg)
+        {
+            string prevState = _roomState;
+            string state = MiniJson.Str(msg, "state", "?");
+            string key = MiniJson.Str(msg, "room_key", null);
+            if (!string.IsNullOrEmpty(key)) _joinedKey = key;
+            ApplyRoomMembers(msg, !_raceActive);
+            _roomState = state;
+            Log($"[TK] room_state state={state} members={_roomMembers.Count}");
+            if (state == "Ready")
+            {
+                _countdownStart = -1;
+                _goUntil = 0;
+                if (_raceActive || _raceEndView != null) ClearRaceState();
+                if (autoReady && _inRoom && prevState != "" && prevState != "Ready")
+                {
+                    SendReady(true);
+                }
+            }
+        }
+
+        private void OnRoomKicked(Dictionary<string, object> msg, double now)
+        {
+            string reason = MiniJson.Str(msg, "reason", "?");
+            Log($"[TK] room_kicked reason={reason}");
+            _inRoom = false;
+            _joinPending = false;
+            _roomState = "";
+            _joinedKey = "";
+            _roomMembers.Clear();
+            _notice = reason == "race_end_offline"
+                ? "已被移出房间（离线超时）" + (autoJoin ? "，稍后自动重新进入" : "，请重新进入房间")
+                : "已被移出房间：" + reason;
+            ClearRaceState();
+            _udp.Close();
+            if (autoJoin)
+            {
+                _wantRoom = true;
+                _retryJoinAt = now + 1.5;
+                Log("[TK] kicked out, will rejoin automatically");
+            }
+            else
+            {
+                _wantRoom = false;
+            }
+        }
+
+        private void OnServerError(Dictionary<string, object> msg, double now)
+        {
+            string code = MiniJson.Str(msg, "code", "?");
+            Log($"[TK] error code={code} phase={_phase} race={_raceActive}");
+            _joinPending = false;
+            if (_animalSetPending)
+            {
+                // set_animal 被拒绝：保持服务端值，不改变本地已确认动物
+                _animalSetPending = false;
+                _selectedAnimal = _confirmedAnimal;
+                _lobbyModel.SelectedAnimal = _confirmedAnimal;
+                Log($"[TK] animal set rejected code={code}, kept={_confirmedAnimal}");
+                _notice = "切换动物失败：" + code;
+                return;
+            }
+            if (_raceActive && (code == "NOT_FINISHED" || code == "BAD_ACTION" || code == "NOT_RACING"))
+            {
+                // finish_action 被拒绝（如结算瞬间竞态）：仅记录，不影响大厅提示与自动重连
+                Log($"[TK] finish_action rejected code={code}");
+                return;
+            }
+            if (code == "IN_RACE")
+            {
+                _inRoom = false;
+                _notice = "房间正在比赛或结算中，稍后自动重试";
+                if (autoJoin || _wantRoom)
+                {
+                    _wantRoom = true;
+                    _retryJoinAt = now + 2.0;
+                }
+            }
+            else if (code == "ROOM_FULL")
+            {
+                _inRoom = false;
+                _notice = "房间已满（最多 4 人）";
+                if (autoJoin)
+                {
+                    _wantRoom = true;
+                    _retryJoinAt = now + 5.0;
+                }
+                else
+                {
+                    _wantRoom = false;
+                }
+            }
+            else if (code == "ALREADY_IN_ROOM")
+            {
+                _notice = "已在其他房间中";
+                _wantRoom = false;
+            }
+            else if (code == "NOT_IN_ROOM")
+            {
+                _notice = "当前不在房间中";
+            }
+            else
+            {
+                _notice = "服务器错误：" + code;
+                if (!autoJoin) _wantRoom = false;
+            }
+        }
+
+        private void LogRankChange(Dictionary<string, object> msg)
+        {
+            var sb = new StringBuilder();
+            List<object> arr = MiniJson.AsArray(msg.ContainsKey("changes") ? msg["changes"] : null);
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    Dictionary<string, object> c = MiniJson.AsObject(arr[i]);
+                    if (c == null) continue;
+                    if (sb.Length > 0) sb.Append(',');
+                    sb.Append(MiniJson.Long(c, "id")).Append(':').Append(MiniJson.Long(c, "from")).Append("->").Append(MiniJson.Long(c, "to"));
+                }
+            }
+            Log($"[TK] rank_change {sb}");
+        }
+
+        private void OnRaceEnd(Dictionary<string, object> msg)
+        {
+            string reason = MiniJson.Str(msg, "reason", "?");
+            int raceTimeMs = (int)MiniJson.Long(msg, "race_time_ms", 0);
+            var view = new RaceEndView { Reason = reason, RaceTimeMs = raceTimeMs };
+            List<object> arr = MiniJson.AsArray(msg.ContainsKey("results") ? msg["results"] : null);
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    Dictionary<string, object> r = MiniJson.AsObject(arr[i]);
+                    if (r == null) continue;
+                    view.Results.Add(new ResultRow
+                    {
+                        Id = MiniJson.Long(r, "id", -1),
+                        Name = MiniJson.Str(r, "name", ""),
+                        Rank = (int)MiniJson.Long(r, "rank", i + 1),
+                        Laps = (int)MiniJson.Long(r, "laps", 0),
+                        TimeMs = (int)MiniJson.Long(r, "time_ms", 0),
+                        Finished = MiniJson.Bool(r, "finished", false),
+                    });
+                }
+            }
+            view.Results.Sort((a, b) => a.Rank.CompareTo(b.Rank));
+            _raceEndView = view;
+            _raceOver = true;
+            _finishPopup = false;
+            _roomState = "Results";
+            var sb = new StringBuilder();
+            for (int i = 0; i < view.Results.Count; i++)
+            {
+                ResultRow r = view.Results[i];
+                if (i > 0) sb.Append(',');
+                sb.Append(r.Name).Append(':').Append(r.Rank).Append(':').Append(r.Laps).Append(':').Append(r.TimeMs).Append(':').Append(r.Finished ? "1" : "0");
+            }
+            Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} results={sb}");
+        }
+
+        private void OnFinishMsg(Dictionary<string, object> msg)
+        {
+            long id = MiniJson.Long(msg, "id", -1);
+            int rank = (int)MiniJson.Long(msg, "rank", 0);
+            int timeMs = (int)MiniJson.Long(msg, "time_ms", 0);
+            Log($"[TK] finish id={id} rank={rank} time_ms={timeMs}");
+            if (id == _playerId && _raceActive && !_raceOver)
+            {
+                // 本机跑完 3 圈：服务端忽略输入自然滑行，镜头特写 + 弹出成绩（观战）
+                _selfFinished = true;
+                _finishRank = rank;
+                _finishTimeMs = timeMs;
+                _finishChoice = "";
+                _finishPopup = true;
+                _finishCamStart = Now;
+                Log($"[TK] self finished rank={rank} time_ms={timeMs} popup=1");
+                if (!string.IsNullOrEmpty(_finishChoiceAuto))
+                {
+                    Log($"[TK] finish auto choice={_finishChoiceAuto}");
+                    OnFinishChoice(_finishChoiceAuto);
+                }
+            }
+        }
+
+        /// <summary>完赛弹窗「观战」按钮 / 自动选择：发送 finish_action spectate，转观战未完赛者。</summary>
+        private void OnFinishChoice(string action)
+        {
+            if (action != "spectate") return;
+            if (!_raceActive || _raceOver || !_selfFinished || _finishChoice == action) return;
+            _finishPopup = false;
+            _finishChoice = action;
+            _spectating = true;
+            _spectateSlot = -1;
+            SendTcp("{\"type\":\"finish_action\",\"action\":\"" + action + "\"}");
+            Log($"[TK] finish_action sent action={action}");
+        }
+
+        private void OnRaceStartMsg(Dictionary<string, object> msg, double now)
+        {
+            int slot = (int)MiniJson.Long(msg, "slot", -1);
+            string track = MiniJson.Str(msg, "track", "?");
+            int timeoutS = (int)MiniJson.Long(msg, "timeout_s", 240);
+            bool spectator = MiniJson.Bool(msg, "spectator", false);
+            if (_raceActive && !_raceOver)
+            {
+                // 比赛进行中收到 race_start（完赛选观战 / 重连观战）：只切换观战状态，不重建 racers 与快照缓冲
+                if (spectator)
+                {
+                    if (!_spectating)
+                    {
+                        _spectating = true;
+                        _spectateSlot = -1;
+                    }
+                }
+                else
+                {
+                    _spectating = false;
+                    _spectateSlot = -1;
+                }
+                Log($"[TK] race_start mid-race spectator={spectator} slot={slot}");
+                return;
+            }
+            if (spectator) Log("[TK] race_start spectator=true (reconnected mid-race)");
+            OnRaceStart(slot, track, timeoutS, spectator, now);
         }
 
         // ---------------- UDP 实时面 ----------------
 
-        private void OnRaceStart(int slot, string track, double now)
+        private void OnRaceStart(int slot, string track, int timeoutS, bool spectator, double now)
         {
+            // 每局重建 racer：确保槽位配色/观战目标正确
+            for (int i = 0; i < _racers.Length; i++)
+            {
+                if (_racers[i] != null)
+                {
+                    Destroy(_racers[i].gameObject);
+                    _racers[i] = null;
+                }
+            }
             _slot = slot;
+            _spectating = spectator;
+            _spectateSlot = spectator && slot >= 0 ? slot : -1;
+            _raceOver = false;
+            _raceEndView = null;
             _raceActive = true;
+            _roomState = "Racing";
+            _timeoutSeconds = timeoutS > 0 ? timeoutS : 240;
+            _countdownStart = -1;
+            _countdownSeconds = 0;
+            _goUntil = now + 0.8;
+            _sampledCount = 0;
+            _latestTick = 0;
+            _latestKarts = null;
             _sawSnapshot = false;
             _buf.Clear();
             _inputTick = 0;
@@ -463,8 +924,17 @@ namespace TickKart.Game
             _renderedFrames = 0;
             _extrapFrames = 0;
             _warnFrames = 0;
+            _lastKartCount = 0;
             Array.Clear(_prevValid, 0, _prevValid.Length);
-            Log($"[TK] race_start slot={slot} track={track} pid={_playerId} delay={simDelayMs} loss={simLossPct}%");
+            _input.Reset();
+            _pilot?.Reset();
+            _selfFinished = false;
+            _finishPopup = false;
+            _finishRank = 0;
+            _finishTimeMs = 0;
+            _finishCamStart = 0;
+            _finishChoice = "";
+            Log($"[TK] race_start slot={slot} track={track} timeout_s={_timeoutSeconds} spectator={spectator} pid={_playerId} delay={simDelayMs} loss={simLossPct}%");
             if (!_udp.IsOpen)
             {
                 if (!_udp.Open(EffectiveUdpHost, _udpPort, _tokenHash))
@@ -481,6 +951,27 @@ namespace TickKart.Game
             _helloSendAt = now;
         }
 
+        /// <summary>
+        /// 非比赛期（Ready/Countdown）在房内 30Hz 发零输入保活 UDP 绑定地址：
+        /// 服务端 udp_rt 对在房玩家 UDP 静默 ≥5s 即标暂离（不分房间状态），
+        /// 停发会导致 Results→Ready 后 5s 被标 offline（ready 被清）甚至 60s 后被移出房间。
+        /// </summary>
+        private void UpdateLobbyKeepalive(double now)
+        {
+            if (!_inRoom || _phase != Phase.Online || !_udp.IsOpen) return;
+            if (now < _nextKeepaliveAt) return;
+            if (!_keepaliveHelloSent)
+            {
+                SendHello(now);
+                _keepaliveHelloSent = true;
+            }
+            _inputTick++;
+            _kaTick[0] = _inputTick;
+            _udp.SendInput(now, _kaTick, _kaSteer, _kaThr, _kaBrk, _kaBtn);
+            _nextKeepaliveAt = now + InputPeriod;
+            if (now - _nextKeepaliveAt > 0.1) _nextKeepaliveAt = now + InputPeriod;
+        }
+
         private void UpdateInput(double now)
         {
             if (!_udp.IsOpen) return;
@@ -494,7 +985,31 @@ namespace TickKart.Game
             int steps = 0;
             while (now >= _nextInputAt && steps < 2)
             {
-                _input.Poll();
+                // 观战/已完赛（Results 5s 内）仍按 30Hz 发包：服务端忽略观战输入；
+                // 已完赛保持零输入维持 UDP 活跃，避免 udp_away(5s) 误判离线。
+                // 完赛自然滑行后不可再操控（弹窗仅提供观战）。
+                if (_spectating || _raceOver || _selfFinished)
+                {
+                    _input.Reset();
+                }
+                else if (autopilot && _track != null && _pilot != null)
+                {
+                    Protocol.KartState own;
+                    if (_slot >= 0 && TryGetLatestKart((byte)_slot, out own))
+                    {
+                        float steer, throttle, brake;
+                        _pilot.ControlForSlot(_track, _slot, own.X, own.Z, own.Yaw, out steer, out throttle, out brake);
+                        _input.SetDrive(steer, throttle, brake, 0);
+                    }
+                    else
+                    {
+                        _input.Reset();
+                    }
+                }
+                else
+                {
+                    _input.Poll();
+                }
                 _inputTick++;
                 _histHead = (_histHead + 1) % HistLen;
                 _histTick[_histHead] = _inputTick;
@@ -508,6 +1023,23 @@ namespace TickKart.Game
                 steps++;
             }
             if (now - _nextInputAt > 0.1) _nextInputAt = now + InputPeriod; // 严重落后重新对齐 30Hz
+        }
+
+        private bool TryGetLatestKart(byte id, out Protocol.KartState kart)
+        {
+            if (_latestKarts != null)
+            {
+                for (int i = 0; i < _latestKarts.Length; i++)
+                {
+                    if (_latestKarts[i].Id == id)
+                    {
+                        kart = _latestKarts[i];
+                        return true;
+                    }
+                }
+            }
+            kart = default;
+            return false;
         }
 
         private void SendRedundantInput(double now)
@@ -534,25 +1066,46 @@ namespace TickKart.Game
         private void HandleSnapshot(uint tick, Protocol.KartState[] karts, double localNow, uint seq, uint ack)
         {
             if (!_raceActive) return;
-            _sawSnapshot = true;
-            _buf.Push(tick, karts, localNow, _udp.RttSec);
+            if (_buf.Push(tick, karts, localNow, _udp.RttSec))
+            {
+                _sawSnapshot = true;
+                _latestTick = tick;
+                _latestKarts = karts;
+            }
         }
 
-        // ---------------- 插值渲染 ----------------
+        // ---------------- 插值渲染 / 观战 ----------------
 
         private void UpdateRacers(double now)
         {
-            if (_buf.Count == 0) return;
+            if (_buf.Count == 0)
+            {
+                _sampledCount = 0;
+                return;
+            }
             int n = _buf.Sample(now, _sampled);
-            if (n <= 0) return;
+            if (n <= 0)
+            {
+                _sampledCount = 0;
+                return;
+            }
+            _sampledCount = n;
             _lastKartCount = n;
+            if (_spectating) EnsureSpectateTarget();
             bool warn = _buf.NetworkWarning;
             for (int id = 0; id < n; id++)
             {
                 SnapshotBuffer.SampledKart k = _sampled[id];
+                // 完赛点击「观战」后车辆隐藏（服务端 flags bit3）：禁用建模并跳过插值/统计/小地图，不挡赛道其他车
+                if (IsKartHidden(id, k))
+                {
+                    HideRacer(id);
+                    continue;
+                }
                 EnsureRacer((byte)id);
-                PlaceholderRacer r = _racers[id];
+                KartView r = _racers[id];
                 if (r == null) continue;
+                if (!r.gameObject.activeSelf) r.gameObject.SetActive(true);
                 r.Apply(k.X, k.Y, k.Z, k.Yaw, k.Speed, k.Extrapolated);
 
                 // 平滑度统计：逐渲染帧位移/转角（验收用）
@@ -577,8 +1130,425 @@ namespace TickKart.Game
         private void EnsureRacer(byte slot)
         {
             if (slot >= SnapshotBuffer.MaxKarts) return;
-            if (_racers[slot] != null) return;
-            _racers[slot] = PlaceholderRacer.Create(slot, slot == _slot, SlotColors[slot % SlotColors.Length]);
+            if (_racers[slot] == null)
+            {
+                _racers[slot] = KartView.Create(slot, slot == _slot && !_spectating, SlotColors[slot % SlotColors.Length]);
+                AttachCharacter(_racers[slot], slot);
+            }
+        }
+
+        private bool IsKartHidden(int id, SnapshotBuffer.SampledKart k)
+        {
+            // 完赛滑行特写期间本人仍显示自身车辆与滑行镜头
+            if (id == _slot && _selfFinished && _finishChoice != "spectate") return false;
+            // 完赛隐藏位（他人在完赛瞬间即不可见/不可撞；本人点击观战后同样隐藏）
+            if ((k.Flags & KartFlagHidden) != 0) return true;
+            // 本机点击「观战」后不等下一帧快照即隐藏自身建模
+            return id == _slot && _selfFinished && _finishChoice == "spectate";
+        }
+
+        private void HideRacer(int slot)
+        {
+            _prevValid[slot] = false;
+            KartView r = _racers[slot];
+            if (r != null && r.gameObject.activeSelf) r.gameObject.SetActive(false);
+        }
+
+        private string SlotAnimal(byte slot)
+        {
+            int i = slot;
+            if (i >= 0 && i < _slotAnimals.Count) return NormalizeAnimal(_slotAnimals[i]);
+            return DefaultAnimal;
+        }
+
+        /// <summary>按槽位配色 + 冻结的槽位动物实例化角色 prefab 挂到 KartView 根下本地零位零旋转；缺失/非法回退占位。</summary>
+        private void AttachCharacter(KartView view, byte slot)
+        {
+            if (view == null) return;
+            int colorIdx = slot % 4;
+            string color = SlotColorNames[colorIdx];
+            string animal = SlotAnimal(slot);
+            string prefabName = AnimalPrefabName(animal) + "_" + color;
+            GameObject prefab = Resources.Load<GameObject>("Characters/" + prefabName);
+            if (prefab == null)
+            {
+                Log($"[TK] character fallback slot={slot} prefab=Characters/{prefabName} (missing)");
+                PlaceholderRacer.CreatePart(view.transform, "CharacterPlaceholder",
+                    new Vector3(0f, 0.78f, -0.05f), new Vector3(0.5f, 0.7f, 0.45f), SlotColors[colorIdx]);
+                return;
+            }
+            GameObject character = Instantiate(prefab, view.transform);
+            character.name = "Character_" + prefabName;
+            character.transform.localPosition = Vector3.zero;
+            character.transform.localRotation = Quaternion.identity;
+            character.transform.localScale = Vector3.one;
+            Log($"[TK] character slot={slot} animal={animal} color={color} prefab={prefabName}");
+        }
+
+        private static string AnimalPrefabName(string animal)
+        {
+            switch (animal)
+            {
+                case "fika": return "Fika";
+                case "mimi": return "Mimi";
+                case "mochi": return "Mochi";
+                case "pudding": return "Pudding";
+                default: return "Fika";
+            }
+        }
+
+        private static string NormalizeAnimal(string animal)
+        {
+            if (string.IsNullOrEmpty(animal)) return DefaultAnimal;
+            return Array.IndexOf(LobbyModel.AnimalChoices, animal) >= 0 ? animal : DefaultAnimal;
+        }
+
+        private void ClearRaceState()
+        {
+            bool wasActive = _raceActive;
+            _raceActive = false;
+            _raceOver = false;
+            _spectating = false;
+            _slot = -1;
+            _spectateSlot = -1;
+            _raceEndView = null;
+            _countdownStart = -1;
+            _countdownSeconds = 0;
+            _goUntil = 0;
+            _sampledCount = 0;
+            _latestTick = 0;
+            _latestKarts = null;
+            _lastKartCount = 0;
+            _sawSnapshot = false;
+            _animalSetPending = false;
+            _selfFinished = false;
+            _finishPopup = false;
+            _finishRank = 0;
+            _finishTimeMs = 0;
+            _finishCamStart = 0;
+            _finishChoice = "";
+            _buf?.Clear();
+            _input?.Reset();
+            _pilot?.Reset();
+            if (_racers != null)
+            {
+                for (int i = 0; i < _racers.Length; i++)
+                {
+                    if (_racers[i] != null) _racers[i].gameObject.SetActive(false);
+                }
+            }
+            _minimapModel.Visible = false;
+            _minimapModel.Karts.Clear();
+            _minimapModel.LocalSlot = -1;
+            _minimapModel.ViewSlot = -1;
+            _minimapModel.Spectating = false;
+            RebuildSlotNames();
+            if (wasActive) Log("[TK] race state cleared");
+        }
+
+        private void EnsureSpectateTarget()
+        {
+            if (_sampledCount <= 0) return;
+            // 优先观战未完成者（laps_done < TotalLaps）；当前目标有效但已完赛且仍有未完赛者时自动切换
+            int totalLaps = _hudModel.TotalLaps > 0 ? _hudModel.TotalLaps : 3;
+            bool anyUnfinished = false;
+            for (int i = 0; i < _sampledCount; i++)
+            {
+                if (_sampled[i].LapsDone < totalLaps)
+                {
+                    anyUnfinished = true;
+                    break;
+                }
+            }
+            bool curValid = _spectateSlot >= 0 && _spectateSlot < _sampledCount;
+            if (curValid && (!anyUnfinished || _sampled[_spectateSlot].LapsDone < totalLaps)) return;
+            int best = -1;
+            int bestRank = int.MaxValue;
+            for (int i = 0; i < _sampledCount; i++)
+            {
+                if (anyUnfinished && _sampled[i].LapsDone >= totalLaps) continue;
+                int r = _sampled[i].Rank;
+                if (r <= 0) r = int.MaxValue;
+                if (r < bestRank)
+                {
+                    bestRank = r;
+                    best = i;
+                }
+            }
+            int pick = best >= 0 ? best : 0;
+            int old = _spectateSlot;
+            _spectateSlot = pick;
+            if (old != _spectateSlot) Log($"[TK] spectate target slot={_spectateSlot} name={SpectateTargetName()}");
+        }
+
+        private string SpectateTargetName()
+        {
+            int slot = _spectating ? _spectateSlot : _slot;
+            if (slot >= 0 && slot < _slotNames.Count) return _slotNames[slot];
+            return "车 " + slot;
+        }
+
+        private void HandleSpectateMouse()
+        {
+            Mouse mouse = Mouse.current;
+            if (mouse == null || _sampledCount <= 0) return;
+            if (mouse.leftButton.wasPressedThisFrame) CycleSpectate(-1);
+            else if (mouse.rightButton.wasPressedThisFrame) CycleSpectate(1);
+        }
+
+        private void CycleSpectate(int dir)
+        {
+            int n = _sampledCount;
+            if (n <= 0) return;
+            // 未完成者存在时只在未完成者间切换（观战剩下的未完赛玩家）；全部完赛才在全部车间切换
+            int totalLaps = _hudModel.TotalLaps > 0 ? _hudModel.TotalLaps : 3;
+            int unfinished = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (_sampled[i].LapsDone < totalLaps) unfinished++;
+            }
+            int cur = _spectateSlot >= 0 && _spectateSlot < n ? _spectateSlot : 0;
+            if (unfinished == 0 || unfinished == n)
+            {
+                _spectateSlot = ((cur + dir) % n + n) % n;
+            }
+            else
+            {
+                int step = dir >= 0 ? 1 : -1;
+                int idx = cur;
+                for (int k = 0; k < n; k++)
+                {
+                    idx = ((idx + step) % n + n) % n;
+                    if (_sampled[idx].LapsDone < totalLaps)
+                    {
+                        _spectateSlot = idx;
+                        break;
+                    }
+                }
+            }
+            Log($"[TK] spectate target slot={_spectateSlot} name={SpectateTargetName()}");
+        }
+
+        // ---------------- HUD / 大厅模型同步 ----------------
+
+        private void SyncModels(double now)
+        {
+            HudModel hm = _hudModel;
+            hm.RaceVisible = _raceActive;
+            hm.TotalLaps = 3;
+            hm.TimeoutSeconds = _timeoutSeconds;
+            hm.LastSnapshotTick = _latestTick;
+            hm.RaceEnd = _raceEndView;
+            hm.LocalPid = _playerId;
+            hm.Spectating = _spectating && _raceActive && !_raceOver;
+            hm.SpectateName = hm.Spectating ? SpectateTargetName() : "";
+            hm.FinishPopupVisible = _raceActive && !_raceOver && _selfFinished && _finishPopup;
+            hm.FinishRank = _finishRank;
+            hm.FinishTimeMs = _finishTimeMs;
+            if (_raceActive)
+            {
+                bool warn = _sampledCount > 0 && _buf.NetworkWarning && !_raceOver;
+                hm.NetworkWarning = warn;
+                hm.WaitingForData = _sampledCount == 0 || warn;
+                hm.StatusText = warn ? "网络不稳定：等待数据..." : (_sampledCount == 0 && !_raceOver ? "等待数据..." : "");
+                int viewSlot = _spectating ? _spectateSlot : _slot;
+                if (viewSlot >= 0 && viewSlot < _sampledCount)
+                {
+                    SnapshotBuffer.SampledKart k = _sampled[viewSlot];
+                    hm.LapDisplay = HudMath.LapDisplay(k.LapsDone, 3);
+                    hm.Rank = k.Rank > 0 ? k.Rank : 1;
+                    hm.KartCount = _sampledCount;
+                    hm.SpeedMps = k.Speed;
+                }
+                else
+                {
+                    hm.LapDisplay = 1;
+                    hm.Rank = 1;
+                    hm.KartCount = _sampledCount;
+                    hm.SpeedMps = 0f;
+                }
+                hm.ShowTimer = !_raceOver;
+            }
+            else
+            {
+                hm.NetworkWarning = false;
+                hm.WaitingForData = false;
+                hm.StatusText = "";
+                hm.LapDisplay = 1;
+                hm.Rank = 1;
+                hm.KartCount = 0;
+                hm.SpeedMps = 0f;
+                hm.ShowTimer = false;
+            }
+            hm.CountdownText = ComputeCountdownText(now);
+
+            MinimapModel mm = _minimapModel;
+            mm.Track = _track;
+            mm.Visible = _raceActive && _track != null;
+            mm.LocalSlot = _slot;
+            mm.ViewSlot = _spectating ? _spectateSlot : _slot;
+            mm.Spectating = _spectating && _raceActive && !_raceOver;
+            mm.Karts.Clear();
+            for (int i = 0; i < _sampledCount; i++)
+            {
+                SnapshotBuffer.SampledKart k = _sampled[i];
+                if (IsKartHidden(i, k)) continue;
+                mm.Karts.Add(new MinimapKart { Slot = i, X = k.X, Z = k.Z, Yaw = k.Yaw });
+            }
+
+            LobbyModel lm = _lobbyModel;
+            lm.Visible = true;
+            lm.InRoom = _inRoom;
+            lm.LocalPid = _playerId;
+            lm.ShowJoinInputs = !autoJoin && !_inRoom;
+            lm.RoomKey = _joinedKey;
+            lm.RoomState = _roomState;
+            lm.SelectedAnimal = _selectedAnimal;
+            lm.Members.Clear();
+            bool localReady = false;
+            for (int i = 0; i < _roomMembers.Count; i++)
+            {
+                MemberRow m = _roomMembers[i];
+                lm.Members.Add(m);
+                if (m.Id == _playerId) localReady = m.Ready;
+            }
+            lm.LocalReady = _inRoom && localReady;
+            lm.CanToggleReady = _inRoom && (_roomState == "Ready" || _roomState == "Countdown");
+            lm.StatusText = BuildStatusText();
+        }
+
+        private string ComputeCountdownText(double now)
+        {
+            if (_raceEndView != null) return "";
+            if (_countdownStart >= 0)
+            {
+                float rem = _countdownSeconds - (float)(now - _countdownStart);
+                return HudMath.FormatCountdown(rem);
+            }
+            if (_raceActive && !_raceOver && now < _goUntil) return "GO!";
+            return "";
+        }
+
+        private string BuildStatusText()
+        {
+            if (!string.IsNullOrEmpty(_notice)) return _notice;
+            switch (_phase)
+            {
+                case Phase.Connecting: return "正在连接服务器...";
+                case Phase.Reconnecting: return $"连接断开，正在重连（第 {_reconnectAttempts + 1} 次尝试）...";
+                case Phase.Offline: return "未连接";
+                case Phase.Online:
+                    if (!_inRoom)
+                    {
+                        if (_joinPending) return "正在进入房间...";
+                        return autoJoin
+                            ? "已连接，正在进入房间..."
+                            : "已连接，填写昵称与 room key 后点击「进入房间」";
+                    }
+                    return "";
+                default: return "";
+            }
+        }
+
+        private void OnLobbyJoin(string name, string key)
+        {
+            name = (name ?? "").Trim();
+            key = (key ?? "").Trim();
+            if (name.Length == 0 || key.Length == 0)
+            {
+                _notice = "昵称与 room key 不能为空";
+                return;
+            }
+            bool nameChanged = name != playerName;
+            playerName = name;
+            roomKey = key;
+            _wantRoom = true;
+            _notice = "";
+            if (_phase == Phase.Online)
+            {
+                if (nameChanged || _nameForLogin != playerName)
+                {
+                    // 改名：会话名在服务端 login/resume 时写入；若在房间先退房，延迟 0.25s 等 leave 到服务端后再带 token 重连 resume
+                    Log($"[TK] lobby rename {_nameForLogin} -> {playerName}, reconnecting to update session name");
+                    if (_inRoom || _joinPending) SendTcp("{\"type\":\"leave_room\"}");
+                    _inRoom = false;
+                    _joinPending = false;
+                    _retryJoinAt = 0;
+                    _roomState = "";
+                    _joinedKey = "";
+                    _roomMembers.Clear();
+                    _animalSetPending = false;
+                    RebuildSlotNames();
+                    _renameReconnectAt = Now + 0.25;
+                    return;
+                }
+                if (!_inRoom && !_joinPending) SendJoinRoom();
+            }
+            else if (_phase == Phase.Offline)
+            {
+                ConnectAndLogin();
+            }
+            // Connecting/Reconnecting：仅更新 playerName/roomKey/_wantRoom；OnSession 改名检查与 _wantRoom 会自动继续
+        }
+
+        private void OnLobbyAnimalChanged(string animal)
+        {
+            if (Array.IndexOf(LobbyModel.AnimalChoices, animal) < 0)
+            {
+                Log($"[TK] animal ignored invalid value={animal ?? "null"}");
+                return;
+            }
+            if (_inRoom)
+            {
+                if (_phase != Phase.Online || (_roomState != "Ready" && _roomState != "Countdown"))
+                {
+                    Log($"[TK] animal ignored state={_roomState} phase={_phase} value={animal}");
+                    return;
+                }
+                _selectedAnimal = animal;
+                _lobbyModel.SelectedAnimal = animal;
+                _animalSetPending = true;
+                SendTcp("{\"type\":\"set_animal\",\"animal\":\"" + animal + "\"}");
+                Log($"[TK] animal sent value={animal}");
+            }
+            else
+            {
+                _selectedAnimal = animal;
+                _lobbyModel.SelectedAnimal = animal;
+                Log($"[TK] animal selected value={animal} (local)");
+            }
+        }
+
+        private void OnLobbyReady(bool value)
+        {
+            if (!_inRoom || _phase != Phase.Online) return;
+            if (_roomState != "Ready" && _roomState != "Countdown") return;
+            SendReady(value);
+        }
+
+        // ---------------- 断线重连 ----------------
+
+        private void HandleDisconnect(double now)
+        {
+            Log($"[TK] tcp disconnected race={_raceActive} slot={_slot}");
+            _hadDisconnect = true;
+            _udp.Close();
+            _inRoom = false;
+            _joinPending = false;
+            _retryJoinAt = 0;
+            _roomState = "";
+            _joinedKey = "";
+            _roomMembers.Clear();
+            ClearRaceState();
+            ScheduleReconnect();
+        }
+
+        private void ScheduleReconnect()
+        {
+            _phase = Phase.Reconnecting;
+            _reconnectAt = Now + _reconnectDelay;
+            Log($"[TK] reconnect scheduled in {_reconnectDelay:0.0}s");
+            _reconnectDelay = Math.Min(_reconnectDelay * 1.5, 5.0);
         }
 
         // ---------------- 场景：场地与相机 ----------------
@@ -605,14 +1575,34 @@ namespace TickKart.Game
 
         private void UpdateCamera()
         {
-            if (_cam == null || _slot < 0 || _slot >= _racers.Length) return;
-            PlaceholderRacer local = _racers[_slot];
-            if (local == null) return;
-            Transform t = local.transform;
-            Vector3 desired = t.position - t.forward * 11f + Vector3.up * 7f;
+            // 完赛特写（QQ飞车式）：本机跑完 3 圈后忽略输入自然滑行，镜头拉近并缓慢环绕车辆；
+            // 点击观战后 _spectating=true 走普通追尾观战镜头；结算面板弹出时仍保持特写背景。
+            if (_cam != null && _raceActive && !_spectating && _selfFinished && _slot >= 0 && _slot < _racers.Length)
+            {
+                KartView own = _racers[_slot];
+                if (own != null && own.gameObject.activeSelf)
+                {
+                    Transform ft = own.transform;
+                    double elapsed = Now - _finishCamStart;
+                    float ang = 35f + (float)elapsed * 16f;
+                    Vector3 center = ft.position + Vector3.up * 0.9f;
+                    Vector3 closeDesired = center + Quaternion.AngleAxis(ang, Vector3.up) * (ft.forward * 4.8f) + Vector3.up * 1.1f;
+                    float closeK = 1f - Mathf.Exp(-3.5f * Time.deltaTime);
+                    _cam.transform.position = Vector3.Lerp(_cam.transform.position, closeDesired, closeK);
+                    Quaternion closeRot = Quaternion.LookRotation(center - _cam.transform.position, Vector3.up);
+                    _cam.transform.rotation = Quaternion.Slerp(_cam.transform.rotation, closeRot, 1f - Mathf.Exp(-6f * Time.deltaTime));
+                    return;
+                }
+            }
+            int viewSlot = _spectating ? _spectateSlot : _slot;
+            if (_cam == null || viewSlot < 0 || viewSlot >= _racers.Length) return;
+            KartView target = _racers[viewSlot];
+            if (target == null || !target.gameObject.activeSelf) return;
+            Transform t = target.transform;
+            Vector3 desired = t.position - t.forward * 10f + Vector3.up * 4.6f;
             float k = 1f - Mathf.Exp(-6f * Time.deltaTime);
             _cam.transform.position = Vector3.Lerp(_cam.transform.position, desired, k);
-            Vector3 look = t.position + Vector3.up * 1.2f + t.forward * 3f;
+            Vector3 look = t.position + Vector3.up * 1.1f + t.forward * 3f;
             Quaternion rot = Quaternion.LookRotation(look - _cam.transform.position, Vector3.up);
             _cam.transform.rotation = Quaternion.Slerp(_cam.transform.rotation, rot, 1f - Mathf.Exp(-8f * Time.deltaTime));
         }
@@ -633,9 +1623,16 @@ namespace TickKart.Game
             }
             var sb = new StringBuilder();
             sb.Append($"[TK] t={now - _raceStartAt:0.0}s slot={_slot} karts={_lastKartCount} snaps={snaps} rate={_snapRate:0.0}/s rtt={_udp.LastRttMs:0}ms buf={_buf.Count} extrap={_extrapFrames} warn={_warnFrames}");
-            if (_slot >= 0 && _slot < _racers.Length && _racers[_slot] != null)
+            int hiddenCount = 0;
+            for (int i = 0; i < _sampledCount; i++)
             {
-                Vector3 lp = _racers[_slot].transform.position;
+                if (IsKartHidden(i, _sampled[i])) hiddenCount++;
+            }
+            sb.Append($" hidden={hiddenCount}");
+            int viewSlot = _spectating ? _spectateSlot : _slot;
+            if (viewSlot >= 0 && viewSlot < _racers.Length && _racers[viewSlot] != null)
+            {
+                Vector3 lp = _racers[viewSlot].transform.position;
                 sb.Append($" pos=({lp.x:0.0},{lp.z:0.0})");
             }
             sb.Append($" maxStep={_maxStep:0.00}m maxYaw={_maxYawStepDeg:0.0} simDrop={_sim.Dropped} simQ={_sim.QueuedCount}");

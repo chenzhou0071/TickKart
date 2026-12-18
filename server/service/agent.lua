@@ -146,6 +146,16 @@ local function handle_client_msg(msg)
 		else
 			push({ type = "error", code = "NOT_IN_ROOM" })
 		end
+	elseif t == "finish_action" then
+		-- 完赛选择（全 3 圈后）：spectate=转观战（等待本局结束）
+		if room then
+			local ret = skynet.call(room, "lua", "finish_action", skynet.self(), msg.action)
+			if not ret.ok then
+				push({ type = "error", code = ret.code })
+			end
+		else
+			push({ type = "error", code = "NOT_IN_ROOM" })
+		end
 	elseif t == "pong" then
 		last_pong = skynet.now()
 	elseif t == "ping" then

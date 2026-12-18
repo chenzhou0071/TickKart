@@ -6,20 +6,21 @@
 
 static_assert(sizeof(KartState) == 50, "KartState must be packed 50B");
 static_assert(sizeof(KartInput) == 13, "KartInput must be packed 13B");
-static_assert(sizeof(Tuning) == 88, "Tuning must be 22 x f32 = 88B");
+static_assert(sizeof(Tuning) == 92, "Tuning must be 23 x f32 = 92B");
 
 namespace {
 
 constexpr uint8_t DRIFT_NORMAL = 0;
 constexpr uint8_t DRIFT_CHARGING = 1;
 constexpr uint8_t DRIFT_BOOST = 2;
+constexpr uint8_t FLAG_HIDDEN = 8u;  // bit3：完赛隐藏（不参与车车碰撞）
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 bool tuning_valid(const Tuning* t) {
-    float f[22];
+    float f[23];
     std::memcpy(f, t, sizeof(f));
-    for (int i = 0; i < 22; ++i) {
+    for (int i = 0; i < 23; ++i) {
         if (!std::isfinite(f[i])) return false;
         if (i == 11) {  // DRIFT_MIN_STEER 唯一允许为 0
             if (!(f[i] >= 0.f)) return false;
@@ -78,7 +79,12 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
 
     // 2) 纵向输入分支
     const bool boosting = (k.drift_state == DRIFT_BOOST);
-    const float vmax = boosting ? (t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR) : t.MAX_SPEED;
+    float vmax = boosting ? (t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR) : t.MAX_SPEED;
+    // 仅普通态转弯降极速上限：按 |steer| 从 MAX_SPEED 线性降到 MAX_SPEED*TURN_SPEED_FACTOR；
+    // 漂移蓄力（DRIFT_CHARGING）与 Boost 不减上限。
+    if (k.drift_state == DRIFT_NORMAL) {
+        vmax *= 1.f - (1.f - t.TURN_SPEED_FACTOR) * std::fabs(steer);
+    }
     if (brake > 0.f) {
         if (k.speed > 0.f) {
             k.speed = std::fmax(0.f, k.speed - brake * t.BRAKE * dt);
@@ -178,10 +184,13 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
         step_one(karts[i], inputs[i], track_blob, track_len, half_width, *tuning, dt);
     }
 
-    // 5) 车车碰撞：i<j 按槽位升序两两配对，每对一次
+    // 5) 车车碰撞：i<j 按槽位升序两两配对，每对一次；
+    //    flags bit3（完赛隐藏）的车不参与碰撞，套圈时不会挡住仍在比赛的其他车
     const float min_d = 2.f * tuning->CAR_RADIUS;
     for (int i = 0; i < count; ++i) {
+        if (karts[i].flags & FLAG_HIDDEN) continue;
         for (int j = i + 1; j < count; ++j) {
+            if (karts[j].flags & FLAG_HIDDEN) continue;
             float dx = karts[j].x - karts[i].x;
             float dz = karts[j].z - karts[i].z;
             float d2 = dx * dx + dz * dz;
@@ -219,7 +228,7 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
     // 7) flags / 固定字段
     for (int i = 0; i < count; ++i) {
         KartState& k = karts[i];
-        uint8_t flags = 0;
+        uint8_t flags = k.flags & FLAG_HIDDEN;  // 保留隐藏位（由规则层写入，sim 不清除）
         if (inputs[i].buttons & 1u) flags |= 1u;
         if (k.drift_state == DRIFT_BOOST) flags |= 2u;
         if (k.speed < 0.f) flags |= 4u;

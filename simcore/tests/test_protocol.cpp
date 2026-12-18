@@ -106,7 +106,7 @@ TEST(Protocol, SnapshotGolden) {
     ASSERT_FALSE(json.empty());
     ASSERT_EQ(50, (int)sizeof(KartState));     // 模拟态 50B，不上线
     ASSERT_EQ(13, (int)sizeof(KartInput));
-    ASSERT_EQ(88, (int)sizeof(Tuning));        // 22 × f32
+    ASSERT_EQ(92, (int)sizeof(Tuning));        // 23 × f32
     ASSERT_EQ(29, (int)sizeof(SnapshotKart));  // v2 快照单车线宽
     ASSERT_EQ(2, TC_VERSION);
 

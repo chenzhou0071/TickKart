@@ -48,6 +48,7 @@ struct Args {
     int kcp_test = 0;      // >0：KCP 事件回环测试条数（跳过房间流程）
     double loss = 0.0;     // 出/入双向 UDP 丢包率模拟（0..1）
     int delay_ms = 0;      // 出/入双向 UDP 延迟模拟（ms）
+    std::string finish_action = "spectate";  // 自己完赛后自动发送的选择：spectate|none
 };
 
 Args parse_args(int argc, char** argv) {
@@ -74,6 +75,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--kcp-test") a.kcp_test = std::atoi(next("--kcp-test"));
         else if (k == "--loss") a.loss = std::atof(next("--loss"));
         else if (k == "--delay") a.delay_ms = std::atoi(next("--delay"));
+        else if (k == "--finish-action") a.finish_action = next("--finish-action");
         else {
             std::fprintf(stderr, "unknown arg: %s\n", k.c_str());
             std::exit(2);
@@ -196,6 +198,10 @@ struct RaceEvents {
     long long my_laps = -1;
     long long my_time_ms = -1;
     bool my_finished = false;
+    bool self_finished = false;      // 收到自己的 finish 事件
+    bool finish_action_sent = false; // 已发送 finish_action
+    long long finish_rank = -1;
+    long long finish_time_ms = -1;
 };
 
 bool parse_result_for(const std::string& body, int pid, RaceEvents& ev) {
@@ -236,6 +242,14 @@ bool tcp_poll(TcpConn& t, long long* pings_rx, RaceEvents* ev, int player_id) {
                 ++ev->lap_events;
             } else if (body_has_type(body, "finish")) {
                 ++ev->finish_events;
+                if (json_int(body, "id", -1) == player_id) {
+                    ev->self_finished = true;
+                    ev->finish_rank = json_int(body, "rank", -1);
+                    ev->finish_time_ms = json_int(body, "time_ms", -1);
+                    std::printf("BOT_FINISH id=%d rank=%lld time_ms=%lld\n", player_id, ev->finish_rank,
+                                ev->finish_time_ms);
+                    std::fflush(stdout);
+                }
             } else if (body_has_type(body, "rank_change")) {
                 ++ev->rank_changes;
             } else if (body_has_type(body, "race_end")) {
@@ -369,6 +383,10 @@ struct Pursuit {
 
 int main(int argc, char** argv) {
     Args a = parse_args(argc, argv);
+    if (a.finish_action != "spectate" && a.finish_action != "none") {
+        std::fprintf(stderr, "unknown finish-action: %s\n", a.finish_action.c_str());
+        return 2;
+    }
     if (!net_init()) {
         std::fprintf(stderr, "net_init failed\n");
         return 1;
@@ -621,6 +639,16 @@ int main(int argc, char** argv) {
 
         // 控制面心跳与比赛事件
         if (!tcp_dead && !tcp_poll(tcp, &pings_rx, &ev, player_id)) tcp_dead = true;
+        // 自己完赛：按 --finish-action 发送完赛选择（spectate=观战，none=不选）
+        if (ev.self_finished && !ev.finish_action_sent && a.finish_action != "none") {
+            ev.finish_action_sent = true;
+            if (tcp_send_json(tcp, "{\"type\":\"finish_action\",\"action\":\"" + a.finish_action + "\"}")) {
+                std::printf("BOT_FINISH_ACTION action=%s\n", a.finish_action.c_str());
+            } else {
+                std::printf("BOT_FINISH_ACTION_FAIL action=%s\n", a.finish_action.c_str());
+            }
+            std::fflush(stdout);
+        }
         if (ev.race_end) break;
 
         // 每秒打印一次己方车位姿/圈数/名次

@@ -46,8 +46,8 @@ namespace TickKart.Game
                 if (kb.zKey.isPressed) buttons |= 2;
             }
             Steer = QuantizeSteer(steer);
-            Throttle = (byte)Mathf.Clamp(Mathf.RoundToInt(throttle * 255f), 0, 255);
-            Brake = (byte)Mathf.Clamp(Mathf.RoundToInt(brake * 255f), 0, 255);
+            Throttle = QuantizeByte(throttle);
+            Brake = QuantizeByte(brake);
             Buttons = buttons;
         }
 
@@ -55,6 +55,24 @@ namespace TickKart.Game
         {
             int q = Mathf.RoundToInt(Mathf.Clamp(v, -1f, 1f) * 127f);
             return (sbyte)Mathf.Clamp(q, -127, 127);
+        }
+
+        /// <summary>归一化 [0,1] 量化为 u8（×255，越界截断）；与键盘轮询同一公式。</summary>
+        public static byte QuantizeByte(float v)
+        {
+            return (byte)Mathf.Clamp(Mathf.RoundToInt(Mathf.Clamp01(v) * 255f), 0, 255);
+        }
+
+        /// <summary>
+        /// S2 直接写入归一化操控量（自动驾驶纯追踪 / 观战与完赛后置零 / 开局重置）：
+        /// steer ∈ [-1,1] → i8（×127）；throttle/brake ∈ [0,1] → u8（×255）；buttons 原样写入。
+        /// </summary>
+        public void SetDrive(float steer, float throttle, float brake, byte buttons = 0)
+        {
+            Steer = QuantizeSteer(steer);
+            Throttle = QuantizeByte(throttle);
+            Brake = QuantizeByte(brake);
+            Buttons = buttons;
         }
 
         public void Reset()

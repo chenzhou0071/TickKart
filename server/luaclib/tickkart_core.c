@@ -10,7 +10,7 @@
 
 /* core.sim_step(state_blob, input_blob, n, track_blob, tuning_blob, dt) -> state_blob
  * state_blob 为 n×50B（pack(1) KartState），input_blob 为 n×13B（KartInput），
- * track_blob 为 TKT1（TrackHeader 24B + TrackPoint×N 12B），tuning_blob 为 22×f32=88B。 */
+ * track_blob 为 TKT1（TrackHeader 24B + TrackPoint×N 12B），tuning_blob 为 23×f32=92B。 */
 static int l_sim_step(lua_State* L) {
     size_t slen, ilen, tlen, ulen;
     const char* s = luaL_checklstring(L, 1, &slen);

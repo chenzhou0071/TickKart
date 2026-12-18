@@ -7,24 +7,24 @@ skynet.start(function()
 
     assert(core.STATE_SIZE == 50, "STATE_SIZE")
     assert(core.INPUT_SIZE == 13, "INPUT_SIZE")
-    assert(core.TUNING_SIZE == 88, "TUNING_SIZE")
+    assert(core.TUNING_SIZE == 92, "TUNING_SIZE")
     assert(core.TRACK_HEADER_SIZE == 24, "TRACK_HEADER_SIZE")
     assert(core.TRACK_POINT_SIZE == 12, "TRACK_POINT_SIZE")
 
-    -- Tuning 表必须覆盖 sim.h 的全部 22 个字段且顺序固定
+    -- Tuning 表必须覆盖 sim.h 的全部 23 个字段且顺序固定
     local fields = {
         "MAX_SPEED", "ACCEL", "BRAKE", "DRAG", "REVERSE_MAX_SPEED", "REVERSE_ACCEL",
         "OVERSPEED_DECEL", "TURN_RATE", "GRIP_MIN", "DRIFT_CHARGE_TIME", "DRIFT_MIN_SPEED",
         "DRIFT_MIN_STEER", "DRIFT_DECEL_START", "DRIFT_DECEL_END", "DRIFT_TURN_GAIN",
         "BOOST_TIME", "BOOST_MAX_SPEED_FACTOR", "BOOST_ACCEL", "WALL_LOSS", "WALL_COOLDOWN",
-        "CAR_RADIUS", "CAR_LOSS",
+        "CAR_RADIUS", "CAR_LOSS", "TURN_SPEED_FACTOR",
     }
     local args = {}
     for i, k in ipairs(fields) do
         assert(type(tuning[k]) == "number", "tuning missing " .. k)
         args[i] = tuning[k]
     end
-    -- Lua 5.4 string.pack 不支持重复计数（22f），动态拼格式串
+    -- Lua 5.4 string.pack 不支持重复计数（23f），动态拼格式串
     local tun = string.pack("<" .. string.rep("f", #args), table.unpack(args))
     assert(#tun == core.TUNING_SIZE, "tuning pack size")
 

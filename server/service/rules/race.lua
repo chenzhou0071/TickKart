@@ -11,7 +11,7 @@ M.TUNING_FIELDS = {
 	"OVERSPEED_DECEL", "TURN_RATE", "GRIP_MIN", "DRIFT_CHARGE_TIME", "DRIFT_MIN_SPEED",
 	"DRIFT_MIN_STEER", "DRIFT_DECEL_START", "DRIFT_DECEL_END", "DRIFT_TURN_GAIN",
 	"BOOST_TIME", "BOOST_MAX_SPEED_FACTOR", "BOOST_ACCEL", "WALL_LOSS", "WALL_COOLDOWN",
-	"CAR_RADIUS", "CAR_LOSS",
+	"CAR_RADIUS", "CAR_LOSS", "TURN_SPEED_FACTOR",
 }
 
 local function is_finite(v)
@@ -43,7 +43,7 @@ function M.validate_tuning(t)
 	return true
 end
 
--- 88B：22 个 f32 按 TUNING_FIELDS 顺序打包（调用方保证已通过 validate_tuning）。
+-- 92B：23 个 f32 按 TUNING_FIELDS 顺序打包（调用方保证已通过 validate_tuning）。
 -- Lua 5.4 string.pack 不支持重复计数（<22f 会报 invalid format option），故动态生成格式串。
 function M.pack_tuning(t)
 	local args = {}
@@ -125,13 +125,14 @@ function M.pack_snapshot_karts(karts, n)
 end
 
 -- 圈事件：laps_done 相对上一 tick 增加时发 {type="lap", id=pid, laps_done, lap_ms}，
--- 并同步更新 prev_laps / last_lap_ms（重复调用不重复发事件）。
-function M.lap_events(karts, n, race_slots, prev_laps, last_lap_ms, now_ms)
+-- 并同步更新 prev_laps / last_lap_ms（重复调用不重复发事件）；
+-- finished[i] 为 true 的槽位（完赛后继续跑）不再发圈事件，但 prev_laps 仍同步更新。
+function M.lap_events(karts, n, race_slots, prev_laps, last_lap_ms, now_ms, finished)
 	local events = {}
 	for i = 1, n do
 		local cur = karts[i].laps_done or 0
 		local prev = prev_laps[i] or 0
-		if cur > prev then
+		if cur > prev and not (finished and finished[i]) then
 			local last = last_lap_ms[i] or 0
 			events[#events + 1] = {
 				type = "lap", id = race_slots[i].pid, laps_done = cur, lap_ms = now_ms - last,
@@ -233,6 +234,7 @@ function M.all_finished(n, finished_order, abandoned)
 end
 
 -- 结果表：全部参赛槽位（含离场/超时未完赛）；按最终 rank 升序；未完赛 time_ms=0、finished=false。
+-- laps 封顶 TOTAL_LAPS（完赛后继续跑过线不会出现 4、5 圈）。
 function M.build_results(race_slots, karts, finished_order, finish_time_ms, n)
 	local done = {}
 	for _, i in ipairs(finished_order) do done[i] = true end
@@ -241,9 +243,13 @@ function M.build_results(race_slots, karts, finished_order, finish_time_ms, n)
 		local slot = race_slots[i] or {}
 		local k = karts[i] or {}
 		local is_fin = done[i] == true
+		local laps = k.laps_done or 0
+		if laps > cfg.TOTAL_LAPS then
+			laps = cfg.TOTAL_LAPS
+		end
 		results[#results + 1] = {
 			id = slot.pid, name = slot.name or "", rank = k.rank or i,
-			laps = k.laps_done or 0,
+			laps = laps,
 			time_ms = is_fin and (finish_time_ms[i] or 0) or 0,
 			finished = is_fin,
 		}

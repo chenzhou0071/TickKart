@@ -44,6 +44,7 @@ local abandoned = {} -- i -> true：离线/离场/被踢（不计入全员完赛
 local finished = {} -- i -> true
 local finished_order = {} -- 完赛下标顺序（固化名次）
 local finish_time_ms = {} -- i -> ms
+local post_finish = {} -- i -> "spectate"：完赛后选择（nil=弹窗等待自然滑行；spectate=隐藏建模并观战未完赛者）
 local prev_laps = {} -- i -> 上一 tick 圈数
 local last_lap_ms = {} -- i -> 最近一次过线时刻（ms）
 local last_now_ms = 0 -- 最近 tick 的比赛时间（ms）
@@ -98,6 +99,7 @@ end
 local function clear_race_data()
 	karts, slot_input, slot_of, spectator = {}, {}, {}, {}
 	race_slots, abandoned, finished, finished_order, finish_time_ms = {}, {}, {}, {}, {}
+	post_finish = {}
 	prev_laps, last_lap_ms = {}, {}
 	tick_count, tick_idx, last_now_ms = 0, 1, 0
 end
@@ -145,6 +147,9 @@ local function on_inputs(pid, body)
 	local m = index[pid]
 	if not m or m.offline or spectator[pid] or abandoned[s] then
 		return -- 暂离/观战/已离场：输入忽略（车位静止）
+	end
+	if finished[s] then
+		return -- 完赛：输入忽略（tick 内自然滑行/观战隐藏）
 	end
 	local count = body:byte(1)
 	if not count or count == 0 or #body < 1 + count * 8 then
@@ -232,6 +237,20 @@ local function finish_race(reason, race_time_ms)
 	end)
 end
 
+-- 完赛未选择/观战时的零输入：不刹车不转向，靠 sim 内置 DRAG 阻力自然滑行减速
+local function coast_input()
+	return { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 }
+end
+
+-- 全员完赛后 race_time_ms 取最后完赛者用时
+local function last_finish_time_ms()
+	local last = finished_order[#finished_order]
+	if last and finish_time_ms[last] then
+		return finish_time_ms[last]
+	end
+	return last_now_ms
+end
+
 tick = function()
 	if state ~= "Racing" then
 		return
@@ -243,7 +262,16 @@ tick = function()
 		old_rank[i] = karts[i].rank or i
 		karts[i].last_input_tick = slot_input[i].tick
 	end
-	local st = core.sim_step(race.pack_karts(karts, n), race.pack_inputs(slot_input, n), n,
+	-- 已完赛：零输入自然滑行（完赛即置隐藏位：他人看不到也撞不到；本人滑行期间仍可见自身，点击观战后再隐藏）
+	local eff_inputs = {}
+	for i = 1, n do
+		if finished[i] then
+			eff_inputs[i] = coast_input()
+		else
+			eff_inputs[i] = slot_input[i]
+		end
+	end
+	local st = core.sim_step(race.pack_karts(karts, n), race.pack_inputs(eff_inputs, n), n,
 		track_blob, tuning_blob, cfg.TICK_DT)
 	local unpacked = race.unpack_karts(st, n)
 	for i = 1, n do
@@ -254,8 +282,8 @@ tick = function()
 	local ms = math.floor(tick_count * cfg.TICK_DT * 1000 + 0.5)
 	last_now_ms = ms
 
-	-- 圈事件
-	local lap_events = race.lap_events(karts, n, race_slots, prev_laps, last_lap_ms, ms)
+	-- 圈事件（已完赛不再发圈事件）
+	local lap_events = race.lap_events(karts, n, race_slots, prev_laps, last_lap_ms, ms, finished)
 	for _, ev in ipairs(lap_events) do
 		broadcast(ev)
 		skynet.error("ROOM_EVENT lap", ev.id, ev.laps_done, ev.lap_ms)
@@ -265,6 +293,12 @@ tick = function()
 	for _, ev in ipairs(finish_events) do
 		broadcast(ev)
 		skynet.error("ROOM_EVENT finish", ev.id, ev.rank, ev.time_ms)
+	end
+	-- 完赛即退出他人视野与车车碰撞：flags bit3；本人滑行特写期间仍可见自身，点击观战后自身也隐藏
+	for i = 1, n do
+		if finished[i] then
+			karts[i].flags = (karts[i].flags or 0) | 8
+		end
 	end
 	-- 稳定名次 + 名次变化事件
 	race.rank_karts(karts, n, finished_order)
@@ -278,12 +312,17 @@ tick = function()
 		skynet.error("ROOM_EVENT rank_change", table.concat(txt, ","))
 	end
 
-	-- 先广播本 tick 快照，再判断是否结束
+	-- 先广播本 tick 快照，再判断是否结束：
+	-- 还有未完成者时保持 tick/快照：已完赛者自然滑行并置隐藏位（他人看不到/撞不到，本人滑行期间仍可见自身），点击观战后自身也隐藏并观战未完赛者；
+	-- 最后一名活跃玩家完赛（或无活跃车）立即结算，race_time_ms 取最后完赛者用时；超时同理。
 	send_snapshot()
 
-	local timed_out = ms >= cfg.RACE_TIMEOUT_S * 1000
-	if timed_out or race.all_finished(n, finished_order, abandoned) then
-		finish_race(timed_out and "timeout" or "all_finished", ms)
+	if race.all_finished(n, finished_order, abandoned) then
+		finish_race("all_finished", last_finish_time_ms())
+		return
+	end
+	if ms >= cfg.RACE_TIMEOUT_S * 1000 then
+		finish_race("timeout", ms)
 		return
 	end
 	next_tick()
@@ -394,9 +433,7 @@ local function on_offline(pid)
 		end
 	end
 	broadcast_room_state()
-	if state == "Racing" and race.all_finished(#karts, finished_order, abandoned) then
-		finish_race("all_finished", last_now_ms)
-	end
+	-- 赛中暂离后是否结束由 tick 统一判定（其余玩家完赛/离场后全员完赛即结算）
 end
 
 local function on_online(pid)
@@ -468,12 +505,48 @@ local function on_leave(pid)
 	if state == "Countdown" then
 		cancel_countdown()
 	end
-	if state == "Racing" and race.all_finished(#karts, finished_order, abandoned) then
-		finish_race("all_finished", last_now_ms)
-		return
-	end
+	-- 赛中离场后是否结束由 tick 统一判定（全员完赛/无活跃车即结算）
 	broadcast_room_state()
 	maybe_start()
+end
+
+-- 完赛选择（全 3 圈后）：仅支持 spectate=隐藏自身建模并观战未完赛者。
+-- 仅 Racing 且已完赛槽位可调用；同一选择重复下发幂等。
+local function on_finish_action(pid, action)
+	local m = index[pid]
+	if not m then
+		return { ok = false, code = "NOT_IN_ROOM" }
+	end
+	if state ~= "Racing" then
+		return { ok = false, code = "NOT_RACING" }
+	end
+	local s = slot_of[pid]
+	if not s then
+		return { ok = false, code = "NOT_IN_ROOM" }
+	end
+	if not finished[s] then
+		return { ok = false, code = "NOT_FINISHED" }
+	end
+	if action ~= "spectate" then
+		return { ok = false, code = "BAD_ACTION" }
+	end
+	if post_finish[s] ~= action then
+		post_finish[s] = action
+		spectator[pid] = true
+		-- 完赛时已置隐藏位（flags bit3）；点击观战后确保保留并清零速度停在原地，本人建模随之隐藏
+		karts[s].flags = (karts[s].flags or 0) | 8
+		karts[s].speed = 0
+		skynet.send(pid, "lua", "push", {
+			type = "race_start",
+			track = RACE_TRACK,
+			slot = s - 1,
+			spectator = true,
+			timeout_s = cfg.RACE_TIMEOUT_S,
+		})
+		skynet.error("ROOM_SPECTATE", key, pid)
+		skynet.error("ROOM_FINISH_ACTION", key, pid, action)
+	end
+	return { ok = true, action = action }
 end
 
 skynet.start(function()
@@ -497,6 +570,9 @@ skynet.start(function()
 		elseif cmd == "ready" then
 			local pid, value = ...
 			on_ready(pid, value)
+		elseif cmd == "finish_action" then
+			local pid, action = ...
+			skynet.ret(skynet.pack(on_finish_action(pid, action)))
 		elseif cmd == "leave" then
 			local pid = ...
 			on_leave(pid)
