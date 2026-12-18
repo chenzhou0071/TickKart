@@ -20,8 +20,8 @@ return {
     DRIFT_CHARGE_TIME = 1.2,      -- s 漂移满蓄时间
     DRIFT_MIN_SPEED = 5.0,        -- m/s 可进入漂移的最低速度
     DRIFT_MIN_STEER = 0.2,        -- 可进入漂移的最小转向输入（唯一允许 0 的字段）
-    DRIFT_DECEL_START = 4.0,      -- m/s^2 起漂减速度
-    DRIFT_DECEL_END = 15.0,       -- m/s^2 满蓄减速度
+    DRIFT_DECEL_START = 10.0,     -- m/s^2 起漂减速度（全油门净减速仅 0.5 m/s²，随蓄力线性增强）
+    DRIFT_DECEL_END = 20.0,       -- m/s^2 满蓄减速度（全油门净减速 9.5 m/s²，蓄满 1.2s 从 30 掉到约 24 m/s）
     DRIFT_TURN_GAIN = 1.35,       -- 漂移转向倍率
     BOOST_TIME = 1.5,             -- s Boost 持续时间
     BOOST_MAX_SPEED_FACTOR = 1.3, -- Boost 极速倍率

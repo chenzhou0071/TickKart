@@ -510,7 +510,7 @@ local function on_leave(pid)
 	maybe_start()
 end
 
--- 完赛选择（全 3 圈后）：仅支持 spectate=隐藏自身建模并观战未完赛者。
+-- 完赛选择（全 2 圈后）：仅支持 spectate=隐藏自身建模并观战未完赛者。
 -- 仅 Racing 且已完赛槽位可调用；同一选择重复下发幂等。
 local function on_finish_action(pid, action)
 	local m = index[pid]

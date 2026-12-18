@@ -46,9 +46,11 @@ def check(path):
         for j in range(i + 1, 4):
             d = math.hypot(spawns[i]["x"] - spawns[j]["x"], spawns[i]["z"] - spawns[j]["z"])
             assert d > 2.4, f"spawns {i},{j} overlap: d={d:.3f}"
-    xs = sorted(sp["x"] for sp in spawns)
+    # 4 个发车格单排等距：按到 spawns[0] 的距离排序后相邻间距 = road_width/4（与赛道朝向无关）
+    order = sorted(spawns, key=lambda sp: (sp["x"] - spawns[0]["x"]) ** 2 + (sp["z"] - spawns[0]["z"]) ** 2)
     for i in range(3):
-        assert abs((xs[i + 1] - xs[i]) - road_width / 4) < 1e-3, f"spawns not evenly spaced: {xs}"
+        d = math.hypot(order[i + 1]["x"] - order[i]["x"], order[i + 1]["z"] - order[i]["z"])
+        assert abs(d - road_width / 4) < 1e-3, f"spawns not evenly spaced: {d}"
     assert doc.get("item_boxes") == [] and isinstance(doc.get("visual"), dict)
     print(f"TRACK_OK points={n} length={length:.3f} closure={closure:.5f}")
 

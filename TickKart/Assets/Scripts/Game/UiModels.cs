@@ -39,7 +39,7 @@ namespace TickKart.Game
         public bool NetworkWarning;
         public string StatusText = "";
         public int LapDisplay = 1;    // 1..TotalLaps
-        public int TotalLaps = 3;
+        public int TotalLaps = 2;
         public int Rank = 1;
         public int KartCount;
         public float SpeedMps;
@@ -51,7 +51,7 @@ namespace TickKart.Game
         public bool Spectating;
         public string SpectateName = "";
         public long LocalPid = -1;
-        public bool FinishPopupVisible; // 本机跑完全 3 圈等待选择（观战）
+        public bool FinishPopupVisible; // 本机跑完全 2 圈等待选择（观战）
         public int FinishRank;
         public int FinishTimeMs;
     }

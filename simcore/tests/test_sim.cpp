@@ -57,8 +57,8 @@ Tuning MakeTuning() {
     t.DRIFT_CHARGE_TIME = 1.2f;
     t.DRIFT_MIN_SPEED = 5.f;
     t.DRIFT_MIN_STEER = 0.2f;
-    t.DRIFT_DECEL_START = 4.f;
-    t.DRIFT_DECEL_END = 15.f;
+    t.DRIFT_DECEL_START = 10.f;
+    t.DRIFT_DECEL_END = 20.f;
     t.DRIFT_TURN_GAIN = 1.35f;
     t.BOOST_TIME = 1.5f;
     t.BOOST_MAX_SPEED_FACTOR = 1.3f;
@@ -212,18 +212,20 @@ TEST(Vehicle, TurnSpeedCapOnlyReducesInNormalState) {
         s.Step(30);
         EXPECT_NEAR(s.k.speed, 30.f, 0.01f);
     }
-    // 漂移蓄力态不降上限：满打 + 漂移键速度维持 ~30（若被 22 封顶会明显掉速）
+    // 漂移蓄力态不降上限：满打 + 漂移键不触发 22 封顶（手刹减速置近 0 隔离，仅验证 vmax）
     {
         Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+        s.tuning.DRIFT_DECEL_START = 0.01f;
+        s.tuning.DRIFT_DECEL_END = 0.01f;
         s.in.throttle = 1.f;
         s.in.steer = 1.f;
         s.in.buttons = 1;
         s.Step();
         EXPECT_EQ((int)s.k.drift_state, 1);
-        EXPECT_NEAR(s.k.speed, 30.f - 4.f / 30.f, 0.01f);
+        EXPECT_NEAR(s.k.speed, 30.f - 0.01f / 30.f, 0.005f);
         s.Step(10);
         EXPECT_EQ((int)s.k.drift_state, 1);
-        EXPECT_GT(s.k.speed, 29.0f);
+        EXPECT_GT(s.k.speed, 29.5f);
         EXPECT_LE(s.k.speed, 30.01f);
     }
     // Boost 态不降上限：蓄满松手后保持满打，仍能到 39
@@ -282,34 +284,37 @@ TEST(Vehicle, DriftCharge36TicksAndDecelRamp) {
     s.in.throttle = 1.f;
     s.in.steer = 0.3f;
     s.in.buttons = 1;
-    // 第 1 tick 进入：drift_t=0，手刹 4 m/s² → 30 - 4/30 ≈ 29.867
+    // 第 1 tick 进入：drift_t=0，手刹 10 m/s² → 30 - 10/30 ≈ 29.667
     s.Step();
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);
-    EXPECT_NEAR(s.k.speed, 30.f - 4.f / 30.f, 0.01f);
-    // 再 35 tick：drift_t=35/30 未满，前约 1.2s 速度基本维持高位
+    EXPECT_NEAR(s.k.speed, 30.f - 10.f / 30.f, 0.01f);
+    // 再 35 tick：drift_t=35/30 未满；手刹 10→~19.7 m/s² 线性递增，全油门持续掉速
     s.Step(35);
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 35.f / 30.f, 1e-3f);
-    EXPECT_GT(s.k.speed, 28.0f);
-    EXPECT_LE(s.k.speed, 30.01f);
-    // 第 37 tick：累计 36 次 → 1.2s 满蓄（容差判定），约 28.8
+    EXPECT_NEAR(s.k.speed, 24.42f, 0.05f);
+    EXPECT_LT(s.k.speed, 25.f);
+    // 第 37 tick：累计 36 次 → 1.2s 满蓄（容差判定），约 24.10
     s.Step();
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
-    EXPECT_NEAR(s.k.speed, 28.8f, 0.35f);
-    // 满蓄后继续按住：手刹 15 m/s² 保持，掉速加剧（1.5s≈27.4，2s≈25.2，3s≈20.7，4s≈16.2）
+    EXPECT_NEAR(s.k.speed, 24.1f, 0.06f);
+    // 满蓄后继续全油门按住：手刹 20 m/s²（净减速 20-10.5=9.5）→ 0.3s 后约 21.25，0.5s 后约 16.5
     s.Step(9);
     EXPECT_EQ((int)s.k.drift_state, 1);
-    EXPECT_NEAR(s.k.speed, 27.4f, 0.4f);
+    EXPECT_NEAR(s.k.speed, 21.25f, 0.1f);
     s.Step(15);
-    EXPECT_NEAR(s.k.speed, 25.2f, 0.5f);
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_NEAR(s.k.speed, 16.5f, 0.1f);
+    // 再 1s 约 7.0，再 1s 拖停；仍保持蓄力态直到松手
     s.Step(30);
-    EXPECT_NEAR(s.k.speed, 20.7f, 0.6f);
+    EXPECT_NEAR(s.k.speed, 7.f, 0.1f);
     s.Step(30);
-    EXPECT_NEAR(s.k.speed, 16.2f, 0.7f);
-    EXPECT_LT(s.k.speed, 17.5f);
-    // 满蓄一直按住约 7.6s 被拖停（当前已 4.03s，再 180 tick）；仍保持蓄力态直到松手
-    s.Step(180);
+    EXPECT_FLOAT_EQ(s.k.speed, 0.f);
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
+    // 满蓄一直按住：保持 0 速蓄力态
+    s.Step(30);
     EXPECT_FLOAT_EQ(s.k.speed, 0.f);
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
@@ -344,7 +349,7 @@ TEST(Vehicle, DriftFullyChargedReleaseBoosts) {
     s.Step(37);  // 进入 + 36 tick 蓄满
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
-    float charged = s.k.speed;  // ≈28.78
+    float charged = s.k.speed;  // ≈24.1
     // 松手立即 Boost：进入当 tick 不扣 boost_t，当 tick 即享受 Boost 推力 +0.85
     s.in.buttons = 0;
     s.in.steer = 0.f;

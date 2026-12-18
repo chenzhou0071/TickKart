@@ -5,10 +5,10 @@ namespace TickKart.Game
 {
     /// <summary>
     /// S2 HUD（IMGUI，S6 再定稿）：
-    /// 左上「圈数 1/3」「名次 r/n」；中央倒计时 3/2/1/GO!；右上剩余时间 mm:ss（≤10s 标红，仅 Racing）；
+    /// 左上「圈数 1/2」「名次 r/n」；中央倒计时 3/2/1/GO!；右上剩余时间 mm:ss（≤10s 标红，仅 Racing）；
     /// 右下 200×200 圆形速度表（0..150 km/h，270° 扫角，倒车指 0 并显示 R，覆盖 Boost 140.4 km/h）；
     /// 观战中顶部提示「观战中：目标名（左键上一人/右键下一人）」，速度表显示观战目标速度；
-    /// 本机跑完 3 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一「观战」按钮，选择后关闭）；
+    /// 本机跑完 2 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一「观战」按钮，选择后关闭）；
     /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
     /// 无快照/网络告警显示「等待数据...」。
     /// </summary>
@@ -80,7 +80,7 @@ namespace TickKart.Game
                 GUI.Label(new Rect(0f, 18f, Screen.width, 34f), st, _spectateStyle);
             }
 
-            // 完赛弹窗（本机跑完 3 圈等待选择，结算面板出现后关闭）
+            // 完赛弹窗（本机跑完 2 圈等待选择，结算面板出现后关闭）
             if (Model.FinishPopupVisible && Model.RaceEnd == null)
             {
                 DrawFinishPopup();

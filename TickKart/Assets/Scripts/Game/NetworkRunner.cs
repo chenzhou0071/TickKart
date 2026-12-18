@@ -19,7 +19,7 @@ namespace TickKart.Game
     /// 赛道：TrackData 加载 shared/tracks/track01.json + TrackVisual 占位渲染（加载失败回退 S1 场地）；
     /// 角色：按槽位配色 + 成员 animal 实例化 Resources/Characters/<Animal>_<Color>.prefab 挂到 KartView 根下（缺失/非法回退占位）；
     /// 表现：HUD（圈数/名次/倒计时/剩余时间/圆形速度表/结算面板）、基础小地图（右上剩余时间下方）与迷你大厅面板（IMGUI），自动驾驶（TrackPilot 赛道纯追踪）；
-    /// 完赛交互：跑完 3 圈后服务端忽略输入让车自然滑行，本地镜头拉近环绕车辆特写，中央弹窗显示成绩（第 N 名/用时）与唯一「观战」按钮；
+    /// 完赛交互：跑完 2 圈后服务端忽略输入让车自然滑行，本地镜头拉近环绕车辆特写，中央弹窗显示成绩（第 N 名/用时）与唯一「观战」按钮；
     /// 观战：赛中重连/赛中 ready/完赛点击观战进入观战（race_start.spectator=true），优先观战未完赛者，鼠标左键上一人/右键下一人；
     /// 断线检测 + 自动重连（凭上次 session token 恢复座位；服务端 60s 宽限过期则新会话重新 join）；
     /// 配置优先级：命令行 --tk-* > runtime-data/client.json（向仓库根查找）> Inspector 默认值。
@@ -115,7 +115,7 @@ namespace TickKart.Game
         private bool _raceOver;
         private RaceEndView _raceEndView;
 
-        // 完赛交互（跑完 3 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者
+        // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者
         private const byte KartFlagHidden = 8; // KartState.flags bit3：完赛隐藏（服务端不参与碰撞；他人不可见，本人滑行期间仍可见自身，点击观战后自身隐藏）
         private bool _selfFinished;
         private bool _finishPopup;
@@ -213,7 +213,7 @@ namespace TickKart.Game
             }
             SetOverviewCamera();
 
-            _hudModel.TotalLaps = 3;
+            _hudModel.TotalLaps = 2;
             _hudModel.TimeoutSeconds = 240;
             _lobbyModel.Visible = true;
             _lobbyModel.NameInput = playerName;
@@ -823,7 +823,7 @@ namespace TickKart.Game
             Log($"[TK] finish id={id} rank={rank} time_ms={timeMs}");
             if (id == _playerId && _raceActive && !_raceOver)
             {
-                // 本机跑完 3 圈：服务端忽略输入自然滑行，镜头特写 + 弹出成绩（观战）
+                // 本机跑完 2 圈：服务端忽略输入自然滑行，镜头特写 + 弹出成绩（观战）
                 _selfFinished = true;
                 _finishRank = rank;
                 _finishTimeMs = timeMs;
@@ -1250,7 +1250,7 @@ namespace TickKart.Game
         {
             if (_sampledCount <= 0) return;
             // 优先观战未完成者（laps_done < TotalLaps）；当前目标有效但已完赛且仍有未完赛者时自动切换
-            int totalLaps = _hudModel.TotalLaps > 0 ? _hudModel.TotalLaps : 3;
+            int totalLaps = _hudModel.TotalLaps > 0 ? _hudModel.TotalLaps : 2;
             bool anyUnfinished = false;
             for (int i = 0; i < _sampledCount; i++)
             {
@@ -1301,7 +1301,7 @@ namespace TickKart.Game
             int n = _sampledCount;
             if (n <= 0) return;
             // 未完成者存在时只在未完成者间切换（观战剩下的未完赛玩家）；全部完赛才在全部车间切换
-            int totalLaps = _hudModel.TotalLaps > 0 ? _hudModel.TotalLaps : 3;
+            int totalLaps = _hudModel.TotalLaps > 0 ? _hudModel.TotalLaps : 2;
             int unfinished = 0;
             for (int i = 0; i < n; i++)
             {
@@ -1335,7 +1335,7 @@ namespace TickKart.Game
         {
             HudModel hm = _hudModel;
             hm.RaceVisible = _raceActive;
-            hm.TotalLaps = 3;
+            hm.TotalLaps = 2;
             hm.TimeoutSeconds = _timeoutSeconds;
             hm.LastSnapshotTick = _latestTick;
             hm.RaceEnd = _raceEndView;
@@ -1355,7 +1355,7 @@ namespace TickKart.Game
                 if (viewSlot >= 0 && viewSlot < _sampledCount)
                 {
                     SnapshotBuffer.SampledKart k = _sampled[viewSlot];
-                    hm.LapDisplay = HudMath.LapDisplay(k.LapsDone, 3);
+                    hm.LapDisplay = HudMath.LapDisplay(k.LapsDone, 2);
                     hm.Rank = k.Rank > 0 ? k.Rank : 1;
                     hm.KartCount = _sampledCount;
                     hm.SpeedMps = k.Speed;
@@ -1575,7 +1575,7 @@ namespace TickKart.Game
 
         private void UpdateCamera()
         {
-            // 完赛特写（QQ飞车式）：本机跑完 3 圈后忽略输入自然滑行，镜头拉近并缓慢环绕车辆；
+            // 完赛特写（QQ飞车式）：本机跑完 2 圈后忽略输入自然滑行，镜头拉近并缓慢环绕车辆；
             // 点击观战后 _spectating=true 走普通追尾观战镜头；结算面板弹出时仍保持特写背景。
             if (_cam != null && _raceActive && !_spectating && _selfFinished && _slot >= 0 && _slot < _racers.Length)
             {

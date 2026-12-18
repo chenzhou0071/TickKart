@@ -34,9 +34,8 @@ namespace TickKart.EditModeTests
         {
             Assert.AreEqual(1, HudMath.LapDisplay(0));
             Assert.AreEqual(2, HudMath.LapDisplay(1));
-            Assert.AreEqual(3, HudMath.LapDisplay(2));
-            Assert.AreEqual(3, HudMath.LapDisplay(3));
-            Assert.AreEqual(3, HudMath.LapDisplay(9));
+            Assert.AreEqual(2, HudMath.LapDisplay(2));
+            Assert.AreEqual(2, HudMath.LapDisplay(9));
         }
 
         [Test]

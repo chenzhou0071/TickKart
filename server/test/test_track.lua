@@ -16,10 +16,17 @@ skynet.start(function()
 			assert(math.sqrt(dx * dx + dz * dz) > 2.4, "spawns overlap")
 		end
 	end
-	local xs = { track.spawns[1].x, track.spawns[2].x, track.spawns[3].x, track.spawns[4].x }
-	table.sort(xs)
+	-- 4 个发车格单排等距：按到 spawns[1] 的距离排序后相邻间距 = road_width / 4（与赛道朝向无关）
+	local order = { 1, 2, 3, 4 }
+	table.sort(order, function(a, b)
+		local ax, az = track.spawns[a].x - track.spawns[1].x, track.spawns[a].z - track.spawns[1].z
+		local bx, bz = track.spawns[b].x - track.spawns[1].x, track.spawns[b].z - track.spawns[1].z
+		return ax * ax + az * az < bx * bx + bz * bz
+	end)
 	for i = 1, 3 do
-		assert(math.abs((xs[i + 1] - xs[i]) - track.road_width / 4) < 1e-3, "spawns must be evenly spaced")
+		local a, b = track.spawns[order[i]], track.spawns[order[i + 1]]
+		local dx, dz = b.x - a.x, b.z - a.z
+		assert(math.abs(math.sqrt(dx * dx + dz * dz) - track.road_width / 4) < 1e-3, "spawns must be evenly spaced")
 	end
 	assert(#track.blob == 24 + 12 * #track.points, "blob size")
 	local magic, ver, rsv, n, cps, length, width = string.unpack("<I4I2I2I4I4ff", track.blob)
@@ -27,7 +34,7 @@ skynet.start(function()
 	assert(ver == 1 and rsv == 0, "version/reserved")
 	assert(n == #track.points and cps == 8, "header counts")
 	assert(math.abs(length - track.length) < 1e-3, "length")
-	assert(math.abs(width - 12.0) < 1e-3, "road_width")
+	assert(math.abs(width - 14.0) < 1e-3, "road_width")
 	local px, pz, ps = string.unpack("<fff", track.blob, 25)
 	assert(math.abs(px - track.points[1].x) < 1e-3 and math.abs(pz - track.points[1].z) < 1e-3 and ps == 0, "point0")
 	skynet.error(string.format("TRACK_TEST_OK points=%d length=%.2f blob=%d spawn0=(%.2f,%.2f)", n, length, #track.blob, track.spawns[1].x, track.spawns[1].z))

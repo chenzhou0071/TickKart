@@ -6,7 +6,7 @@ local cfg = require "config"
 
 skynet.start(function()
     -- ---------- config 常量 ----------
-    assert(cfg.TOTAL_LAPS == 3, "TOTAL_LAPS")
+    assert(cfg.TOTAL_LAPS == 2, "TOTAL_LAPS")
     assert(cfg.RACE_TIMEOUT_S == 240, "RACE_TIMEOUT_S")
     assert(cfg.RESULTS_DURATION_S == 5, "RESULTS_DURATION_S")
     assert(cfg.TUNING_PATH == "service/rules/tuning.lua", "TUNING_PATH")
@@ -30,7 +30,7 @@ skynet.start(function()
         return t
     end
     assert(race.validate_tuning(clone_tuning({ DRIFT_MIN_STEER = 0 })) == true, "DRIFT_MIN_STEER=0 allowed")
-    assert(race.validate_tuning(clone_tuning({ DRIFT_DECEL_END = 4.0 })) == true, "END==START allowed")
+    assert(race.validate_tuning(clone_tuning({ DRIFT_DECEL_END = default_tuning.DRIFT_DECEL_START })) == true, "END==START allowed")
     local ok, err
     ok, err = race.validate_tuning(clone_tuning({ MAX_SPEED = 0 }))
     assert(ok == nil and tostring(err):find("MAX_SPEED"), "MAX_SPEED=0 rejected")
@@ -210,7 +210,7 @@ skynet.start(function()
 
     -- ---------- 结果表（超时/未完赛/保留离场条目） ----------
     ks = mk({ 1, 2, 3, 4 })
-    ks[1].laps_done = 3
+    ks[1].laps_done = 2
     ks[1].rank = 1
     ks[2].laps_done = 1
     ks[2].rank = 3
@@ -224,22 +224,22 @@ skynet.start(function()
     local results = race.build_results(race_slots, ks, finished_order, finish_time_ms, 4)
     assert(#results == 4, "results count")
     assert(results[1].id == 101 and results[1].name == "A" and results[1].rank == 1
-        and results[1].laps == 3 and results[1].time_ms == 77777 and results[1].finished == true, "result 1")
+        and results[1].laps == 2 and results[1].time_ms == 77777 and results[1].finished == true, "result 1")
     assert(results[2].id == 103 and results[2].rank == 2 and results[2].laps == 2
         and results[2].finished == false and results[2].time_ms == 0, "result 2 unfinished")
     assert(results[3].id == 102 and results[3].rank == 3 and results[3].laps == 1, "result 3 DNF")
     assert(results[4].id == 104, "result 4")
     local timeout_results = race.build_results(race_slots, ks, {}, {}, 4)
     assert(timeout_results[1].finished == false and timeout_results[1].time_ms == 0
-        and timeout_results[1].laps == 3, "timeout results keep laps and DNF")
-    -- 完赛后继续跑：laps_done 超过 TOTAL_LAPS 时结果与圈数封顶为 3
-    ks[1].laps_done = 5
-    ks[3].laps_done = 3
+        and timeout_results[1].laps == 2, "timeout results keep laps and DNF")
+    -- 完赛后继续跑：laps_done 超过 TOTAL_LAPS 时结果与圈数封顶为 2
+    ks[1].laps_done = 4
+    ks[3].laps_done = 5
     finished_order = { 1, 3 }
     finish_time_ms = { [1] = 77777, [3] = 88888 }
     local capped = race.build_results(race_slots, ks, finished_order, finish_time_ms, 4)
-    assert(capped[1].id == 101 and capped[1].laps == 3 and capped[1].finished == true, "finished laps clamped")
-    assert(capped[2].id == 103 and capped[2].laps == 3 and capped[2].time_ms == 88888, "finished second clamped")
+    assert(capped[1].id == 101 and capped[1].laps == 2 and capped[1].finished == true, "finished laps clamped")
+    assert(capped[2].id == 103 and capped[2].laps == 2 and capped[2].time_ms == 88888, "finished second clamped")
 
     skynet.error("RACE_TEST_OK", string.format("fields=%d results=%d", #race.TUNING_FIELDS, #results))
     skynet.exit()

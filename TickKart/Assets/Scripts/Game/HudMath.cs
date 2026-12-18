@@ -45,7 +45,7 @@ namespace TickKart.Game
         }
 
         /// <summary>圈数显示 = min(laps_done + 1, totalLaps)（完赛后停在 totalLaps）。</summary>
-        public static int LapDisplay(int lapsDone, int totalLaps = 3)
+        public static int LapDisplay(int lapsDone, int totalLaps = 2)
         {
             if (totalLaps < 1) totalLaps = 1;
             return Mathf.Clamp(lapsDone + 1, 1, totalLaps);

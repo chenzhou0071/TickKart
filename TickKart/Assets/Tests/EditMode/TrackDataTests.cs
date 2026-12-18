@@ -123,7 +123,7 @@ namespace TickKart.EditModeTests
             bool ok = TrackData.TryLoadDefault(out t, out err);
             Assert.IsTrue(ok, "TryLoadDefault failed: " + err);
             Assert.AreEqual("track01", t.Id);
-            Assert.AreEqual(12f, t.RoadWidth, 1e-3f);
+            Assert.AreEqual(14f, t.RoadWidth, 1e-3f);
             Assert.AreEqual(8, t.Checkpoints.Count);
             Assert.AreEqual(4, t.Spawns.Count);
             Assert.Greater(t.Points.Count, 500);
@@ -135,7 +135,7 @@ namespace TickKart.EditModeTests
             }
             Assert.Greater(t.Points[0].S, -1e-4f);
             Assert.Less(t.Points[0].S, 1f);
-            // 4 个发车格单排均匀分布（间距 3m = road_width/4）
+            // 4 个发车格单排均匀分布（间距 3.5m = road_width/4）
             for (int i = 0; i < t.Spawns.Count; i++)
             {
                 for (int j = i + 1; j < t.Spawns.Count; j++)
