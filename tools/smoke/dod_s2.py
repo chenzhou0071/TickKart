@@ -8,7 +8,7 @@
 协议 v2：
   TCP 9001：u32 BE 长度 + UTF-8 JSON
   UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT）
-             SNAPSHOT：u32 tick + u8 n + n×29B KartState（<BfffffI4B>）
+             SNAPSHOT：u32 tick + u8 n + n×30B KartState（<BfffffI5B>）
 """
 import json
 import math
@@ -28,9 +28,9 @@ MAGIC, VER = 0x544B, 2
 TOTAL_LAPS = 2  # 与服务端 config.lua TOTAL_LAPS 一致
 HDR_STRUCT = struct.Struct("<HBBIII")
 HDR_SIZE = HDR_STRUCT.size  # 16
-# Python struct：4B = 4×u8；共 29B：id + 5×f32 + u32 + 4×u8
-SNAP_KART = struct.Struct("<BfffffI4B")
-assert SNAP_KART.size == 29
+# Python struct：5B = 5×u8；共 30B：id + 5×f32 + u32 + 5×u8（末字节 drift_charge 0..255）
+SNAP_KART = struct.Struct("<BfffffI5B")
+assert SNAP_KART.size == 30
 
 
 class Client:
@@ -122,7 +122,7 @@ class Client:
 
 
 class UdpEnd:
-    """UDP 实时面客户端 v2：HELLO / INPUT(1 帧) / 解析 29B SNAPSHOT 车体。"""
+    """UDP 实时面客户端 v2：HELLO / INPUT(1 帧) / 解析 30B SNAPSHOT 车体。"""
 
     def __init__(self, token):
         self.th = token & 0xFFFFFFFF
@@ -170,12 +170,12 @@ class UdpEnd:
             karts = []
             for _ in range(n):
                 (kid, x, y, z, yaw, speed, lit,
-                 laps_done, rank, drift_state, flags) = SNAP_KART.unpack_from(data, off)
+                 laps_done, rank, drift_state, flags, drift_charge) = SNAP_KART.unpack_from(data, off)
                 off += SNAP_KART.size
                 karts.append({
                     "id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed,
                     "lit": lit, "laps_done": laps_done, "rank": rank,
-                    "drift_state": drift_state, "flags": flags,
+                    "drift_state": drift_state, "flags": flags, "drift_charge": drift_charge,
                 })
             snap = {"tick": tick, "seq": seq, "ack": ack, "karts": karts, "t": time.time()}
             self.last = snap

@@ -26,7 +26,7 @@ namespace TickKart.Interp
             public byte Id;
             public float X, Y, Z, Yaw, Speed;
             public uint LastInputTick;
-            public byte LapsDone, Rank, DriftState, Flags;
+            public byte LapsDone, Rank, DriftState, Flags, DriftCharge;
             public bool Extrapolated;
         }
 
@@ -194,6 +194,7 @@ namespace TickKart.Interp
                     Rank = ka.Rank,
                     DriftState = ka.DriftState,
                     Flags = ka.Flags,
+                    DriftCharge = ka.DriftCharge,
                     Extrapolated = false,
                 };
             }
@@ -221,6 +222,7 @@ namespace TickKart.Interp
                     Rank = k.Rank,
                     DriftState = k.DriftState,
                     Flags = k.Flags,
+                    DriftCharge = k.DriftCharge,
                     Extrapolated = true,
                 };
             }
@@ -245,6 +247,7 @@ namespace TickKart.Interp
                     Rank = k.Rank,
                     DriftState = k.DriftState,
                     Flags = k.Flags,
+                    DriftCharge = k.DriftCharge,
                     Extrapolated = extrapolated,
                 };
             }

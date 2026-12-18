@@ -8,7 +8,7 @@
 
 协议：
   TCP 9001：u32 BE 长度 + UTF-8 JSON
-  UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT；v2 快照 29B/车）
+  UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT；v2 快照 30B/车）
 """
 import json
 import os
@@ -128,7 +128,7 @@ class Client:
 
 
 class UdpEnd:
-    """UDP 实时面客户端：HELLO / INPUT(1 帧) / 解析 v2 SNAPSHOT（29B/车）。"""
+    """UDP 实时面客户端：HELLO / INPUT(1 帧) / 解析 v2 SNAPSHOT（30B/车）。"""
 
     def __init__(self, token):
         self.th = token & 0xFFFFFFFF
@@ -170,15 +170,15 @@ class UdpEnd:
             karts = []
             ok = True
             for _ in range(n):
-                if off + 29 > len(data):
+                if off + 30 > len(data):
                     ok = False
                     break
                 (kid, x, y, z, yaw, speed, lit, laps_done, rank,
-                 drift_state, flags) = struct.unpack_from("<BfffffI4B", data, off)  # 29B: 4B = 4×u8
-                off += 29
+                 drift_state, flags, drift_charge) = struct.unpack_from("<BfffffI5B", data, off)  # 30B: 5B = 5×u8
+                off += 30
                 karts.append({"id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed,
                               "lit": lit, "laps_done": laps_done, "rank": rank,
-                              "drift_state": drift_state, "flags": flags})
+                              "drift_state": drift_state, "flags": flags, "drift_charge": drift_charge})
             if not ok:
                 continue
             snap = {"tick": tick, "seq": seq, "ack": ack, "karts": karts, "t": time.time()}

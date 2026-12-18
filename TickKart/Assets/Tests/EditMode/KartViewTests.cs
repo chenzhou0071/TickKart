@@ -74,5 +74,48 @@ namespace TickKart.EditModeTests
                 Object.DestroyImmediate(v.gameObject);
             }
         }
+
+        [Test]
+        public void Apply_DriftAndBoostToggleEffectsAndFields()
+        {
+            KartView v = KartView.Create(0, true, Color.white);
+            try
+            {
+                Assert.IsTrue(v.UsingModel, "slot 0 should load BlueFlash model");
+                GameObject sparkL = v.transform.Find("DriftSpark_L").gameObject;
+                GameObject flameL = v.transform.Find("BoostFlame_L").gameObject;
+                Assert.IsNotNull(sparkL, "DriftSpark_L exists");
+                Assert.IsNotNull(flameL, "BoostFlame_L exists");
+                Assert.IsFalse(sparkL.activeSelf, "sparks hidden when normal");
+                Assert.IsFalse(flameL.activeSelf, "flames hidden when normal");
+                Assert.AreEqual(0, v.GetComponentsInChildren<Collider>(true).Length, "effects must have no colliders");
+
+                // 漂移蓄力：后轮火花出现、尾焰隐藏，状态/蓄力字段同步
+                v.Apply(0f, 0f, 0f, 0f, 15f, false, 1, 1, 128);
+                Assert.AreEqual(1, v.LastDriftState);
+                Assert.AreEqual(1, v.LastFlags);
+                Assert.AreEqual(128, v.LastDriftCharge);
+                Assert.IsTrue(sparkL.activeSelf, "sparks visible while charging");
+                Assert.IsFalse(flameL.activeSelf, "flames hidden while charging");
+                // 漂移时前轮反打（EditMode yawRate=0 → 反打 −18°）
+                Transform fl = v.transform.Find("Wheel_FL");
+                Assert.AreEqual(-KartView.CounterSteerDeg, Mathf.DeltaAngle(0f, fl.localEulerAngles.y), 0.5f, "front counter-steer");
+
+                // 满蓄释放喷射：火花隐藏、尾焰出现
+                v.Apply(0f, 0f, 0f, 0f, 15f, false, 2, 2, 0);
+                Assert.AreEqual(2, v.LastDriftState);
+                Assert.IsFalse(sparkL.activeSelf, "sparks hidden while boosting");
+                Assert.IsTrue(flameL.activeSelf, "flames visible while boosting");
+
+                // 回到普通态：全部隐藏
+                v.Apply(0f, 0f, 0f, 0f, 15f, false, 0, 0, 0);
+                Assert.IsFalse(sparkL.activeSelf, "sparks hidden when normal again");
+                Assert.IsFalse(flameL.activeSelf, "flames hidden when normal again");
+            }
+            finally
+            {
+                Object.DestroyImmediate(v.gameObject);
+            }
+        }
     }
 }

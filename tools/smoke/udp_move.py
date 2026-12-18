@@ -1,4 +1,4 @@
-"""S2 冒烟：UDP 实时网关 v2 —— HELLO 绑定 / room 30Hz 快照(29B/车) / INPUT 推进位移。
+"""S2 冒烟：UDP 实时网关 v2 —— HELLO 绑定 / room 30Hz 快照(30B/车) / INPUT 推进位移。
 
 流程：
   A/B 通过 TCP 登录 → 同 key 进房 → 双 ready → 等 race_start →
@@ -12,7 +12,7 @@ UDP 包格式（protocol.h v2，小端）：
   ch=0 payload 首字节: 0=HELLO / 1=INPUT / 2=SNAPSHOT
   INPUT  : u8 count + count×(u32 tick, i8 steer, u8 throttle, u8 brake, u8 buttons)
   SNAPSHOT: u32 tick + u8 n + n×(u8 id, f32 x, f32 y, f32 z, f32 yaw, f32 speed, u32 last_input_tick,
-            u8 laps_done, u8 rank, u8 drift_state, u8 flags)   # 29B/车
+            u8 laps_done, u8 rank, u8 drift_state, u8 flags, u8 drift_charge)   # 30B/车
 """
 import os
 import socket
@@ -96,13 +96,13 @@ def recv_snapshot(u, th, timeout):
         off = HDR_SIZE + 1 + 5
         karts = []
         for _i in range(n):
-            # Python struct：4B = 4×u8（共 29B：id + 5×f32 + u32 + 4×u8）
+            # Python struct：5B = 5×u8（共 30B：id + 5×f32 + u32 + 5×u8）
             (kid, x, y, z, yaw, speed, lit, laps_done, rank,
-             drift_state, flags) = struct.unpack_from("<BfffffI4B", data, off)
-            off += 29
+             drift_state, flags, drift_charge) = struct.unpack_from("<BfffffI5B", data, off)
+            off += 30
             karts.append({"id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed,
                           "last_input_tick": lit, "laps_done": laps_done, "rank": rank,
-                          "drift_state": drift_state, "flags": flags})
+                          "drift_state": drift_state, "flags": flags, "drift_charge": drift_charge})
         return {"tick": tick, "seq": seq, "ack": ack, "karts": karts}
 
 

@@ -1,10 +1,10 @@
--- 默认玩法数值表（唯一数值来源；每 tick 由 room.lua 打包为 23×f32=92B 传给 sim_core）。
+-- 默认玩法数值表（唯一数值来源；每 tick 由 room.lua 打包为 27×f32=108B 传给 sim_core）。
 -- 字段声明顺序必须与 simcore/include/simcore/sim.h 的 Tuning 结构体完全一致：
 -- MAX_SPEED, ACCEL, BRAKE, DRAG, REVERSE_MAX_SPEED, REVERSE_ACCEL, OVERSPEED_DECEL,
 -- TURN_RATE, GRIP_MIN, DRIFT_CHARGE_TIME, DRIFT_MIN_SPEED, DRIFT_MIN_STEER,
 -- DRIFT_DECEL_START, DRIFT_DECEL_END, DRIFT_TURN_GAIN, BOOST_TIME,
 -- BOOST_MAX_SPEED_FACTOR, BOOST_ACCEL, WALL_LOSS, WALL_COOLDOWN, CAR_RADIUS, CAR_LOSS,
--- TURN_SPEED_FACTOR
+-- TURN_SPEED_FACTOR, DRIFT_SLIP_MAX, DRIFT_SLIP_BUILD, DRIFT_SLIP_RECOVER, DRIFT_COUNTER_GAIN
 -- 校验规则（rules/race.lua validate_tuning / hotfix.lua 共用）：全部为有限正数；
 -- 仅 DRIFT_MIN_STEER 允许为 0；DRIFT_DECEL_END >= DRIFT_DECEL_START。
 return {
@@ -20,9 +20,9 @@ return {
     DRIFT_CHARGE_TIME = 1.2,      -- s 漂移满蓄时间
     DRIFT_MIN_SPEED = 5.0,        -- m/s 可进入漂移的最低速度
     DRIFT_MIN_STEER = 0.2,        -- 可进入漂移的最小转向输入（唯一允许 0 的字段）
-    DRIFT_DECEL_START = 10.0,     -- m/s^2 起漂减速度（全油门净减速仅 0.5 m/s²，随蓄力线性增强）
-    DRIFT_DECEL_END = 20.0,       -- m/s^2 满蓄减速度（全油门净减速 9.5 m/s²，蓄满 1.2s 从 30 掉到约 24 m/s）
-    DRIFT_TURN_GAIN = 1.35,       -- 漂移转向倍率
+    DRIFT_DECEL_START = 5.0,      -- m/s^2 起漂减速度（全油门净加速 +5.5 m/s²）
+    DRIFT_DECEL_END = 10.0,       -- m/s^2 满蓄减速度（全油门净加速 +0.5 m/s²；蓄满 1.2s 速度仍维持约 29.7~30 m/s）
+    DRIFT_TURN_GAIN = 1.2,        -- 漂移转向倍率（满速 ω≈3.1 rad/s≈178°/s、半径约 9.6m）
     BOOST_TIME = 1.5,             -- s Boost 持续时间
     BOOST_MAX_SPEED_FACTOR = 1.3, -- Boost 极速倍率
     BOOST_ACCEL = 15.0,           -- m/s^2 Boost 推力
@@ -31,4 +31,8 @@ return {
     CAR_RADIUS = 1.2,             -- m 车车碰撞半径
     CAR_LOSS = 0.85,              -- 车车碰撞速度保留系数
     TURN_SPEED_FACTOR = 22.0 / 30.0, -- 普通态满打转向极速倍率（30→22 m/s；漂移蓄力/Boost 不减上限）
+    DRIFT_SLIP_MAX = 0.70,        -- rad 漂移最大侧滑角上限（约 40°；当前数值稳态约 0.52 rad≈30°）
+    DRIFT_SLIP_BUILD = 6.0,       -- 1/s 侧滑角建立速率（约 0.17s 甩到稳态）
+    DRIFT_SLIP_RECOVER = 18.0,    -- 1/s 非漂移态侧滑角回正速率（约 0.15s 回正）
+    DRIFT_COUNTER_GAIN = 0.4,     -- 漂移中反打方向转向倍率系数（全反打=基础漂移转向的 40%，拉宽弧线）
 }

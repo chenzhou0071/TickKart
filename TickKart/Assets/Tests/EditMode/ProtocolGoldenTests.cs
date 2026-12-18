@@ -62,7 +62,7 @@ namespace TickKart.Tests
         public void HeaderMatchesGolden()
         {
             Assert.AreEqual(2, Protocol.Version);
-            Assert.AreEqual(29, Protocol.KartWireSize);
+            Assert.AreEqual(30, Protocol.KartWireSize);
             var bytes = Protocol.EncodeHeader(Protocol.ChUnreliable, 1, 0, 0xDEADBEEF);
             CollectionAssert.AreEqual(GoldenHex("header"), bytes);
             Assert.AreEqual(Protocol.HeaderSize, bytes.Length);
@@ -106,11 +106,11 @@ namespace TickKart.Tests
                 new Protocol.KartState
                 {
                     Id = 1, X = 1.5f, Y = 0f, Z = -2f, Yaw = 0.5f, Speed = 3f, LastInputTick = 6,
-                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 1,
+                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 1, DriftCharge = 128,
                 }
             };
             var bytes = Protocol.EncodeSnapshot(7, karts);
-            Assert.AreEqual(5 + 29, bytes.Length);
+            Assert.AreEqual(5 + 30, bytes.Length);
             CollectionAssert.AreEqual(GoldenHex("snapshot"), bytes);
 
             Assert.IsTrue(Protocol.DecodeSnapshot(bytes, out uint tick, out var outKarts));
@@ -127,15 +127,16 @@ namespace TickKart.Tests
             Assert.AreEqual(2, outKarts[0].Rank);
             Assert.AreEqual(1, outKarts[0].DriftState);
             Assert.AreEqual(1, outKarts[0].Flags);
+            Assert.AreEqual(128, outKarts[0].DriftCharge);
 
             Assert.IsFalse(Protocol.DecodeSnapshot(bytes, 0, bytes.Length - 1, out _, out _));
         }
 
-        // ---------- 原生插件 simcore.dll（S2 新签名：50B state / 24B track header / 92B tuning） ----------
+        // ---------- 原生插件 simcore.dll（S2 新签名：55B state / 24B track header / 108B tuning） ----------
 
-        private const int StateSize = 50;
+        private const int StateSize = 55;
         private const int InputSize = 13;
-        private const int TuningSize = 92;
+        private const int TuningSize = 108;
         private const int TrackHeaderSize = 24;
         private const int TrackPointSize = 12;
 
@@ -157,9 +158,9 @@ namespace TickKart.Tests
 
         private static float ReadF32(byte[] b, int off) => BitConverter.ToSingle(b, off);
 
-        // 50B KartState：id@0, x@1,y@5,z@9,yaw@13,speed@17, last_input_tick@21,
+        // 55B KartState：id@0, x@1,y@5,z@9,yaw@13,speed@17, last_input_tick@21,
         // s@25, drift_t@29,boost_t@33,wall_cd@37, laps_done@41,next_cp@42,rank@43,drift_state@44,flags@45,
-        // seg@46(0xFFFF=无缓存), reserved@48
+        // seg@46(0xFFFF=无缓存), reserved@48, slip@50(4B f32), drift_dir@54(1B i8)
         private static byte[] MakeState(byte id, float x, float y, float z, float yaw, float speed,
             float s = 0f, ushort seg = 0xFFFF)
         {
@@ -182,6 +183,8 @@ namespace TickKart.Tests
             b[45] = 0;
             WriteU16(b, 46, seg);
             WriteU16(b, 48, 0);
+            WriteF32(b, 50, 0f);
+            b[54] = 0;
             return b;
         }
 
@@ -195,13 +198,14 @@ namespace TickKart.Tests
             return b;
         }
 
-        // 92B Tuning：字段顺序与 simcore/include/simcore/sim.h 完全一致
+        // 108B Tuning：字段顺序与 simcore/include/simcore/sim.h 完全一致
         private static byte[] MakeTuning()
         {
             float[] v =
             {
                 30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.6f, 0.4f, 1.2f, 5f, 0.2f,
-                4f, 15f, 1.35f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f, 22f / 30f,
+                5f, 10f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f, 22f / 30f,
+                0.70f, 6f, 18f, 0.4f,
             };
             var b = new byte[TuningSize];
             for (int i = 0; i < v.Length; ++i) WriteF32(b, i * 4, v[i]);
@@ -340,6 +344,28 @@ namespace TickKart.Tests
 
             Assert.Greater(ReadF32(state, 9), 5f);                            // 车0 前进
             Assert.AreEqual(15f, ReadF32(state, StateSize + 9), 1e-6f);      // 车1 原地
+        }
+
+        [Test]
+        public void SimDriftChargesLocksDirectionAndSlips()
+        {
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            // 边 0 中心线 x=0、z=5 朝 +z；speed=20 满足起漂条件（≥5），右打 steer=+1 并按漂移键
+            var state = MakeState(1, 0f, 0f, 5f, 0f, 20f, 5f / 80f);
+            var input = MakeInput(1f, 1f, 0f, 1);
+            for (int i = 0; i < 10; ++i) SimNative.SimStep(state, input, 1, track, tuning);
+            Assert.AreEqual(1, state[44]);                  // drift_state == CHARGING
+            Assert.AreEqual(1, (sbyte)state[54]);           // drift_dir == +1（锁定右漂）
+            Assert.Greater(ReadF32(state, 29), 0.25f);      // drift_t 蓄力累计
+            Assert.Greater(ReadF32(state, 50), 0.3f);       // slip 侧滑角已建立
+            Assert.Greater(ReadF32(state, 13), 0.3f);       // yaw 甩向弯内
+
+            // 松开漂移键且未满蓄：回到普通态，drift_dir 清零
+            var release = MakeInput(1f, 1f, 0f, 0);
+            for (int i = 0; i < 10; ++i) SimNative.SimStep(state, release, 1, track, tuning);
+            Assert.AreEqual(0, state[44]);
+            Assert.AreEqual(0, (sbyte)state[54]);
         }
 
         [Test]

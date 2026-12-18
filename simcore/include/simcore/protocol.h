@@ -14,7 +14,7 @@ extern "C" {
 #define TC_MSG_SNAPSHOT 2
 
 #define TC_HEADER_SIZE 16
-#define TC_KART_WIRE_SIZE 29  /* 快照单车线宽（SnapshotKart） */
+#define TC_KART_WIRE_SIZE 30  /* 快照单车线宽（SnapshotKart） */
 #define TC_INPUT_WIRE_SIZE 8  /* 每帧输入：u32 tick + i8 steer + u8 throttle + u8 brake + u8 buttons */
 
 #pragma pack(push, 1)
@@ -28,6 +28,7 @@ typedef struct {
     uint8_t rank;
     uint8_t drift_state;
     uint8_t flags;
+    uint8_t drift_charge; /* 0..255 漂移蓄力进度（仅 DriftCharging 有值，供 HUD 蓄力条） */
 } SnapshotKart;
 #pragma pack(pop)
 
@@ -39,7 +40,7 @@ int tc_encode_input(uint8_t* out, int cap, const uint32_t* ticks, const int8_t* 
                     const uint8_t* throttle, const uint8_t* brake, const uint8_t* buttons, int count);
 int tc_decode_input(const uint8_t* in, int len, uint32_t* ticks, int8_t* steer,
                     uint8_t* throttle, uint8_t* brake, uint8_t* buttons, int* out_count);
-// SNAPSHOT: u32 tick, u8 n, n×SnapshotKart(29B，小端逐字段)
+// SNAPSHOT: u32 tick, u8 n, n×SnapshotKart(30B，小端逐字段)
 int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const SnapshotKart* karts, int n);
 int tc_decode_snapshot(const uint8_t* in, int len, uint32_t* tick, SnapshotKart* karts, int* out_n);
 

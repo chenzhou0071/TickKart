@@ -7,6 +7,7 @@ namespace TickKart.Game
     /// S2 HUD（IMGUI，S6 再定稿）：
     /// 左上「圈数 1/2」「名次 r/n」；中央倒计时 3/2/1/GO!；右上剩余时间 mm:ss（≤10s 标红，仅 Racing）；
     /// 右下 200×200 圆形速度表（0..150 km/h，270° 扫角，倒车指 0 并显示 R，覆盖 Boost 140.4 km/h）；
+    /// 速度表上方蓄力条：漂移蓄力中绿→黄→红渐增、「满蓄！松手喷射」闪烁，Boost 满条金色「BOOST!」；
     /// 观战中顶部提示「观战中：目标名（左键上一人/右键下一人）」，速度表显示观战目标速度；
     /// 本机跑完 2 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一「观战」按钮，选择后关闭）；
     /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
@@ -30,7 +31,7 @@ namespace TickKart.Game
         private bool _built;
         private GUIStyle _hudText, _timerStyle, _bigText, _midText, _titleText, _spectateStyle;
         private GUIStyle _dialLabel, _dialValue, _revStyle, _tableHeader, _tableCell, _warnStyle;
-        private GUIStyle _finishBtn, _finishHint;
+        private GUIStyle _finishBtn, _finishHint, _chargeLabel;
 
         private void OnGUI()
         {
@@ -155,6 +156,69 @@ namespace TickKart.Game
                 _revStyle.normal.textColor = new Color(1f, 0.35f, 0.30f);
                 GUI.Label(new Rect(dial.x + 136f, dial.y + 62f, 32f, 30f), "R", _revStyle);
             }
+
+            DrawDriftChargeBar(dial);
+        }
+
+        /// <summary>速度表上方蓄力条：常驻空槽，漂移蓄力时按 0..1 渐增填充并显示提示文字。</summary>
+        private void DrawDriftChargeBar(Rect dial)
+        {
+            const float barW = DialSize - 40f;
+            const float barH = 16f;
+            var bar = new Rect(dial.x + (DialSize - barW) * 0.5f, dial.y - 36f, barW, barH);
+
+            // 外框 + 槽
+            DrawPanel(new Rect(bar.x - 2f, bar.y - 2f, bar.width + 4f, bar.height + 4f), new Color(0f, 0f, 0f, 0.65f));
+            DrawPanel(bar, new Color(0.18f, 0.20f, 0.25f, 0.85f));
+
+            bool boosting = Model.Boosting;
+            float ratio = boosting ? 1f : (Model.Drifting ? Mathf.Clamp01(Model.DriftCharge) : 0f);
+            if (ratio > 0.001f)
+            {
+                Color fill;
+                if (boosting)
+                {
+                    fill = new Color(1f, 0.84f, 0.25f, 1f);
+                }
+                else if (ratio < 0.5f)
+                {
+                    fill = Color.Lerp(new Color(0.25f, 0.90f, 0.45f), new Color(1f, 0.85f, 0.25f), ratio * 2f);
+                }
+                else
+                {
+                    fill = Color.Lerp(new Color(1f, 0.85f, 0.25f), new Color(1f, 0.33f, 0.20f), (ratio - 0.5f) * 2f);
+                }
+                if (!boosting && ratio >= 0.995f)
+                {
+                    float blink = Mathf.PingPong(Time.unscaledTime * 6f, 1f);
+                    fill = Color.Lerp(Color.white, new Color(1f, 0.35f, 0.20f), blink);
+                }
+                fill.a = 1f;
+                DrawPanel(new Rect(bar.x + 2f, bar.y + 2f, (bar.width - 4f) * ratio, bar.height - 4f), fill);
+            }
+
+            // 条上方提示文字
+            var labelRect = new Rect(bar.x - 20f, bar.y - 20f, bar.width + 40f, 18f);
+            if (boosting)
+            {
+                float blink = Mathf.PingPong(Time.unscaledTime * 8f, 1f);
+                _chargeLabel.normal.textColor = Color.Lerp(new Color(1f, 0.92f, 0.45f), Color.white, blink);
+                GUI.Label(labelRect, "BOOST!", _chargeLabel);
+            }
+            else if (Model.Drifting)
+            {
+                if (ratio >= 0.995f)
+                {
+                    float blink = Mathf.PingPong(Time.unscaledTime * 8f, 1f);
+                    _chargeLabel.normal.textColor = Color.Lerp(Color.white, new Color(1f, 0.45f, 0.30f), blink);
+                    GUI.Label(labelRect, "满蓄！松手喷射", _chargeLabel);
+                }
+                else
+                {
+                    _chargeLabel.normal.textColor = new Color(0.90f, 0.95f, 1f, 0.92f);
+                    GUI.Label(labelRect, "蓄力中", _chargeLabel);
+                }
+            }
         }
 
         private void DrawResults(RaceEndView r)
@@ -225,6 +289,7 @@ namespace TickKart.Game
             _spectateStyle = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
             _dialLabel = MakeStyle(11, FontStyle.Bold, TextAnchor.MiddleCenter);
             _dialValue = MakeStyle(18, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _chargeLabel = MakeStyle(14, FontStyle.Bold, TextAnchor.MiddleCenter);
             _revStyle = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
             _tableHeader = MakeStyle(16, FontStyle.Bold, TextAnchor.MiddleCenter);
             _tableCell = MakeStyle(17, FontStyle.Normal, TextAnchor.MiddleCenter);

@@ -57,9 +57,9 @@ Tuning MakeTuning() {
     t.DRIFT_CHARGE_TIME = 1.2f;
     t.DRIFT_MIN_SPEED = 5.f;
     t.DRIFT_MIN_STEER = 0.2f;
-    t.DRIFT_DECEL_START = 10.f;
-    t.DRIFT_DECEL_END = 20.f;
-    t.DRIFT_TURN_GAIN = 1.35f;
+    t.DRIFT_DECEL_START = 5.f;
+    t.DRIFT_DECEL_END = 10.f;
+    t.DRIFT_TURN_GAIN = 1.2f;
     t.BOOST_TIME = 1.5f;
     t.BOOST_MAX_SPEED_FACTOR = 1.3f;
     t.BOOST_ACCEL = 15.f;
@@ -68,6 +68,10 @@ Tuning MakeTuning() {
     t.CAR_RADIUS = 1.2f;
     t.CAR_LOSS = 0.85f;
     t.TURN_SPEED_FACTOR = 22.f / 30.f;
+    t.DRIFT_SLIP_MAX = 0.70f;
+    t.DRIFT_SLIP_BUILD = 6.f;
+    t.DRIFT_SLIP_RECOVER = 18.f;
+    t.DRIFT_COUNTER_GAIN = 0.4f;
     return t;
 }
 
@@ -273,6 +277,7 @@ TEST(Vehicle, DriftEntryConditions) {
         s.Step();
         EXPECT_EQ((int)s.k.drift_state, 1);  // 进入 DriftCharging
         EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);   // 进入当 tick 不计 drift_t
+        EXPECT_EQ((int)s.k.drift_dir, 1);    // 锁定甩尾方向
         EXPECT_NE(s.k.flags & 1, 0);         // bit0 漂移键
         EXPECT_EQ(s.k.flags & 2, 0);
     }
@@ -284,32 +289,31 @@ TEST(Vehicle, DriftCharge36TicksAndDecelRamp) {
     s.in.throttle = 1.f;
     s.in.steer = 0.3f;
     s.in.buttons = 1;
-    // 第 1 tick 进入：drift_t=0，手刹 10 m/s² → 30 - 10/30 ≈ 29.667
+    // 第 1 tick 进入：drift_t=0，手刹 5 m/s² → 30 - 5/30 ≈ 29.833
     s.Step();
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);
-    EXPECT_NEAR(s.k.speed, 30.f - 10.f / 30.f, 0.01f);
-    // 再 35 tick：drift_t=35/30 未满；手刹 10→~19.7 m/s² 线性递增，全油门持续掉速
+    EXPECT_NEAR(s.k.speed, 30.f - 5.f / 30.f, 0.01f);
+    // 再 35 tick：drift_t=35/30 未满；手刹 5→~9.86 m/s² 线性递增，全油门净加速 +5.5→+0.64 → 速度回到约 30.0
     s.Step(35);
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 35.f / 30.f, 1e-3f);
-    EXPECT_NEAR(s.k.speed, 24.42f, 0.05f);
-    EXPECT_LT(s.k.speed, 25.f);
-    // 第 37 tick：累计 36 次 → 1.2s 满蓄（容差判定），约 24.10
+    EXPECT_NEAR(s.k.speed, 30.0f, 0.05f);
+    // 第 37 tick：累计 36 次 → 1.2s 满蓄（容差判定），满蓄手刹 10 m/s² → 约 29.67
     s.Step();
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
-    EXPECT_NEAR(s.k.speed, 24.1f, 0.06f);
-    // 满蓄后继续全油门按住：手刹 20 m/s²（净减速 20-10.5=9.5）→ 0.3s 后约 21.25，0.5s 后约 16.5
-    s.Step(9);
+    EXPECT_NEAR(s.k.speed, 30.f - 10.f / 30.f, 0.05f);
+    // 满蓄后继续全油门按住：手刹 10 m/s² < 全油门净加速 10.5 → 净 +0.5 m/s²，速度维持约 29.8~30
+    s.Step(30);
     EXPECT_EQ((int)s.k.drift_state, 1);
-    EXPECT_NEAR(s.k.speed, 21.25f, 0.1f);
+    EXPECT_NEAR(s.k.speed, 29.82f, 0.05f);
+    EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
+    // 松开油门仍按住漂移键：DRAG 1.5 + 手刹 10 = 11.5 m/s² → 0.5s 掉 5.75
+    s.in.throttle = 0.f;
+    float v0 = s.k.speed;
     s.Step(15);
-    EXPECT_EQ((int)s.k.drift_state, 1);
-    EXPECT_NEAR(s.k.speed, 16.5f, 0.1f);
-    // 再 1s 约 7.0，再 1s 拖停；仍保持蓄力态直到松手
-    s.Step(30);
-    EXPECT_NEAR(s.k.speed, 7.f, 0.1f);
-    s.Step(30);
+    EXPECT_NEAR(s.k.speed, v0 - 5.75f, 0.05f);
+    s.Step(63);  // 约 2.1s 拖到 0
     EXPECT_FLOAT_EQ(s.k.speed, 0.f);
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
@@ -318,6 +322,64 @@ TEST(Vehicle, DriftCharge36TicksAndDecelRamp) {
     EXPECT_FLOAT_EQ(s.k.speed, 0.f);
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
+}
+
+TEST(Vehicle, DriftSlipBuildsLockedDirectionCounterSteerAndRecovery) {
+    auto track = MakeSquareTrack(500.f);
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+    s.in.throttle = 1.f;
+    s.in.steer = 1.f;
+    s.in.buttons = 1;
+    // 0.5s 漂移：方向锁定 +1，侧滑角建立到接近稳态（约 yaw_rate/BUILD ≈ 3.1/6 ≈ 0.52，当前速度下约 0.49）
+    s.Step(15);
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_EQ((int)s.k.drift_dir, 1);
+    EXPECT_GT(s.k.slip, 0.4f);
+    EXPECT_LE(s.k.slip, s.tuning.DRIFT_SLIP_MAX + 1e-4f);
+    EXPECT_GT(s.k.yaw, 0.f);
+    // 方向锁定：松开方向键（steer=0）仍按锁定方向继续甩尾，yaw 继续增加
+    s.in.steer = 0.f;
+    float yaw0 = s.k.yaw;
+    s.Step(3);
+    EXPECT_EQ((int)s.k.drift_dir, 1);
+    EXPECT_GT(s.k.yaw, yaw0 + 0.2f);
+    EXPECT_GT(s.k.slip, 0.4f);
+    // 反打方向：转向倍率收窄到 DRIFT_COUNTER_GAIN=0.4（弧线拉宽）
+    s.in.steer = 1.f;
+    float y1 = s.k.yaw;
+    s.Step();
+    float dy_grip = s.k.yaw - y1;
+    s.in.steer = -1.f;
+    float y2 = s.k.yaw;
+    s.Step();
+    float dy_counter = s.k.yaw - y2;
+    EXPECT_GT(dy_grip, 0.f);
+    EXPECT_GT(dy_counter, 0.f);
+    EXPECT_NEAR(dy_counter / dy_grip, s.tuning.DRIFT_COUNTER_GAIN, 0.05f);
+    // 松开漂移键（未满蓄）：回 Normal，方向锁解除，侧滑角快速回正
+    s.in.buttons = 0;
+    s.Step();
+    EXPECT_EQ((int)s.k.drift_state, 0);
+    EXPECT_EQ((int)s.k.drift_dir, 0);
+    s.Step(15);  // 0.5s
+    EXPECT_NEAR(s.k.slip, 0.f, 1e-3f);
+    // 左漂：锁定 -1，侧滑角为负，yaw 减小
+    Sim1 l(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+    l.in.throttle = 1.f;
+    l.in.steer = -1.f;
+    l.in.buttons = 1;
+    l.Step(10);
+    EXPECT_EQ((int)l.k.drift_dir, -1);
+    EXPECT_LT(l.k.slip, -0.3f);
+    EXPECT_LT(l.k.yaw, 0.f);
+    // 低速漂移侧滑角更小（grip 随速度下降）
+    Sim1 slow(track, MakeKart(0.f, 0.f, 0.f, 10.f));
+    slow.in.throttle = 1.f;
+    slow.in.steer = 1.f;
+    slow.in.buttons = 1;
+    slow.Step(10);
+    EXPECT_EQ((int)slow.k.drift_state, 1);
+    EXPECT_LT(slow.k.slip, l.k.slip * -1.f + 0.01f);
 }
 
 TEST(Vehicle, DriftReleaseNotChargedNoBoost) {
@@ -334,6 +396,7 @@ TEST(Vehicle, DriftReleaseNotChargedNoBoost) {
     EXPECT_EQ((int)s.k.drift_state, 0);  // 回 Normal
     EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);   // 无 Boost
     EXPECT_EQ(s.k.flags & 2, 0);
+    EXPECT_EQ((int)s.k.drift_dir, 0);    // 方向锁解除
     EXPECT_LE(s.k.speed, before + (12.f - 1.5f) / 30.f + 0.01f);  // 仅正常油门，无 Boost 突增
     s.Step(10);
     EXPECT_EQ((int)s.k.drift_state, 0);
@@ -349,7 +412,9 @@ TEST(Vehicle, DriftFullyChargedReleaseBoosts) {
     s.Step(37);  // 进入 + 36 tick 蓄满
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
-    float charged = s.k.speed;  // ≈24.1
+    float charged = s.k.speed;  // 漂移摩擦掉速：30 → 约 29.67（满蓄手刹 10 m/s²）
+    EXPECT_GT(charged, 29.5f);
+    EXPECT_LT(charged, 29.8f);
     // 松手立即 Boost：进入当 tick 不扣 boost_t，当 tick 即享受 Boost 推力 +0.85
     s.in.buttons = 0;
     s.in.steer = 0.f;
@@ -358,8 +423,11 @@ TEST(Vehicle, DriftFullyChargedReleaseBoosts) {
     EXPECT_FLOAT_EQ(s.k.boost_t, 1.5f);
     EXPECT_NE(s.k.flags & 2, 0);
     EXPECT_NEAR(s.k.speed, charged + (15.f + 12.f - 1.5f) / 30.f, 0.02f);
+    // Boost 期间侧滑角快速回正
+    s.Step(15);
+    EXPECT_NEAR(s.k.slip, 0.f, 1e-3f);
     // 共 45 tick Boost（含进入 tick），封顶 39
-    for (int i = 0; i < 43; ++i) {
+    for (int i = 0; i < 28; ++i) {
         s.Step();
         EXPECT_EQ((int)s.k.drift_state, 2);
         EXPECT_LE(s.k.speed, 39.0001f);
@@ -482,6 +550,9 @@ TEST(Sim, StepRejectsInvalidArgsAndTracksProgress) {
     bad = MakeTuning();
     bad.DRIFT_MIN_STEER = 0.f;  // 唯一允许为 0 的字段
     EXPECT_EQ(sim_step(&k, 1, &in, track.data(), (int)track.size(), &bad, 1.f / 30.f), 0);
+    bad = MakeTuning();
+    bad.DRIFT_SLIP_MAX = 0.f;
+    EXPECT_EQ(sim_step(&k, 1, &in, track.data(), (int)track.size(), &bad, 1.f / 30.f), -3);
     EXPECT_EQ(sim_step(&k, 1, &in, nullptr, 0, &t, 1.f / 30.f), -4);
     // 正常 tick 后写入投影进度与 flags
     KartState p = MakeKart(0.f, 0.f, 0.f, 10.f);
@@ -495,6 +566,8 @@ TEST(Sim, StepRejectsInvalidArgsAndTracksProgress) {
     EXPECT_EQ((int)p.reserved, 0);
     EXPECT_FLOAT_EQ(p.y, 0.f);
     EXPECT_EQ((int)p.flags, 0);
+    EXPECT_FLOAT_EQ(p.slip, 0.f);
+    EXPECT_EQ((int)p.drift_dir, 0);
     // 倒车 flags bit2
     KartState r = MakeKart(0.f, 50.f, 0.f, -2.f);
     KartInput br{0.f, 0.f, 1.f, 0};

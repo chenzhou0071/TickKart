@@ -1,7 +1,7 @@
 # TickKart C++ Bot（S2：v2 快照 + 比赛事件 + 赛道自动驾驶）
 
 无头测试客户端（S2）：走完整 TCP 控制面 + UDP 实时面，链接 `simcore`（protocol/sim 零重复实现）
-与 `server/luaclib/kcp` 的同一份 vendor ikcp。支持 v2 快照（每车 29B，含 speed/laps_done/rank/drift_state/flags）、
+与 `server/luaclib/kcp` 的同一份 vendor ikcp。支持 v2 快照（每车 30B，含 speed/laps_done/rank/drift_state/flags/drift_charge）、
 比赛事件（`lap`/`finish`/`rank_change`/`race_end`/`room_kicked`）、`--autopilot track` 赛道纯追踪自动驾驶
 （读 `shared/tracks/track01.json`，按槽位奇偶取 ±1.5m 车道）与完赛后的观战选择（`--finish-action`）。
 
@@ -48,7 +48,7 @@ tickkart_bot --kcp-test 100 [--loss 0.3] [--delay 100] [--udp-host X]
 2. UDP：发 `HELLO`（ch=0, type=0, token_hash=token）绑定地址
 3. 30Hz 发 `INPUT`（count=1，帧：tick=seq, steer=steer_i8, throttle=args, brake=0, buttons=0）；autopilot 时每帧用最新快照自身位姿计算转向/油门/刹车
 4. TCP 心跳与比赛事件：服务端每 5s 发 `{type:"ping",t:..}`，bot 立即回 `{type:"pong",t:..}`（t 回显）；15s 无 pong 服务端会断开并暂离。普通模式比赛循环每轮用 `tcp_service()` 非阻塞排空 TCP 帧（`lap`/`finish`/`rank_change`/`race_end`/`room_kicked`）：自己完赛收 `finish{rank,time_ms}` 打印 `BOT_FINISH` 并按 `--finish-action` 自动发送观战选择；收 `race_end` 打印 `BOT_RACE_END` 并退出循环；收 `room_kicked` 打印 `BOT_KICKED`
-5. 收 `SNAPSHOT` v2（tick, n, n×29B KartState：id/x/y/z/yaw/speed/last_input_tick/laps_done/rank/drift_state/flags），累计本车移动距离/最高速度，每秒打印 `slot` 对应车位姿、圈数、名次与丢包计数
+5. 收 `SNAPSHOT` v2（tick, n, n×30B KartState：id/x/y/z/yaw/speed/last_input_tick/laps_done/rank/drift_state/flags/drift_charge），累计本车移动距离/最高速度，每秒打印 `slot` 对应车位姿、圈数、名次与丢包计数
 6. 到时/收到 `race_end` 打印 `BOT_DONE ... laps= rank= ... race_end=ok|NO|NO_RESULT` 并退出：
    - 收到 `race_end` 且结果中能查到本车名次（`my_rank > 0`）：退出码 0；
    - 收到 `race_end` 但查不到本车（`race_end=NO_RESULT`）：退出码 3；

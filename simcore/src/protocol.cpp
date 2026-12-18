@@ -1,7 +1,7 @@
 #include "simcore/protocol.h"
 #include <string.h>
 
-static_assert(sizeof(SnapshotKart) == TC_KART_WIRE_SIZE, "SnapshotKart must be packed 29B (wire layout)");
+static_assert(sizeof(SnapshotKart) == TC_KART_WIRE_SIZE, "SnapshotKart must be packed 30B (wire layout)");
 static_assert(sizeof(KartInput) == 13, "KartInput must be packed 13B (wire layout)");
 
 namespace {
@@ -109,6 +109,7 @@ int tc_encode_snapshot(uint8_t* out, int cap, uint32_t tick, const SnapshotKart*
         put_u8(p++, k.rank);
         put_u8(p++, k.drift_state);
         put_u8(p++, k.flags);
+        put_u8(p++, k.drift_charge);
     }
     return need;
 }
@@ -133,6 +134,7 @@ int tc_decode_snapshot(const uint8_t* in, int len, uint32_t* tick, SnapshotKart*
         k.rank = get_u8(p++);
         k.drift_state = get_u8(p++);
         k.flags = get_u8(p++);
+        k.drift_charge = get_u8(p++);
     }
     if (tick) *tick = t;
     if (out_n) *out_n = n;

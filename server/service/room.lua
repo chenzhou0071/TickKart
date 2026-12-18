@@ -129,8 +129,9 @@ end
 
 local function send_snapshot()
 	local n = #karts
-	-- v2 快照 = u32 tick, u8 n, n×SnapshotKart(29B)；udp_rt 只发给已绑定 UDP 的玩家
-	local blob = string.pack("<I4B", tick_count, n) .. race.pack_snapshot_karts(karts, n)
+	-- v2 快照 = u32 tick, u8 n, n×SnapshotKart(30B，含 drift_charge 蓄力进度)；udp_rt 只发给已绑定 UDP 的玩家
+	local charge_time = (current_tuning and current_tuning.DRIFT_CHARGE_TIME) or 1.2
+	local blob = string.pack("<I4B", tick_count, n) .. race.pack_snapshot_karts(karts, n, charge_time)
 	local pids = {}
 	for i, m in ipairs(members) do
 		pids[i] = m.pid

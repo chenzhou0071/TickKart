@@ -58,6 +58,8 @@ namespace TickKart.Game
         private LocalInput _input;
         private KartView[] _racers;
         private Camera _cam;
+        private float _baseFov = 60f;
+        private float _camDist = 10f;
         private StreamWriter _logWriter;
         private string _logPath;
 
@@ -189,6 +191,7 @@ namespace TickKart.Game
         {
             _startedAt = Now;
             _cam = Camera.main;
+            if (_cam != null) _baseFov = _cam.fieldOfView;
             _sim = new NetSimulator { DelayMs = simDelayMs, LossPct = simLossPct };
             _udp = new UdpRt { Simulator = _sim };
             _udp.OnSnapshot += HandleSnapshot;
@@ -1106,7 +1109,7 @@ namespace TickKart.Game
                 KartView r = _racers[id];
                 if (r == null) continue;
                 if (!r.gameObject.activeSelf) r.gameObject.SetActive(true);
-                r.Apply(k.X, k.Y, k.Z, k.Yaw, k.Speed, k.Extrapolated);
+                r.Apply(k.X, k.Y, k.Z, k.Yaw, k.Speed, k.Extrapolated, k.DriftState, k.Flags, k.DriftCharge);
 
                 // 平滑度统计：逐渲染帧位移/转角（验收用）
                 var pos = new Vector3(k.X, k.Y, k.Z);
@@ -1359,6 +1362,9 @@ namespace TickKart.Game
                     hm.Rank = k.Rank > 0 ? k.Rank : 1;
                     hm.KartCount = _sampledCount;
                     hm.SpeedMps = k.Speed;
+                    hm.Drifting = k.DriftState == 1;
+                    hm.Boosting = k.DriftState == 2;
+                    hm.DriftCharge = HudMath.ChargeRatio(k.DriftCharge);
                 }
                 else
                 {
@@ -1366,6 +1372,9 @@ namespace TickKart.Game
                     hm.Rank = 1;
                     hm.KartCount = _sampledCount;
                     hm.SpeedMps = 0f;
+                    hm.Drifting = false;
+                    hm.Boosting = false;
+                    hm.DriftCharge = 0f;
                 }
                 hm.ShowTimer = !_raceOver;
             }
@@ -1378,6 +1387,9 @@ namespace TickKart.Game
                 hm.Rank = 1;
                 hm.KartCount = 0;
                 hm.SpeedMps = 0f;
+                hm.Drifting = false;
+                hm.Boosting = false;
+                hm.DriftCharge = 0f;
                 hm.ShowTimer = false;
             }
             hm.CountdownText = ComputeCountdownText(now);
@@ -1591,6 +1603,7 @@ namespace TickKart.Game
                     _cam.transform.position = Vector3.Lerp(_cam.transform.position, closeDesired, closeK);
                     Quaternion closeRot = Quaternion.LookRotation(center - _cam.transform.position, Vector3.up);
                     _cam.transform.rotation = Quaternion.Slerp(_cam.transform.rotation, closeRot, 1f - Mathf.Exp(-6f * Time.deltaTime));
+                    _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, _baseFov, 1f - Mathf.Exp(-5f * Time.deltaTime));
                     return;
                 }
             }
@@ -1599,7 +1612,13 @@ namespace TickKart.Game
             KartView target = _racers[viewSlot];
             if (target == null || !target.gameObject.activeSelf) return;
             Transform t = target.transform;
-            Vector3 desired = t.position - t.forward * 10f + Vector3.up * 4.6f;
+            // 漂移/Boost 时略拉广 FOV 并拉远追尾距离，强化速度感（街机风格）
+            byte driftState = 0;
+            if (viewSlot < _sampledCount) driftState = _sampled[viewSlot].DriftState;
+            float wantFov = _baseFov + (driftState == 1 ? 8f : (driftState == 2 ? 14f : 0f));
+            _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, wantFov, 1f - Mathf.Exp(-5f * Time.deltaTime));
+            _camDist = Mathf.Lerp(_camDist, driftState == 2 ? 11.5f : 10f, 1f - Mathf.Exp(-5f * Time.deltaTime));
+            Vector3 desired = t.position - t.forward * _camDist + Vector3.up * 4.6f;
             float k = 1f - Mathf.Exp(-6f * Time.deltaTime);
             _cam.transform.position = Vector3.Lerp(_cam.transform.position, desired, k);
             Vector3 look = t.position + Vector3.up * 1.1f + t.forward * 3f;

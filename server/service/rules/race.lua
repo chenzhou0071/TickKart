@@ -11,7 +11,8 @@ M.TUNING_FIELDS = {
 	"OVERSPEED_DECEL", "TURN_RATE", "GRIP_MIN", "DRIFT_CHARGE_TIME", "DRIFT_MIN_SPEED",
 	"DRIFT_MIN_STEER", "DRIFT_DECEL_START", "DRIFT_DECEL_END", "DRIFT_TURN_GAIN",
 	"BOOST_TIME", "BOOST_MAX_SPEED_FACTOR", "BOOST_ACCEL", "WALL_LOSS", "WALL_COOLDOWN",
-	"CAR_RADIUS", "CAR_LOSS", "TURN_SPEED_FACTOR",
+	"CAR_RADIUS", "CAR_LOSS", "TURN_SPEED_FACTOR", "DRIFT_SLIP_MAX", "DRIFT_SLIP_BUILD",
+	"DRIFT_SLIP_RECOVER", "DRIFT_COUNTER_GAIN",
 }
 
 local function is_finite(v)
@@ -43,7 +44,7 @@ function M.validate_tuning(t)
 	return true
 end
 
--- 92B：23 个 f32 按 TUNING_FIELDS 顺序打包（调用方保证已通过 validate_tuning）。
+-- 108B：27 个 f32 按 TUNING_FIELDS 顺序打包（调用方保证已通过 validate_tuning）。
 -- Lua 5.4 string.pack 不支持重复计数（<22f 会报 invalid format option），故动态生成格式串。
 function M.pack_tuning(t)
 	local args = {}
@@ -66,22 +67,22 @@ function M.make_karts(spawns, length, n)
 			s = sp.s / length,
 			drift_t = 0, boost_t = 0, wall_cd = 0,
 			laps_done = 0, next_cp = 1, rank = i, drift_state = 0, flags = 0,
-			seg = 0xFFFF, reserved = 0,
+			seg = 0xFFFF, reserved = 0, slip = 0, drift_dir = 0,
 		}
 	end
 	return karts
 end
 
--- n×50B：<BfffffI4ffffBBBBBHH
+-- n×55B：<BfffffI4ffffBBBBBHHfb
 function M.pack_karts(karts, n)
 	local parts = {}
 	for i = 1, n do
 		local k = karts[i]
-		parts[i] = string.pack("<BfffffI4ffffBBBBBHH",
+		parts[i] = string.pack("<BfffffI4ffffBBBBBHHfb",
 			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
 			k.last_input_tick or 0, k.s or 0, k.drift_t or 0, k.boost_t or 0, k.wall_cd or 0,
 			k.laps_done or 0, k.next_cp or 1, k.rank or i, k.drift_state or 0, k.flags or 0,
-			k.seg or 0xFFFF, k.reserved or 0)
+			k.seg or 0xFFFF, k.reserved or 0, k.slip or 0, k.drift_dir or 0)
 	end
 	return table.concat(parts)
 end
@@ -90,13 +91,14 @@ function M.unpack_karts(blob, n)
 	local karts = {}
 	for i = 1, n do
 		local id, x, y, z, yaw, speed, lit, s, drift_t, boost_t, wall_cd,
-			laps_done, next_cp, rank, drift_state, flags, seg, reserved =
-			string.unpack("<BfffffI4ffffBBBBBHH", blob, (i - 1) * 50 + 1)
+			laps_done, next_cp, rank, drift_state, flags, seg, reserved, slip, drift_dir =
+			string.unpack("<BfffffI4ffffBBBBBHHfb", blob, (i - 1) * 55 + 1)
 		karts[i] = {
 			id = id, x = x, y = y, z = z, yaw = yaw, speed = speed,
 			last_input_tick = lit, s = s, drift_t = drift_t, boost_t = boost_t, wall_cd = wall_cd,
 			laps_done = laps_done, next_cp = next_cp, rank = rank,
 			drift_state = drift_state, flags = flags, seg = seg, reserved = reserved,
+			slip = slip, drift_dir = drift_dir,
 		}
 	end
 	return karts
@@ -112,14 +114,26 @@ function M.pack_inputs(inputs, n)
 	return table.concat(parts)
 end
 
--- n×29B：<BfffffI4BBBB（不含外层 u32 tick + u8 n）
-function M.pack_snapshot_karts(karts, n)
+-- 蓄力进度量化到 0..255（仅 DriftCharging 有值）：floor(ratio*255 + 0.5)，0 与满蓄为精确端点
+local function charge_byte(k, charge_time)
+	if (k.drift_state or 0) ~= 1 then
+		return 0
+	end
+	local r = (k.drift_t or 0) / charge_time
+	if r < 0 then r = 0 elseif r > 1 then r = 1 end
+	return math.floor(r * 255 + 0.5)
+end
+
+-- n×30B：<BfffffI4BBBBB（不含外层 u32 tick + u8 n）；charge_time 缺省 1.2 与默认 tuning 一致
+function M.pack_snapshot_karts(karts, n, charge_time)
+	charge_time = charge_time or 1.2
 	local parts = {}
 	for i = 1, n do
 		local k = karts[i]
-		parts[i] = string.pack("<BfffffI4BBBB",
+		parts[i] = string.pack("<BfffffI4BBBBB",
 			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
-			k.last_input_tick or 0, k.laps_done or 0, k.rank or i, k.drift_state or 0, k.flags or 0)
+			k.last_input_tick or 0, k.laps_done or 0, k.rank or i, k.drift_state or 0, k.flags or 0,
+			charge_byte(k, charge_time))
 	end
 	return table.concat(parts)
 end

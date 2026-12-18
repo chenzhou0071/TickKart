@@ -3,7 +3,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* pack(1)：内存布局即 blob 格式（KartState=50B / KartInput=13B / Tuning=92B） */
+/* pack(1)：内存布局即 blob 格式（KartState=55B / KartInput=13B / Tuning=108B） */
 #pragma pack(push, 1)
 typedef struct {
     uint8_t id;
@@ -22,6 +22,8 @@ typedef struct {
     uint8_t flags;       /* bit0 漂移键；bit1 Boost；bit2 倒车；bit3 完赛隐藏（不参与车车碰撞）；bit4-7 预留 */
     uint16_t seg;        /* 投影缓存段索引；0xFFFF=无缓存 */
     uint16_t reserved;
+    float slip;          /* 侧滑角 rad：速度方向 = yaw - slip（漂移时车头指向弯内） */
+    int8_t drift_dir;    /* 漂移锁定方向：-1 左 / +1 右 / 0 未锁定 */
 } KartState;
 typedef struct { float steer; float throttle; float brake; uint8_t buttons; } KartInput;
 typedef struct {
@@ -48,6 +50,10 @@ typedef struct {
     float CAR_RADIUS;
     float CAR_LOSS;
     float TURN_SPEED_FACTOR; /* 普通态满打转向时极速倍率（漂移蓄力/Boost 不减上限） */
+    float DRIFT_SLIP_MAX;    /* 漂移最大侧滑角 rad（车头与速度方向最大夹角） */
+    float DRIFT_SLIP_BUILD;  /* 侧滑角建立速率 1/s（越大甩尾越快） */
+    float DRIFT_SLIP_RECOVER;/* 非漂移态侧滑角回正速率 1/s */
+    float DRIFT_COUNTER_GAIN;/* 漂移中反打方向时的转向倍率系数（1=不减速，0=完全拉直） */
 } Tuning;
 #pragma pack(pop)
 /* 返回 0=OK；-1 空指针/数量；-2 dt 非法；-3 tuning 非法；-4 track 非法 */

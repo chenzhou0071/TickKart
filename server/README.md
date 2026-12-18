@@ -13,7 +13,7 @@
 | `service/room_mgr.lua` | 按 key 管理/隔离房间，满 4 人拒绝（`ROOM_FULL`） |
 | `service/room.lua` | 房间状态机（Ready/Countdown/Racing/Finished/Results）：30Hz tick 调 `tickkart_core` v2、快照广播、发车格/3s 倒计时、`lap`/`finish`/`rank_change`/`race_end` 事件、名次稳定排序与完赛名次固化、超时结算、Results 5s 后回 Ready、赛末仍 offline 自动踢出（`room_kicked`） |
 | `service/hotfix.lua` | 数值热重载服务：每 1s 检查 `config.TUNING_PATH`，解析+校验成功后递增版本并推送 `tuning_update` 给订阅房间；失败打印 `TUNING_RELOAD_FAIL` 并保留旧值 |
-| `service/rules/tuning.lua` | 23 项玩法数值（极速/加速/刹车/倒车/漂移/Boost/撞墙撞车/转向等，唯一数值来源） |
+| `service/rules/tuning.lua` | 27 项玩法数值（极速/加速/刹车/倒车/漂移/Boost/撞墙撞车/转向等，唯一数值来源） |
 | `service/rules/race.lua` | 规则纯函数：数值校验与打包、发车状态、检查点/圈事件与稳定名次、完赛与结果表 |
 | `service/rules/track.lua` | 赛道数据加载/校验/TKT1 blob 打包（`shared/tracks/track01.json` → `tickkart_core` 赛道初始化） |
 | `service/udp_rt.lua` | UDP 9002 实时网关：HELLO 绑定、INPUT 转发、SNAPSHOT 下发、5s 无包暂离扫描 |
@@ -57,7 +57,7 @@ cd server
 - TCP 9001：`u32 大端长度 + UTF-8 JSON`。
   - 上行：`login{name?, token?}` → `session{player_id, token, udp_port}`（带旧 token 为断线重连）；`join_room{key, animal?}` → `room_joined`（满员 `ROOM_FULL`、开赛后 `IN_RACE`）；`set_animal{animal}`（仅 `Ready`/`Countdown` 可改，成功广播 `room_state`；未进房 `NOT_IN_ROOM`、非法值 `BAD_ANIMAL`、比赛中 `IN_RACE`）；`ready` → `room_state`/`countdown{seconds:3}`/`race_start{track, slot, timeout_s, spectator?}`；`finish_action{action:"spectate"}`（仅 `Racing` 且已完赛者：隐藏自身并转为观战未完赛者；错误码 `NOT_IN_ROOM`/`NOT_RACING`/`NOT_FINISHED`/`BAD_ACTION`）；`pong{t}`。`room_state` 含 `state`（`Ready|Countdown|Racing|Finished|Results`）与 `members[{id,name,ready,offline,animal}]`（`animal` 白名单 `fika/mimi/mochi/pudding`，缺省/非法回退 `fika`，暂离/重连保留）。
   - 下行事件（广播）：`lap{id, laps_done, lap_ms}`、`finish{id, rank, time_ms}`、`rank_change{changes:[{id, from, to}]}`（名次实际变化才发）、`race_end{reason:"all_finished"|"timeout", race_time_ms, results:[...]}`（结果按开赛名单全部 slot，含离场/被踢/超时未完赛）；单播：`room_kicked{reason:"race_end_offline"}`（赛末仍 offline 自动踢出，被踢者收不到本局 `race_end`）；心跳 `ping{t}` ↔ `pong{t}`（服务端每 5s 发 ping，15s 无 pong 断开并暂离）。
-- UDP 9002：16B 小端头（`<HBBIII`: magic `0x544B`、ver `2`、ch、seq、ack、token_hash）+ payload；ch=0 首字节 `0=HELLO`、`1=INPUT`（每帧 8B：`<I4bBBB` tick/steer/throttle/brake/buttons，可冗余多帧取最新）、`2=SNAPSHOT`（v2：`tick + n + 每车 29B`：id/x/y/z/yaw/speed/last_input_tick/laps_done/rank/drift_state/flags）；ch=1 为 KCP 包。
+- UDP 9002：16B 小端头（`<HBBIII`: magic `0x544B`、ver `2`、ch、seq、ack、token_hash）+ payload；ch=0 首字节 `0=HELLO`、`1=INPUT`（每帧 8B：`<I4bBBB` tick/steer/throttle/brake/buttons，可冗余多帧取最新）、`2=SNAPSHOT`（v2：`tick + n + 每车 30B`：id/x/y/z/yaw/speed/last_input_tick/laps_done/rank/drift_state/flags/drift_charge）；ch=1 为 KCP 包。
 
 参数见 `service/config.lua`：
 
@@ -78,8 +78,8 @@ cd server
 
 ## 数值热重载（hotfix）
 
-- `service/hotfix.lua` 启动时读取 `config.TUNING_PATH` 并打印 `TUNING_LOAD version=1 max_speed=30`；房间启动时 `subscribe` 当前表，把 23 项数值打包为 23×f32（92B）传入 `tickkart_core`。
-- 运行中每 1s 轮询文件内容，变化则解析并校验（23 项字段齐全且为有限数；除 `DRIFT_MIN_STEER >= 0` 外均须 > 0；`DRIFT_DECEL_END >= DRIFT_DECEL_START`）：
+- `service/hotfix.lua` 启动时读取 `config.TUNING_PATH` 并打印 `TUNING_LOAD version=1 max_speed=30`；房间启动时 `subscribe` 当前表，把 27 项数值打包为 27×f32（108B）传入 `tickkart_core`。
+- 运行中每 1s 轮询文件内容，变化则解析并校验（27 项字段齐全且为有限数；除 `DRIFT_MIN_STEER >= 0` 外均须 > 0；`DRIFT_DECEL_END >= DRIFT_DECEL_START`）：
   - 成功：版本 +1，向所有订阅房间推送 `tuning_update`（下一 tick 生效，不重启/不断线），日志 `TUNING_RELOAD version=<n> max_speed=<v>` 与各房间 `ROOM_TUNING_UPDATE <key> max_speed=<v>`；
   - 失败（语法错误/缺字段/非法值）：保留旧值继续运行，日志 `TUNING_RELOAD_FAIL err=...`。
 - 直接修改 `server/service/rules/tuning.lua` 保存即可；`test/test_hotfix.lua` 覆盖成功推送与非法内容保留旧值。
@@ -102,7 +102,7 @@ python3 tools/smoke/dod_s1.py all      # S1：房间隔离/重连宽限/心跳�
 python3 tools/smoke/dod_s2.py all      # S2：4 人完整 2 圈 + 观战/掉线/赛末踢出/再开一局；约 5 分钟
 ```
 
-单测（gtest 25 例 + 5 个 Lua 规则测试）：
+单测（gtest 26 例 + 5 个 Lua 规则测试）：
 
 ```bash
 ./simcore/build/tests

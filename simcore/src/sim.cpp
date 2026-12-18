@@ -4,9 +4,9 @@
 #include <cmath>
 #include <cstring>
 
-static_assert(sizeof(KartState) == 50, "KartState must be packed 50B");
+static_assert(sizeof(KartState) == 55, "KartState must be packed 55B");
 static_assert(sizeof(KartInput) == 13, "KartInput must be packed 13B");
-static_assert(sizeof(Tuning) == 92, "Tuning must be 23 x f32 = 92B");
+static_assert(sizeof(Tuning) == 108, "Tuning must be 27 x f32 = 108B");
 
 namespace {
 
@@ -18,9 +18,9 @@ constexpr uint8_t FLAG_HIDDEN = 8u;  // bit3：完赛隐藏（不参与车车碰
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 bool tuning_valid(const Tuning* t) {
-    float f[23];
+    float f[27];
     std::memcpy(f, t, sizeof(f));
-    for (int i = 0; i < 23; ++i) {
+    for (int i = 0; i < 27; ++i) {
         if (!std::isfinite(f[i])) return false;
         if (i == 11) {  // DRIFT_MIN_STEER 唯一允许为 0
             if (!(f[i] >= 0.f)) return false;
@@ -50,8 +50,10 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
         if (drift_key && std::fabs(steer) >= t.DRIFT_MIN_STEER && k.speed >= t.DRIFT_MIN_SPEED) {
             k.drift_state = DRIFT_CHARGING;
             k.drift_t = 0.f;  // 进入当 tick 不计入 drift_t
+            k.drift_dir = steer < 0.f ? -1 : 1;  // 锁定甩尾方向，之后只按方向反打调弧线
         }
     } else if (k.drift_state == DRIFT_CHARGING) {
+        if (k.drift_dir == 0) k.drift_dir = steer < 0.f ? -1 : 1;  // 兜底：直接构造的蓄力态
         if (!drift_key) {
             if (k.drift_t >= t.DRIFT_CHARGE_TIME - 1e-4f) {
                 k.drift_state = DRIFT_BOOST;
@@ -61,11 +63,13 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
                 k.drift_state = DRIFT_NORMAL;
                 k.drift_t = 0.f;
             }
+            k.drift_dir = 0;
         } else {
             float nt = k.drift_t + dt;
             k.drift_t = nt < t.DRIFT_CHARGE_TIME ? nt : t.DRIFT_CHARGE_TIME;
         }
     } else if (k.drift_state == DRIFT_BOOST) {
+        k.drift_dir = 0;
         k.boost_t -= dt;
         if (k.boost_t <= 1e-4f) {
             k.drift_state = DRIFT_NORMAL;
@@ -75,6 +79,7 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
         k.drift_state = DRIFT_NORMAL;
         k.drift_t = 0.f;
         k.boost_t = 0.f;
+        k.drift_dir = 0;
     }
 
     // 2) 纵向输入分支
@@ -121,11 +126,33 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     }
 
     // 3) 转向与位置积分（倒车转向同向）
+    // 漂移蓄力：按锁定的 drift_dir 转向（不依赖当前 steer 方向），反打只按比例收窄转向倍率拉宽弧线；
+    // 车头 yaw 甩向弯内，速度方向 vel_yaw = yaw - slip 滞后，形成夸张街机侧滑姿态。
     float grip = t.GRIP_MIN + (1.f - t.GRIP_MIN) * std::fmin(std::fabs(k.speed) / t.MAX_SPEED, 1.f);
-    float turn_gain = (k.drift_state == DRIFT_CHARGING) ? t.DRIFT_TURN_GAIN : 1.f;
-    k.yaw += steer * t.TURN_RATE * grip * turn_gain * dt;
-    k.x += std::sin(k.yaw) * k.speed * dt;
-    k.z += std::cos(k.yaw) * k.speed * dt;
+    float yaw_rate;
+    if (k.drift_state == DRIFT_CHARGING) {
+        float mod = 1.f;
+        if (steer * (float)k.drift_dir < 0.f) {
+            mod = 1.f - (1.f - t.DRIFT_COUNTER_GAIN) * std::fabs(steer);
+        }
+        yaw_rate = (float)k.drift_dir * t.TURN_RATE * grip * t.DRIFT_TURN_GAIN * mod;
+    } else {
+        yaw_rate = steer * t.TURN_RATE * grip;
+    }
+    k.yaw += yaw_rate * dt;
+    if (k.drift_state == DRIFT_CHARGING) {
+        // 一阶惯性建立（精确离散解，稳态 = yaw_rate / DRIFT_SLIP_BUILD）并限制最大侧滑角
+        const float decay = std::exp(-t.DRIFT_SLIP_BUILD * dt);
+        const float target = yaw_rate / t.DRIFT_SLIP_BUILD;
+        k.slip = clampf(k.slip * decay + target * (1.f - decay),
+                        -t.DRIFT_SLIP_MAX, t.DRIFT_SLIP_MAX);
+    } else {
+        k.slip *= std::exp(-t.DRIFT_SLIP_RECOVER * dt);
+        if (std::fabs(k.slip) < 1e-4f) k.slip = 0.f;
+    }
+    const float vel_yaw = k.yaw - k.slip;
+    k.x += std::sin(vel_yaw) * k.speed * dt;
+    k.z += std::cos(vel_yaw) * k.speed * dt;
 
     // 4) 投影 / 瞬移防线 / 检查点圈数（tc_track_advance）
     if (k.wall_cd > 0.f) {
@@ -235,6 +262,7 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
         k.flags = flags;
         k.y = 0.f;
         k.reserved = 0;
+        if (k.drift_state != DRIFT_CHARGING) k.drift_dir = 0;
     }
     return 0;
 }

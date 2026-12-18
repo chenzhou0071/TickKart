@@ -96,7 +96,7 @@ namespace TickKart.EditModeTests
                 new Protocol.KartState
                 {
                     Id = 0, X = 0f, Y = 0f, Z = 0f, Yaw = 0f, Speed = 30f, LastInputTick = 11,
-                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 5,
+                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 5, DriftCharge = 96,
                 }
             }, 1.0, rtt);
             buf.Push(4, new[]
@@ -104,7 +104,7 @@ namespace TickKart.EditModeTests
                 new Protocol.KartState
                 {
                     Id = 0, X = 3f, Y = 0f, Z = 0f, Yaw = 0f, Speed = 30f, LastInputTick = 14,
-                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 6,
+                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 6, DriftCharge = 200,
                 }
             }, 1.1, rtt);
 
@@ -117,6 +117,7 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(2, sampled[0].Rank);
             Assert.AreEqual(1, sampled[0].DriftState);
             Assert.AreEqual(5, sampled[0].Flags);
+            Assert.AreEqual(96, sampled[0].DriftCharge);
         }
 
         // S2：外推与定格帧取最新帧的离散字段
@@ -129,7 +130,7 @@ namespace TickKart.EditModeTests
                 new Protocol.KartState
                 {
                     Id = 0, X = 5f, Y = 0f, Z = 7f, Yaw = 0f, Speed = 30f, LastInputTick = 40,
-                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 3,
+                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 3, DriftCharge = 77,
                 }
             }, 1.0, 0.04f);
 
@@ -141,6 +142,7 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(1, sampled[0].Rank);
             Assert.AreEqual(2, sampled[0].DriftState);
             Assert.AreEqual(3, sampled[0].Flags);
+            Assert.AreEqual(77, sampled[0].DriftCharge);
 
             buf.Sample(1.25, sampled); // >100ms 定格
             Assert.IsTrue(buf.NetworkWarning);
@@ -148,6 +150,7 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(7f, sampled[0].Z, 1e-4f);
             Assert.AreEqual(2, sampled[0].LapsDone);
             Assert.AreEqual(3, sampled[0].Flags);
+            Assert.AreEqual(77, sampled[0].DriftCharge);
         }
     }
 }

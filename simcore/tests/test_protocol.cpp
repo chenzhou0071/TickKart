@@ -104,18 +104,18 @@ TEST(Protocol, InputGolden) {
 TEST(Protocol, SnapshotGolden) {
     const std::string json = slurp(GOLDEN_JSON);
     ASSERT_FALSE(json.empty());
-    ASSERT_EQ(50, (int)sizeof(KartState));     // 模拟态 50B，不上线
+    ASSERT_EQ(55, (int)sizeof(KartState));     // 模拟态 55B，不上线
     ASSERT_EQ(13, (int)sizeof(KartInput));
-    ASSERT_EQ(92, (int)sizeof(Tuning));        // 23 × f32
-    ASSERT_EQ(29, (int)sizeof(SnapshotKart));  // v2 快照单车线宽
+    ASSERT_EQ(108, (int)sizeof(Tuning));       // 27 × f32
+    ASSERT_EQ(30, (int)sizeof(SnapshotKart));  // v2 快照单车线宽
     ASSERT_EQ(2, TC_VERSION);
 
     SnapshotKart k = {};
     k.id = 1; k.x = 1.5f; k.y = 0.f; k.z = -2.0f; k.yaw = 0.5f; k.speed = 3.0f; k.last_input_tick = 6;
-    k.laps_done = 1; k.rank = 2; k.drift_state = 1; k.flags = 1;
+    k.laps_done = 1; k.rank = 2; k.drift_state = 1; k.flags = 1; k.drift_charge = 128;
     uint8_t buf[64] = {};
     int n = tc_encode_snapshot(buf, (int)sizeof buf, 7, &k, 1);
-    ASSERT_EQ(34, n);  // 5 + 29
+    ASSERT_EQ(35, n);  // 5 + 30
     expect_bytes(golden_hex(json, "snapshot"), buf, n);
 
     uint32_t tick = 0;
@@ -135,6 +135,7 @@ TEST(Protocol, SnapshotGolden) {
     EXPECT_EQ(2, (int)out.rank);
     EXPECT_EQ(1, (int)out.drift_state);
     EXPECT_EQ(1, (int)out.flags);
+    EXPECT_EQ(128, (int)out.drift_charge);
 
-    EXPECT_EQ(-1, tc_encode_snapshot(buf, 33, 7, &k, 1));  // 缓冲不足
+    EXPECT_EQ(-1, tc_encode_snapshot(buf, 34, 7, &k, 1));  // 缓冲不足
 }

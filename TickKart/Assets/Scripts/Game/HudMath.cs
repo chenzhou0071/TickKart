@@ -61,6 +61,12 @@ namespace TickKart.Game
             return speedMps < -0.05f;
         }
 
+        /// <summary>快照 drift_charge 字节（0..255）→ 蓄力比例 0..1（HUD 蓄力条用）。</summary>
+        public static float ChargeRatio(byte charge)
+        {
+            return Mathf.Clamp01(charge / 255f);
+        }
+
         /// <summary>
         /// 速度表指针角度（GUI 顺时针为正，0° 指向 12 点）：0 km/h → -135°（左下），150 km/h → +135°（右下）；
         /// 倒车指针指到 0（-135°）。

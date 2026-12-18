@@ -13,14 +13,16 @@ skynet.start(function()
 
     -- ---------- tuning 校验与打包 ----------
     assert(race.validate_tuning(default_tuning) == true, "default tuning must be valid")
-    assert(#race.TUNING_FIELDS == 23, "TUNING_FIELDS must have 23 fields")
+    assert(#race.TUNING_FIELDS == 27, "TUNING_FIELDS must have 27 fields")
     local tun = race.pack_tuning(default_tuning)
-    assert(#tun == 92, "tuning blob must be 92B")
-    local vals = { string.unpack("<" .. string.rep("f", 23), tun) }
+    assert(#tun == 108, "tuning blob must be 108B")
+    local vals = { string.unpack("<" .. string.rep("f", 27), tun) }
     assert(math.abs(vals[1] - default_tuning.MAX_SPEED) < 1e-4, "tuning[1] MAX_SPEED")
     assert(math.abs(vals[11] - default_tuning.DRIFT_MIN_SPEED) < 1e-4, "tuning[11] DRIFT_MIN_SPEED")
     assert(math.abs(vals[12] - default_tuning.DRIFT_MIN_STEER) < 1e-4, "tuning[12] DRIFT_MIN_STEER")
     assert(math.abs(vals[23] - default_tuning.TURN_SPEED_FACTOR) < 1e-4, "tuning[23] TURN_SPEED_FACTOR")
+    assert(math.abs(vals[24] - default_tuning.DRIFT_SLIP_MAX) < 1e-4, "tuning[24] DRIFT_SLIP_MAX")
+    assert(math.abs(vals[27] - default_tuning.DRIFT_COUNTER_GAIN) < 1e-4, "tuning[27] DRIFT_COUNTER_GAIN")
     assert(math.abs(default_tuning.TURN_SPEED_FACTOR - 22.0 / 30.0) < 1e-6, "turn speed cap 22 m/s")
 
     local function clone_tuning(overrides)
@@ -44,6 +46,10 @@ skynet.start(function()
     assert(ok == nil and tostring(err):find("DRIFT_MIN_STEER"), "negative DRIFT_MIN_STEER rejected")
     ok, err = race.validate_tuning(clone_tuning({ TURN_SPEED_FACTOR = 0 }))
     assert(ok == nil and tostring(err):find("TURN_SPEED_FACTOR"), "TURN_SPEED_FACTOR=0 rejected")
+    ok, err = race.validate_tuning(clone_tuning({ DRIFT_SLIP_MAX = 0 }))
+    assert(ok == nil and tostring(err):find("DRIFT_SLIP_MAX"), "DRIFT_SLIP_MAX=0 rejected")
+    ok, err = race.validate_tuning(clone_tuning({ DRIFT_COUNTER_GAIN = -0.5 }))
+    assert(ok == nil and tostring(err):find("DRIFT_COUNTER_GAIN"), "negative DRIFT_COUNTER_GAIN rejected")
     ok, err = race.validate_tuning(clone_tuning({ DRIFT_DECEL_START = 16, DRIFT_DECEL_END = 15 }))
     assert(ok == nil and tostring(err):find("DRIFT_DECEL_END"), "END < START rejected")
     local t_missing = clone_tuning()
@@ -51,7 +57,7 @@ skynet.start(function()
     ok, err = race.validate_tuning(t_missing)
     assert(ok == nil and tostring(err):find("DRAG"), "missing field rejected")
 
-    -- ---------- 发车初始化 / KartState 50B 打包往返 ----------
+    -- ---------- 发车初始化 / KartState 55B 打包往返 ----------
     local track = track_rules.load("track01")
     local n = 4
     local karts = race.make_karts(track.spawns, track.length, n)
@@ -66,9 +72,10 @@ skynet.start(function()
         assert(k.laps_done == 0 and k.next_cp == 1 and k.rank == i, "initial progress")
         assert(k.drift_t == 0 and k.boost_t == 0 and k.wall_cd == 0, "initial timers")
         assert(k.drift_state == 0 and k.flags == 0 and k.seg == 0xFFFF and k.reserved == 0, "initial misc")
+        assert(k.slip == 0 and k.drift_dir == 0, "initial slip/drift_dir")
     end
     local kb = race.pack_karts(karts, n)
-    assert(#kb == n * 50, "karts blob size")
+    assert(#kb == n * 55, "karts blob size")
     local unpacked = race.unpack_karts(kb, n)
     assert(#unpacked == n, "unpacked count")
     for i = 1, n do
@@ -93,19 +100,30 @@ skynet.start(function()
             and math.abs(br - inputs[i].brake) < 1e-6 and bt == inputs[i].buttons, "input roundtrip")
     end
 
-    -- ---------- 快照单车 29B 打包 ----------
+    -- ---------- 快照单车 30B 打包 ----------
     karts[1].laps_done = 2
     karts[1].rank = 1
-    karts[1].drift_state = 2
+    karts[1].drift_state = 1
+    karts[1].drift_t = 0.6
     karts[1].flags = 3
     karts[1].last_input_tick = 123
+    karts[2].drift_state = 2 -- Boost 非蓄力态：charge 必须为 0
+    karts[2].drift_t = 0.9
     local sb = race.pack_snapshot_karts(karts, n)
-    assert(#sb == n * 29, "snapshot karts blob size")
-    local id, x, y, z, yaw, speed, lit, laps, rank, ds, fl = string.unpack("<BfffffI4BBBB", sb)
+    assert(#sb == n * 30, "snapshot karts blob size")
+    local id, x, y, z, yaw, speed, lit, laps, rank, ds, fl, ch = string.unpack("<BfffffI4BBBBB", sb)
     assert(id == 0 and math.abs(x - karts[1].x) < 1e-5 and math.abs(z - karts[1].z) < 1e-5
         and math.abs(yaw - karts[1].yaw) < 1e-5 and speed == 0 and lit == 123
-        and laps == 2 and rank == 1 and ds == 2 and fl == 3, "snapshot kart fields")
-    assert(string.unpack("<B", sb, 30) == 1, "snapshot kart 1 starts at byte 30")
+        and laps == 2 and rank == 1 and ds == 1 and fl == 3, "snapshot kart fields")
+    assert(ch == 128, "drift_charge 0.6/1.2 -> 128, got " .. tostring(ch))
+    assert(string.unpack("<B", sb, 31) == 1, "snapshot kart 1 starts at byte 31")
+    assert(string.unpack("<B", sb, 60) == 0, "boost state drift_charge must be 0")
+    karts[1].drift_t = 1.2
+    local full = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", full, 30) == 255, "full charge -> 255")
+    karts[1].drift_t = 0.5 -- 自定义 charge_time 参数同样生效
+    local custom = race.pack_snapshot_karts(karts, 1, 1.0)
+    assert(string.unpack("<B", custom, 30) == 128, "custom charge_time 0.5/1.0 -> 128")
 
     local race_slots = {
         { pid = 101, name = "A" }, { pid = 102, name = "B" },

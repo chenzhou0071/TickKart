@@ -20,7 +20,7 @@ namespace TickKart.Net
         public const byte MsgSnapshot = 2;
 
         public const int HeaderSize = 16;
-        public const int KartWireSize = 29;
+        public const int KartWireSize = 30;
         public const int InputWireSize = 8; // u32 tick + i8 steer + u8 throttle + u8 brake + u8 buttons
 
         public struct Header
@@ -31,13 +31,13 @@ namespace TickKart.Net
             public uint TokenHash;
         }
 
-        /// <summary>快照里的一辆车（线上 29B：u8 id + 5×f32 + u32 last_input_tick + 4×u8 离散状态）。</summary>
+        /// <summary>快照里的一辆车（线上 30B：u8 id + 5×f32 + u32 last_input_tick + 5×u8 离散状态，末字节为漂移蓄力 0..255）。</summary>
         public struct KartState
         {
             public byte Id;
             public float X, Y, Z, Yaw, Speed;
             public uint LastInputTick;
-            public byte LapsDone, Rank, DriftState, Flags;
+            public byte LapsDone, Rank, DriftState, Flags, DriftCharge;
         }
 
         /// <summary>编码 16B 包头：magic(2) version(1) channel(1) seq(4) ack(4) token_hash(4)。</summary>
@@ -132,7 +132,7 @@ namespace TickKart.Net
             return true;
         }
 
-        /// <summary>编码 SNAPSHOT payload：u32 tick, u8 n, n×KartState(29B，小端逐字段)。</summary>
+        /// <summary>编码 SNAPSHOT payload：u32 tick, u8 n, n×KartState(30B，小端逐字段)。</summary>
         public static byte[] EncodeSnapshot(uint tick, KartState[] karts)
         {
             if (karts == null) throw new ArgumentNullException(nameof(karts));
@@ -155,6 +155,7 @@ namespace TickKart.Net
                 buf[p++] = k.Rank;
                 buf[p++] = k.DriftState;
                 buf[p++] = k.Flags;
+                buf[p++] = k.DriftCharge;
             }
             return buf;
         }
@@ -194,6 +195,7 @@ namespace TickKart.Net
                 k.Rank = data[p++];
                 k.DriftState = data[p++];
                 k.Flags = data[p++];
+                k.DriftCharge = data[p++];
                 outKarts[i] = k;
             }
             tick = t;

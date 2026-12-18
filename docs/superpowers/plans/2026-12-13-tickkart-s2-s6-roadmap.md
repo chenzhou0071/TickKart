@@ -1,7 +1,7 @@
 # TickKart S2–S6 路线计划（任务级）
 
 > 本文档是 S2–S6 的持久化备忘与任务清单，防止跨会话遗忘。
-> 每个阶段执行前须先完成「spec 展开」（把设计文档 §6 要点写成正式 spec 并存档），再按 writing-plans 生成与 S1 同级的详细计划（含代码与 TDD 步骤），最后逐任务实施。
+> 每个阶段执行前须先完成「spec 展开」（把设计文档 §6 要点写成正式 spec 并存档），再按 writing-plans 生成该阶段实施计划（**自 S3 起计划只写任务拆分、接口、行为约束与验证标准，不预写完整代码**；S2 为最后一份完整代码粒度计划），最后逐任务实施。
 > 设计依据：`docs/superpowers/specs/2026-12-13-tickkart-server-design.md`；S1 详细计划：`docs/superpowers/plans/2026-12-13-tickkart-s1-networking.md`。
 
 ## 全局约束（各阶段通用，同 S1）
@@ -22,20 +22,20 @@
 
 **依赖**：S1 的 room tick、sim_core blob 管线、快照协议。
 
-> **进度（2026-12-15）**：S2 正式 spec 已写入 `docs/superpowers/specs/2026-12-15-tickkart-s2-vehicle-progress-design.md`（待用户审阅）。已敲定：倒车 6 m/s（20% 极速）、漂移蓄力递增手刹减速（4→15 m/s²，按越久越猛）、8 检查点均分、赛道 track01 多弯环道周长约 1001 m（22 顶点圆角，最小半径 22.2 m，3 圈约 1.8–2 分钟）、RACE_TIMEOUT_S=240s、协议 v2、tuning 22 项（88B）热重载；客户端 S2 带迷你 IMGUI 大厅/准备面板与战绩结算弹窗（S6 做完整大厅+历史战绩页），赛中 offline 即 abandoned（其余完赛提前结算），赛中重连保留房间座位并观战（鼠标左键上一人/右键下一人）且完赛时照常弹出结果，赛末仍未回来者自动踢出房间（收不到本局弹窗，结果仅留 S6 战绩页查看）。下一步：writing-plans 生成 S2 详细计划。**（2026-12-16 补充，用户确认）S2 计划 Task11/12 在右上角「剩余时间」面板正下方加入 IMGUI 基础小地图（赛道轮廓 + 本机朝向箭头 + 其他车辆圆点，观战时高亮目标并随左/右键切换；不改协议）；S6-3 再统一优化 HUD/小地图 UI 与美术风格。**（2026-12-16 更新）S2 Task 1 已完成并提交（`a0426a2`：`track01.json` 路宽 12 m、四车单排按路宽四等分均匀发车格）；BlueFlash 卡丁车模型（4 配色 FBX，`TickKart/Assets/Art/Karts/BlueFlash/`，Resources 桥接预置体 `TickKart/Assets/Resources/Karts/Kart_*.prefab`）已交付并接入工程，S2 客户端车辆渲染改用真车模（新增 `KartView`，按 slot 选配色，车轮按 speed/滚动半径绕本地 X 轴旋转；S2 计划 Task10/12 已同步）；**（2026-12-17 更新）四位 BlueFlash 角色（Fika/Mimi/Mochi/Pudding × 4 色共 16 个 FBX，带 `Idle_Stand`/`Kart_Seated` 动画）已导入 `TickKart/Assets/Art/Characters/BlueFlash/` 并生成 `TickKart/Assets/Resources/Characters/<Name>_<Color>.prefab`（Task 12 接入）；** 场景/UI 美术仍留 S6。**（2026-12-17 补充，用户确认）正式 UI 在 S6 拆成「大厅 / 房间 / 游戏」三个独立界面（参考 QQ 飞车），S2 仍用 IMGUI 迷你大厅/房间面板叠在场景上。**
+> **进度（2026-12-15）**：S2 正式 spec 已写入 `docs/superpowers/specs/2026-12-15-tickkart-s2-vehicle-progress-design.md`（待用户审阅）。已敲定：倒车 6 m/s（20% 极速）、漂移蓄力递增手刹减速（4→15 m/s²，按越久越猛）、8 检查点均分、赛道 track01 多弯环道周长约 1001 m（22 顶点圆角，最小半径 22.2 m，3 圈约 1.8–2 分钟）、RACE_TIMEOUT_S=240s、协议 v2、tuning 22 项（88B）热重载；客户端 S2 带迷你 IMGUI 大厅/准备面板与战绩结算弹窗（S6 做完整大厅+历史战绩页），赛中 offline 即 abandoned（其余完赛提前结算），赛中重连保留房间座位并观战（鼠标左键上一人/右键下一人）且完赛时照常弹出结果，赛末仍未回来者自动踢出房间（收不到本局弹窗，结果仅留 S6 战绩页查看）。下一步：writing-plans 生成 S2 详细计划。**（2026-12-16 补充，用户确认）S2 计划 Task11/12 在右上角「剩余时间」面板正下方加入 IMGUI 基础小地图（赛道轮廓 + 本机朝向箭头 + 其他车辆圆点，观战时高亮目标并随左/右键切换；不改协议）；S6-3 再统一优化 HUD/小地图 UI 与美术风格。**（2026-12-16 更新）S2 Task 1 已完成并提交（`a0426a2`：`track01.json` 路宽 12 m、四车单排按路宽四等分均匀发车格）；BlueFlash 卡丁车模型（4 配色 FBX，`TickKart/Assets/Art/Karts/BlueFlash/`，Resources 桥接预置体 `TickKart/Assets/Resources/Karts/Kart_*.prefab`）已交付并接入工程，S2 客户端车辆渲染改用真车模（新增 `KartView`，按 slot 选配色，车轮按 speed/滚动半径绕本地 X 轴旋转；S2 计划 Task10/12 已同步）；**（2026-12-17 更新）四位 BlueFlash 角色（Fika/Mimi/Mochi/Pudding × 4 色共 16 个 FBX，带 `Idle_Stand`/`Kart_Seated` 动画）已导入 `TickKart/Assets/Art/Characters/BlueFlash/` 并生成 `TickKart/Assets/Resources/Characters/<Name>_<Color>.prefab`（Task 12 接入）；** 场景/UI 美术仍留 S6。**（2026-12-17 补充，用户确认）正式 UI 在 S6 拆成「大厅 / 房间 / 游戏」三个独立界面（参考 QQ 飞车），S2 仍用 IMGUI 迷你大厅/房间面板叠在场景上。** **（2026-12-18 更新，S2 完成）S2 详细计划（本地文档，`.gitignore` 忽略）已全部实施完成：当前 track01 为 F1 风格 38 段环道（3447 点 / 1723.61m / 路宽 14m / 8 检查点），`TOTAL_LAPS=2`（2 圈制）、`RACE_TIMEOUT_S=240`、`RESULTS_DURATION_S=5`，漂移手刹减速最终值 `DRIFT_DECEL_START=5`→`DRIFT_DECEL_END=10`（原草案 4→15、S2 末 10→20 均已调整；后升级为街机式侧滑甩尾：方向锁/侧滑角/反打收弧/转向倍率 1.2/满蓄 1.2s 松手 Boost 1.5s，快照 30B 含 `drift_charge`，tuning 27 项 108B，客户端含蓄力条与漂移表现）；DoD §10.2 九条验收通过（4 人完整 2 圈 + 观战/掉线/赛末踢出、名次、圈数、撞墙撞车、漂移/倒车、数值热重载、公网联机、工具脚本、大厅观战踢出），验收报告（本地文档，`.gitignore` 忽略）见 `docs/superpowers/reports/2026-12-15-s2-acceptance.md`；S2 spec/plan/report 均未入库。**
 
 ### 任务清单
 
 | # | 任务 | 关键文件/接口 | 验收 |
 |---|---|---|---|
-| S2-1 | 赛道数据管线：Unity 编辑器工具（粗轮廓顶点圆角 + 0.5m 等弧长采样、弧长表、路宽、起终点、检查点 8 个、重生点、道具箱空表）导出 JSON schema v1 | `TickKart/Assets/Scripts/TrackAuthoring/*`、`shared/tracks/track01.json` | 导出文件通过 schema 校验（弧长单调、闭合误差 <0.1m）；服务端加载后打印总长 |
-| S2-2 | sim：进度投影模块（缓存上帧段索引 + 窗口搜索 + 兜底全局搜索 + 回绕 Δs 判定） | `simcore/src/track.cpp`、`include/simcore/track.h` | gtest：正向跨线、倒车跨线、瞬移回拉、抄近道（检查点未过不计圈）全部通过 |
-| S2-3 | sim：完整载具模型（油门/刹车/阻力/转向随速衰减/漂移状态机 Normal→Charging≥1.2s→Boost 1.5s+30%，漂移蓄力期间手刹减速随蓄力时长递增 4→15 m/s²（只减到 0，满蓄后继续按住持续掉速）/撞墙沿墙滑动×0.75/车车圆形碰撞×0.85；倒车：停稳后继续按住 S/↓ 缓慢倒车，倒车极速要低，松开逐渐回 0，速度下限由 0 改为 −REVERSE_MAX） | `simcore/src/sim.cpp` | gtest：并排撞车双方减速、贴墙滑行不穿墙、漂移蓄力期间降速且满蓄放涡轮、倒车从停稳进入且极速封顶/松键回零、帧率无关（固定 dt） |
-| S2-4 | 协议 v2：快照增量字段（speed、laps_done、rank、drift_state、buttons 状态位）；黄金样本更新（C++/C# 双端测试同步） | `simcore/include/simcore/protocol.h`、`shared/vectors/golden.json` | 双端黄金测试全绿 |
-| S2-5 | room 比赛状态机落地 Lua：Ready→Countdown→Racing→Finished(全员完赛或超时 240s)→Results；3 圈制；名次稳定排序（完赛者按时间定死）；lap/rank_change/finish/race_end 事件；赛中 offline 即 abandoned（其余完赛提前结算），赛中重连观战，赛末仍 offline 自动踢出房间（不发 race_end） | `server/service/room.lua`、`server/service/rules/race.lua`、`server/service/agent.lua` | Lua 规则单测（skynet test service）：排序、回绕圈数、完赛名次固化、离线提前结算、赛末踢出但保留结果条目 |
-| S2-6 | 数值配置表热重载：`server/service/rules/tuning.lua` + hotfix 注入 | 同上 | 比赛中改极速 reload，下一 tick 生效且房间不掉线 |
-| S2-7 | 客户端表现：赛道占位渲染（按 JSON 生成路面带/护栏）、车辆使用 BlueFlash 卡丁车模型（4 配色按 slot 选模，车轮按 speed 本地旋转；S6 再补车手与场景模型）、本车第三人称相机与观战切换（鼠标左键上一人/右键下一人）、简单 HUD（左上圈数/名次、开局中央 3-2-1 倒计时、右上角 240s 剩余时间、右上剩余时间下方基础小地图〔赛道轮廓+本机朝向箭头+其他车圆点，观战高亮目标；S6 再优化 UI〕、右下角圆形速度表、战绩结算弹窗）、迷你大厅/准备 IMGUI 面板（S6 替换为完整大厅+战绩页面） | `TickKart/Assets/Scripts/Game/TrackVisual.cs`、`KartView.cs`、`Hud.cs`、`Minimap.cs`、`LobbyPanel.cs` | 2 客户端从面板进房准备、完整跑完 3 圈并在结算面板看到战绩；速度表指针随加速/漂移/Boost/倒车变化；右上剩余时间下方显示基础小地图且本机标记随车移动、观战切换目标时高亮同步；赛中重连观战且可切换视角 |
-| S2-8 | 端到端验收：4 人（2 真人+2 bot）完整比赛；超车名次即时变化；跨终点圈数正确；撞墙撞车减速可感知 | — | 记录到验收报告（`docs/superpowers/reports/`） |
+| S2-1 | ✅ 已完成 — 赛道数据管线：Unity 编辑器工具（直道/圆弧段序列 + 0.5m 等弧长重采样、弧长表、路宽、起终点、检查点 8 个、重生点、道具箱空表）导出 JSON schema v1；当前 38 段 F1 风格环道（3447 点 / 1723.61m / 路宽 14m / 最小转弯半径 13m） | `TickKart/Assets/Scripts/TrackAuthoring/*`、`shared/tracks/track01.json` | 导出文件通过 schema 校验（弧长单调、闭合误差 <0.1m）；服务端加载后打印总长 |
+| S2-2 | ✅ 已完成 — sim：进度投影模块（缓存上帧段索引 + 窗口搜索 + 兜底全局搜索 + 回绕 Δs 判定） | `simcore/src/track.cpp`、`include/simcore/track.h` | gtest：正向跨线、倒车跨线、瞬移回拉、抄近道（检查点未过不计圈）全部通过 |
+| S2-3 | ✅ 已完成 — sim：完整载具模型（油门/刹车/阻力/转向随速衰减/漂移状态机 Normal→Charging≥1.2s→Boost 1.5s+30%，漂移蓄力期间手刹减速随蓄力时长递增 5→10 m/s²（最终数值，替代早期 4→15、10→20 方案），只减到 0，满蓄后继续按住持续掉速/撞墙沿墙滑动×0.75/车车圆形碰撞×0.85；倒车：停稳后继续按住 S/↓ 缓慢倒车，倒车极速 6 m/s，松开逐渐回 0，速度下限由 0 改为 −REVERSE_MAX） | `simcore/src/sim.cpp` | gtest：并排撞车双方减速、贴墙滑行不穿墙、漂移蓄力期间降速且满蓄放涡轮、倒车从停稳进入且极速封顶/松键回零、帧率无关（固定 dt） |
+| S2-4 | ✅ 已完成 — 协议 v2：快照增量字段（speed、laps_done、rank、drift_state、flags 状态位，现 30B/车 含 drift_charge）；黄金样本更新（C++/C# 双端测试同步） | `simcore/include/simcore/protocol.h`、`shared/vectors/golden.json` | 双端黄金测试全绿 |
+| S2-5 | ✅ 已完成 — room 比赛状态机落地 Lua：Ready→Countdown→Racing→Finished(全员完赛或超时 240s)→Results；2 圈制（`TOTAL_LAPS=2`，由早期 3 圈草案调整）；名次稳定排序（完赛者按时间定死）；lap/rank_change/finish/race_end 事件；赛中 offline 即 abandoned（其余完赛提前结算），赛中重连观战，赛末仍 offline 自动踢出房间（不发 race_end） | `server/service/room.lua`、`server/service/rules/race.lua`、`server/service/agent.lua` | Lua 规则单测（skynet test service）：排序、回绕圈数、完赛名次固化、离线提前结算、赛末踢出但保留结果条目 |
+| S2-6 | ✅ 已完成 — 数值配置表热重载：`server/service/rules/tuning.lua`（现 27 项）+ `hotfix.lua` 轮询注入 | 同上 | 比赛中改极速 reload，下一 tick 生效且房间不掉线 |
+| S2-7 | ✅ 已完成 — 客户端表现：赛道占位渲染（按 JSON 生成路面带/护栏）、车辆使用 BlueFlash 卡丁车模型（4 配色按 slot 选模，车轮按 speed 本地旋转；S6 再补车手与场景模型）、本车第三人称相机与观战切换（鼠标左键上一人/右键下一人）、HUD（左上圈数/名次、开局中央 3-2-1 倒计时、右上角 240s 剩余时间、右上剩余时间下方基础小地图〔赛道轮廓+本机朝向箭头+其他车圆点，观战高亮目标；S6 再优化 UI〕、右下角圆形速度表、战绩结算弹窗）、迷你大厅/准备 IMGUI 面板（S6 替换为完整大厅+战绩页面） | `TickKart/Assets/Scripts/Game/TrackVisual.cs`、`KartView.cs`、`Hud.cs`、`Minimap.cs`、`LobbyPanel.cs` | 2 客户端从面板进房准备、完整跑完 2 圈并在结算面板看到战绩；速度表指针随加速/漂移/Boost/倒车变化；右上剩余时间下方显示基础小地图且本机标记随车移动、观战切换目标时高亮同步；赛中重连观战且可切换视角 |
+| S2-8 | ✅ 已完成 — 端到端验收：4 人（2 真人+2 bot）完整比赛；超车名次即时变化；跨终点圈数正确；撞墙撞车减速可感知 | — | 记录到验收报告（`docs/superpowers/reports/2026-12-15-s2-acceptance.md`，本地） |
 
 ### spec 展开时需敲定
 
@@ -140,6 +140,6 @@
 ## 阶段间固定流程（每阶段开始前执行）
 
 1. 基于设计文档 §6 与本文档的「spec 展开时需敲定」清单，写正式 spec → `docs/superpowers/specs/<date>-<stage>-design.md`，用户审阅。
-2. 用 writing-plans 生成该阶段详细计划（TDD、代码级步骤）→ `docs/superpowers/plans/<date>-<stage>.md`，用户审阅。
+2. 用 writing-plans 生成该阶段实施计划（**自 S3 起计划只写任务拆分、接口、行为约束与验证标准，不预写完整代码**；S2 为最后一份完整代码粒度计划）→ `docs/superpowers/plans/<date>-<stage>.md`，用户审阅。
 3. 逐任务执行：每任务完成后汇报 + 等用户指令；阶段末跑 DoD 验收 → 验收报告入 `docs/superpowers/reports/`。
 4. 验收通过后进入下一阶段。

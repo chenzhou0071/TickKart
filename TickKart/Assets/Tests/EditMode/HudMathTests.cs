@@ -51,6 +51,14 @@ namespace TickKart.EditModeTests
         }
 
         [Test]
+        public void ChargeRatio_MapsDriftChargeByteToUnitRange()
+        {
+            Assert.AreEqual(0f, HudMath.ChargeRatio(0), 1e-5f);
+            Assert.AreEqual(128f / 255f, HudMath.ChargeRatio(128), 1e-5f);
+            Assert.AreEqual(1f, HudMath.ChargeRatio(255), 1e-5f);
+        }
+
+        [Test]
         public void RaceTime_FormatsTenthsTruncated()
         {
             Assert.AreEqual("00:00.0", HudMath.FormatRaceTime(0));
