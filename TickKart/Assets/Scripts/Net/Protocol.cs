@@ -31,7 +31,7 @@ namespace TickKart.Net
             public uint TokenHash;
         }
 
-        /// <summary>快照里的一辆车（线上 30B：u8 id + 5×f32 + u32 last_input_tick + 5×u8 离散状态，末字节为漂移蓄力 0..255）。</summary>
+        /// <summary>快照里的一辆车（线上 30B：u8 id + 5×f32 + u32 last_input_tick + 5×u8 离散状态，末字节为集气槽总进度 0..255）。</summary>
         public struct KartState
         {
             public byte Id;

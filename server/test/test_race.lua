@@ -71,7 +71,7 @@ skynet.start(function()
         assert(math.abs(k.s - sp.s / track.length) < 1e-6, "initial s")
         assert(k.laps_done == 0 and k.next_cp == 1 and k.rank == i, "initial progress")
         assert(k.drift_t == 0 and k.boost_t == 0 and k.wall_cd == 0, "initial timers")
-        assert(k.drift_state == 0 and k.flags == 0 and k.seg == 0xFFFF and k.reserved == 0, "initial misc")
+        assert(k.drift_state == 0 and k.flags == 0 and k.seg == 0xFFFF and k.drift_charge == 0, "initial misc")
         assert(k.slip == 0 and k.drift_dir == 0, "initial slip/drift_dir")
     end
     local kb = race.pack_karts(karts, n)
@@ -109,6 +109,7 @@ skynet.start(function()
     karts[1].last_input_tick = 123
     karts[2].drift_state = 2 -- Boost 非蓄力态：charge 必须为 0
     karts[2].drift_t = 0.9
+    karts[2].drift_charge = 30000 -- 即使槽非空，Boost 态也必须输出 0
     local sb = race.pack_snapshot_karts(karts, n)
     assert(#sb == n * 30, "snapshot karts blob size")
     local id, x, y, z, yaw, speed, lit, laps, rank, ds, fl, ch = string.unpack("<BfffffI4BBBBB", sb)
@@ -124,6 +125,22 @@ skynet.start(function()
     karts[1].drift_t = 0.5 -- 自定义 charge_time 参数同样生效
     local custom = race.pack_snapshot_karts(karts, 1, 1.0)
     assert(string.unpack("<B", custom, 30) == 128, "custom charge_time 0.5/1.0 -> 128")
+    -- 集气槽：非漂移态也输出已存进度（16384/65535 ≈ 0.25 -> 64）
+    karts[1].drift_state = 0
+    karts[1].drift_t = 0
+    karts[1].drift_charge = 16384
+    local stored = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", stored, 30) == 64, "stored charge 0.25 -> 64, got " .. tostring(string.unpack("<B", stored, 30)))
+    -- 漂移中：已存槽 + 本次蓄力（0.25 + 0.6/1.2=0.75 -> 191）
+    karts[1].drift_state = 1
+    karts[1].drift_t = 0.6
+    local mixed = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", mixed, 30) == 191, "stored 0.25 + drift 0.5 -> 191, got " .. tostring(string.unpack("<B", mixed, 30)))
+    -- 累加超 1 截断到 255
+    karts[1].drift_charge = 65535
+    karts[1].drift_t = 1.2
+    local clamped = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", clamped, 30) == 255, "clamped full -> 255")
 
     local race_slots = {
         { pid = 101, name = "A" }, { pid = 102, name = "B" },

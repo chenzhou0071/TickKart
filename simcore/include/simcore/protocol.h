@@ -28,7 +28,7 @@ typedef struct {
     uint8_t rank;
     uint8_t drift_state;
     uint8_t flags;
-    uint8_t drift_charge; /* 0..255 漂移蓄力进度（仅 DriftCharging 有值，供 HUD 蓄力条） */
+    uint8_t drift_charge; /* 0..255 集气槽总进度（已存槽 + 本次蓄力；Boost 态为 0，供 HUD 集气条） */
 } SnapshotKart;
 #pragma pack(pop)
 

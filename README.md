@@ -1,6 +1,6 @@
 # TickKart
 
-卡丁车联机原型（**S2 载具模拟 + 赛道进度 + 名次**）：Unity 6 客户端 + skynet（C + Lua）权威服务端。服务端权威执行完整卡丁车物理（加速/刹车/倒车/转向随速衰减/漂移蓄力与单档 Boost/撞墙撞车减速）、赛道归一化进度 + 8 检查点 + 跨终点计圈，2 圈比赛状态机（Ready→Countdown→Racing→Finished→Results）、实时名次与完赛结算、数值表热重载；客户端含多弯赛道占位渲染、BlueFlash 卡丁车与角色模型、HUD（圈数/名次/倒计时/剩余时间/圆形速度表/右上基础小地图/完赛弹窗）与迷你大厅面板、观战重连。
+卡丁车联机原型（**S2 载具模拟 + 赛道进度 + 名次**）：Unity 6 客户端 + skynet（C + Lua）权威服务端。服务端权威执行完整卡丁车物理（加速/刹车/倒车/转向随速衰减/漂移集气槽与自动 Boost/撞墙撞车减速）、赛道归一化进度 + 8 检查点 + 跨终点计圈，2 圈比赛状态机（Ready→Countdown→Racing→Finished→Results）、实时名次与完赛结算、数值表热重载；客户端含多弯赛道占位渲染、BlueFlash 卡丁车与角色模型、HUD（圈数/名次/倒计时/剩余时间/圆形速度表/右上基础小地图/完赛弹窗）与迷你大厅面板、观战重连。
 
 ## 架构
 
@@ -21,9 +21,9 @@
 
 | 路径 | 说明 |
 |---|---|
-| `TickKart/` | Unity 6000.3.21f1 工程（URP 17.3 + Input System 1.20）：`Assets/Scripts/Net/`（协议 v2/TCP/UDP/JSON）、`Sim/`（原生插件绑定）、`Game/`（NetworkRunner/LocalInput/TrackData/TrackVisual/KartView/Hud/Minimap/LobbyPanel/TrackPilot/NetSimulator）、`TrackAuthoring/`（赛道导出工具）；`Assets/Art/Karts`、`Assets/Art/Characters`、`Assets/Resources/`（BlueFlash 车模与角色 Prefab）；`Assets/Tests/EditMode`（36 例） |
+| `TickKart/` | Unity 6000.3.21f1 工程（URP 17.3 + Input System 1.20）：`Assets/Scripts/Net/`（协议 v2/TCP/UDP/JSON）、`Sim/`（原生插件绑定）、`Game/`（NetworkRunner/LocalInput/TrackData/TrackVisual/KartView/Hud/Minimap/LobbyPanel/TrackPilot/NetSimulator）、`TrackAuthoring/`（赛道导出工具）；`Assets/Art/Karts`、`Assets/Art/Characters`、`Assets/Resources/`（BlueFlash 车模与角色 Prefab）；`Assets/Tests/EditMode`（37 例） |
 | `server/` | 服务端：`skynet/`（vendor 源码+构建产物）、`service/`（Lua 服务：tcp_gate/agent/room_mgr/room/udp_rt/kcp_rt/hotfix，以及 `rules/{tuning,track,race}.lua`）、`luaclib/`（`tickkart_core.so`、`lua_kcp.so` C 模块）、`etc/config`、`test/`（test_core/track/race/hotfix/room）、`deploy/`（构建/部署脚本与 systemd 单元） |
-| `simcore/` | 服务端与客户端共享的 C++17 模拟核心：赛道投影/检查点/回绕、载具物理（漂移/Boost/碰撞/倒车）、协议 v2 编解码，Windows 产 DLL / Linux 产 `.so`，含 gtest 单测（26 例） |
+| `simcore/` | 服务端与客户端共享的 C++17 模拟核心：赛道投影/检查点/回绕、载具物理（漂移/Boost/碰撞/倒车）、协议 v2 编解码，Windows 产 DLL / Linux 产 `.so`，含 gtest 单测（27 例） |
 | `shared/` | `tracks/track01.json`（F1 风格多弯环道，3447 点 / 约 1723.6m / 路宽 14m / 8 检查点）、`vectors/golden.json`（C++/C# 双端黄金样本） |
 | `tools/bot/` | C++ 无头 bot（含 `--autopilot track` 赛道自动驾驶）、弱网/KCP 测试、N 房×M bot 压测（`tickkart_bot.exe` / `tickkart_loadtest.exe`） |
 | `tools/smoke/` | Python 冒烟与 DoD 验收脚本（`check_track.py`、`tcp_login.py`、`room_flow.py`、`udp_move.py`、`dod_s1.py`、`dod_s2.py`） |
@@ -35,11 +35,11 @@
 | 端口/协议 | 用途 |
 |---|---|
 | TCP `9001` | 控制面：u32 大端长度 + UTF-8 JSON。上行 `login`/`join_room{key,animal?}`/`ready`/`set_animal`/`finish_action{action:"spectate"}`/`pong`；下行 `session`/`room_joined`/`room_state`/`countdown`/`race_start`/`lap`/`finish`/`rank_change`/`race_end`/`room_kicked`/`error`/`ping` |
-| UDP `9002` | 实时面：16B 小端头（magic `0x544B`、ver 2、ch、seq、ack、token_hash）+ ch0 payload（`0=HELLO`、`1=INPUT` 每帧 8B、`2=SNAPSHOT` 每车 30B 小端：id/x/y/z/yaw/speed/last_input_tick/laps_done/rank/drift_state/flags/drift_charge）；ch=1 为 KCP 通道 |
+| UDP `9002` | 实时面：16B 小端头（magic `0x544B`、ver 2、ch、seq、ack、token_hash）+ ch0 payload（`0=HELLO`、`1=INPUT` 每帧 8B、`2=SNAPSHOT` 每车 30B 小端：id/x/y/z/yaw/speed/last_input_tick/laps_done/rank/drift_state/flags/drift_charge（0..255 集气槽总进度））；ch=1 为 KCP 通道 |
 
 `server/service/config.lua` 主要参数：`MAX_PLAYERS_PER_ROOM=4`、`TICK_HZ=30`、`SNAPSHOT_HZ=30`、`TOTAL_LAPS=2`、`RACE_TIMEOUT_S=240`、`RESULTS_DURATION_S=5`、`RECONNECT_GRACE_S=60`、`UDP_AWAY_S=5`、`TCP_PING_INTERVAL_S=5`、`TCP_PONG_TIMEOUT_S=15`、`TUNING_PATH="service/rules/tuning.lua"`、`ANIMALS={fika,mimi,mochi,pudding}`、`DEFAULT_ANIMAL="fika"`。
 
-玩法数值集中在 `server/service/rules/tuning.lua`（27 项，唯一数值来源，每 tick 打包 27×f32=108B 传给 sim_core）：极速 30 m/s、街机式漂移甩尾（蓄力 1.2s：锁定甩尾方向、转向倍率 1.2、侧滑角稳态约 0.52 rad、反打 0.4 倍收弧；漂移有摩擦减速，手刹 5→10 m/s²，蓄满 1.2s 速度维持约 29.7 m/s；满蓄松手 Boost 1.5s、极速 ×1.3）、倒车极速 6 m/s、撞墙 ×0.75、撞车 ×0.85、普通态转向限速 22 m/s 等。修改该文件后服务端 ≤1s 自动热重载并推送到所有房间（日志 `TUNING_RELOAD version=<n> max_speed=<v>`；非法内容打印 `TUNING_RELOAD_FAIL` 并保留旧值）。
+玩法数值集中在 `server/service/rules/tuning.lua`（27 项，唯一数值来源，每 tick 打包 27×f32=108B 传给 sim_core）：极速 30 m/s、满抓地转向角速度 2.3 rad/s、街机式漂移甩尾（锁定甩尾方向、转向倍率 1.2、侧滑角稳态约 0.46 rad、反打 0.4 倍收弧；漂移有摩擦减速，手刹按本次漂移蓄力 5→10 m/s²；漂移蓄力按集气槽累计存储：单次满蓄 1.2s 或约 2~3 次短漂移攒满，未满松手保留已存进度，攒满松手自动 Boost 1.5s 并清空槽、极速 ×1.3；HUD 集气条常驻显示累计进度与百分比）、倒车极速 6 m/s、撞墙 ×0.75、撞车 ×0.85、普通态转向限速 22 m/s 等。修改该文件后服务端 ≤1s 自动热重载并推送到所有房间（日志 `TUNING_RELOAD version=<n> max_speed=<v>`；非法内容打印 `TUNING_RELOAD_FAIL` 并保留旧值）。
 
 ## 快速开始
 
@@ -62,7 +62,7 @@ python3 tools/smoke/dod_s2.py all        # S2 DoD：4 人完整 2 圈+事件/名
                                          #        + 掉线暂离/重连观战/赛末踢出/重新进房（约 5 分钟）
 
 # 4) gtest 与 Lua 规则单测（WSL，仓库根目录）
-./simcore/build/tests                                      # 26 例全 PASS
+./simcore/build/tests                                      # 27 例全 PASS
 for t in test_core test_track test_race test_room test_hotfix; do
   sed 's/start = "main"/start = "'"$t"'"/' server/etc/config > /tmp/config.$t
   (cd server && timeout 30 ./skynet/skynet /tmp/config.$t 2>&1 | grep -aE '_OK|FAIL')
@@ -111,7 +111,7 @@ HOST=<公网IP> python3 tools/smoke/tcp_login.py     # 验证外网 TCP 连通
 - 观战不恢复驾驶：赛中掉线重连或完赛选择观战后输入被服务端忽略；观战者可用鼠标左键/右键切换目标（2 人局循环），完赛弹窗可点「观战」。
 - 开赛后新成员不能加入（`IN_RACE`）；赛中 offline 即 abandoned，赛末仍 offline 自动踢出房间（`room_kicked{reason="race_end_offline"}`）。
 - 房间不持久化（服务端重启即清空）；token 为 31bit 随机整数。
-- Unity 侧仅 EditMode 单测（33 项）；端到端验收由打包 exe 的 CLI autopilot/bot 与 `tools/smoke/dod_s2.py` 完成。
+- Unity 侧仅 EditMode 单测（37 项）；端到端验收由打包 exe 的 CLI autopilot/bot 与 `tools/smoke/dod_s2.py` 完成。
 
 ## 文档
 

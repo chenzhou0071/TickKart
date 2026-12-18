@@ -15,14 +15,14 @@ return {
     REVERSE_MAX_SPEED = 6.0,      -- m/s 倒车极速
     REVERSE_ACCEL = 6.0,          -- m/s^2 倒车加速度
     OVERSPEED_DECEL = 12.0,       -- m/s^2 超速回落减速度
-    TURN_RATE = 2.6,              -- rad/s 满抓地转向角速度
+    TURN_RATE = 2.3,              -- rad/s 满抓地转向角速度（满速瞬间≈132°/s；普通满舵稳态 22 m/s 时≈111°/s、半径约 11.4m）
     GRIP_MIN = 0.4,               -- 静止时转向效率下限
-    DRIFT_CHARGE_TIME = 1.2,      -- s 漂移满蓄时间
+    DRIFT_CHARGE_TIME = 1.2,      -- s 集气槽满槽所需蓄力时间（单次蓄满或 2~3 次短漂移累计攒满，满槽松手自动大喷）
     DRIFT_MIN_SPEED = 5.0,        -- m/s 可进入漂移的最低速度
     DRIFT_MIN_STEER = 0.2,        -- 可进入漂移的最小转向输入（唯一允许 0 的字段）
-    DRIFT_DECEL_START = 5.0,      -- m/s^2 起漂减速度（全油门净加速 +5.5 m/s²）
+    DRIFT_DECEL_START = 5.0,      -- m/s^2 起漂减速度（按本次漂移蓄力递增；跨漂移进度存入集气槽不清零）
     DRIFT_DECEL_END = 10.0,       -- m/s^2 满蓄减速度（全油门净加速 +0.5 m/s²；蓄满 1.2s 速度仍维持约 29.7~30 m/s）
-    DRIFT_TURN_GAIN = 1.2,        -- 漂移转向倍率（满速 ω≈3.1 rad/s≈178°/s、半径约 9.6m）
+    DRIFT_TURN_GAIN = 1.2,        -- 漂移转向倍率（满速 ω≈2.76 rad/s≈158°/s、半径约 10.9m）
     BOOST_TIME = 1.5,             -- s Boost 持续时间
     BOOST_MAX_SPEED_FACTOR = 1.3, -- Boost 极速倍率
     BOOST_ACCEL = 15.0,           -- m/s^2 Boost 推力
@@ -31,7 +31,7 @@ return {
     CAR_RADIUS = 1.2,             -- m 车车碰撞半径
     CAR_LOSS = 0.85,              -- 车车碰撞速度保留系数
     TURN_SPEED_FACTOR = 22.0 / 30.0, -- 普通态满打转向极速倍率（30→22 m/s；漂移蓄力/Boost 不减上限）
-    DRIFT_SLIP_MAX = 0.70,        -- rad 漂移最大侧滑角上限（约 40°；当前数值稳态约 0.52 rad≈30°）
+    DRIFT_SLIP_MAX = 0.70,        -- rad 漂移最大侧滑角上限（约 40°；当前数值稳态约 0.46 rad≈26°）
     DRIFT_SLIP_BUILD = 6.0,       -- 1/s 侧滑角建立速率（约 0.17s 甩到稳态）
     DRIFT_SLIP_RECOVER = 18.0,    -- 1/s 非漂移态侧滑角回正速率（约 0.15s 回正）
     DRIFT_COUNTER_GAIN = 0.4,     -- 漂移中反打方向转向倍率系数（全反打=基础漂移转向的 40%，拉宽弧线）

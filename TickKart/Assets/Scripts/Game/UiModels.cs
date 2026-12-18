@@ -43,9 +43,9 @@ namespace TickKart.Game
         public int Rank = 1;
         public int KartCount;
         public float SpeedMps;
-        public float DriftCharge;     // 0..1，观战目标/本机的漂移蓄力程度
+        public float DriftCharge;     // 0..1，观战目标/本机的集气槽总进度（已存 + 本次蓄力）
         public bool Drifting;         // DriftState == 1（漂移蓄力中）
-        public bool Boosting;         // DriftState == 2（满蓄释放喷射）
+        public bool Boosting;         // DriftState == 2（集气槽攒满自动喷射）
         public uint LastSnapshotTick;
         public int TimeoutSeconds = 240;
         public bool ShowTimer;        // Racing 阶段显示右上剩余时间

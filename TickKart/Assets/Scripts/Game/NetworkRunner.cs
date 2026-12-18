@@ -97,6 +97,7 @@ namespace TickKart.Game
         private double _renameReconnectAt; // >0：改名退房后延迟重连（等 leave_room 先到服务端）
         private string _joinedKey = "";
         private string _roomState = "";
+        private bool _manualReadyCancel;   // 手动点「取消准备」后保持未准备，不再被 autoReady 弹回倒计时
         private string _notice = "";       // 大厅/状态栏提示（被踢 / 房间满 / 服务器错误等）
         private string _nameForLogin = ""; // 本次 login 使用的昵称（检测手动大厅改名）
         private readonly List<MemberRow> _roomMembers = new List<MemberRow>();
@@ -422,6 +423,7 @@ namespace TickKart.Game
             _renameReconnectAt = 0;
             _inRoom = false;
             _roomState = "";
+            _manualReadyCancel = false;
             _joinedKey = "";
             _roomMembers.Clear();
             _notice = "";
@@ -637,6 +639,7 @@ namespace TickKart.Game
             _wantRoom = true;
             _joinPending = false;
             _retryJoinAt = 0;
+            _manualReadyCancel = false;
             _notice = "";
             _joinedKey = roomKey;
             _keepaliveHelloSent = false;
@@ -669,7 +672,7 @@ namespace TickKart.Game
                 _countdownStart = -1;
                 _goUntil = 0;
                 if (_raceActive || _raceEndView != null) ClearRaceState();
-                if (autoReady && _inRoom && prevState != "" && prevState != "Ready")
+                if (autoReady && _inRoom && !_manualReadyCancel && prevState != "" && prevState != "Ready")
                 {
                     SendReady(true);
                 }
@@ -683,6 +686,7 @@ namespace TickKart.Game
             _inRoom = false;
             _joinPending = false;
             _roomState = "";
+            _manualReadyCancel = false;
             _joinedKey = "";
             _roomMembers.Clear();
             _notice = reason == "race_end_offline"
@@ -1487,6 +1491,7 @@ namespace TickKart.Game
                     _joinPending = false;
                     _retryJoinAt = 0;
                     _roomState = "";
+                    _manualReadyCancel = false;
                     _joinedKey = "";
                     _roomMembers.Clear();
                     _animalSetPending = false;
@@ -1535,6 +1540,8 @@ namespace TickKart.Game
         {
             if (!_inRoom || _phase != Phase.Online) return;
             if (_roomState != "Ready" && _roomState != "Countdown") return;
+            // 手动取消准备：记住并保持未准备（服务端回 Ready/取消倒计时广播不再触发 autoReady 回弹）；再点准备恢复
+            _manualReadyCancel = !value;
             SendReady(value);
         }
 
@@ -1549,6 +1556,7 @@ namespace TickKart.Game
             _joinPending = false;
             _retryJoinAt = 0;
             _roomState = "";
+            _manualReadyCancel = false;
             _joinedKey = "";
             _roomMembers.Clear();
             ClearRaceState();

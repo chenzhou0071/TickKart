@@ -160,7 +160,7 @@ namespace TickKart.Game
             DrawDriftChargeBar(dial);
         }
 
-        /// <summary>速度表上方蓄力条：常驻空槽，漂移蓄力时按 0..1 渐增填充并显示提示文字。</summary>
+        /// <summary>速度表上方集气条：常驻显示集气槽总进度（已存蓄力 + 本次漂移蓄力），攒满松手自动喷射并清空。</summary>
         private void DrawDriftChargeBar(Rect dial)
         {
             const float barW = DialSize - 40f;
@@ -172,7 +172,7 @@ namespace TickKart.Game
             DrawPanel(bar, new Color(0.18f, 0.20f, 0.25f, 0.85f));
 
             bool boosting = Model.Boosting;
-            float ratio = boosting ? 1f : (Model.Drifting ? Mathf.Clamp01(Model.DriftCharge) : 0f);
+            float ratio = boosting ? 1f : Mathf.Clamp01(Model.DriftCharge);
             if (ratio > 0.001f)
             {
                 Color fill;
@@ -218,6 +218,11 @@ namespace TickKart.Game
                     _chargeLabel.normal.textColor = new Color(0.90f, 0.95f, 1f, 0.92f);
                     GUI.Label(labelRect, "蓄力中", _chargeLabel);
                 }
+            }
+            else if (ratio > 0.001f)
+            {
+                _chargeLabel.normal.textColor = new Color(0.90f, 0.95f, 1f, 0.92f);
+                GUI.Label(labelRect, "集气 " + Mathf.RoundToInt(ratio * 100f) + "%", _chargeLabel);
             }
         }
 

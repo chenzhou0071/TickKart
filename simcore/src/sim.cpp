@@ -55,13 +55,18 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     } else if (k.drift_state == DRIFT_CHARGING) {
         if (k.drift_dir == 0) k.drift_dir = steer < 0.f ? -1 : 1;  // 兜底：直接构造的蓄力态
         if (!drift_key) {
-            if (k.drift_t >= t.DRIFT_CHARGE_TIME - 1e-4f) {
+            // 集气槽：已存进度 + 本次蓄力累计；攒满自动喷射并清槽，未满则把进度存入槽（跨漂移不清零）
+            const float stored = (float)k.drift_charge / 65535.f;
+            const float cur = clampf(k.drift_t / t.DRIFT_CHARGE_TIME, 0.f, 1.f);
+            const float total = stored + cur;
+            k.drift_t = 0.f;
+            if (total >= 1.f - 1e-3f) {
                 k.drift_state = DRIFT_BOOST;
                 k.boost_t = t.BOOST_TIME;  // 进入当 tick 不扣减 boost_t
-                k.drift_t = 0.f;
+                k.drift_charge = 0;
             } else {
                 k.drift_state = DRIFT_NORMAL;
-                k.drift_t = 0.f;
+                k.drift_charge = (uint16_t)(clampf(total, 0.f, 1.f) * 65535.f + 0.5f);
             }
             k.drift_dir = 0;
         } else {
@@ -261,7 +266,6 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
         if (k.speed < 0.f) flags |= 4u;
         k.flags = flags;
         k.y = 0.f;
-        k.reserved = 0;
         if (k.drift_state != DRIFT_CHARGING) k.drift_dir = 0;
     }
     return 0;

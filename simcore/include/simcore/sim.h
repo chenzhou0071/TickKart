@@ -12,7 +12,7 @@ typedef struct {
     float speed;
     uint32_t last_input_tick;
     float s;         /* 归一化赛道进度 [0,1) */
-    float drift_t;   /* 当前蓄力累计秒 */
+    float drift_t;   /* 本次漂移已蓄力秒（0..DRIFT_CHARGE_TIME） */
     float boost_t;   /* Boost 剩余秒 */
     float wall_cd;   /* 撞墙减速冷却剩余秒 */
     uint8_t laps_done;
@@ -21,7 +21,7 @@ typedef struct {
     uint8_t drift_state; /* 0=Normal 1=DriftCharging 2=Boost */
     uint8_t flags;       /* bit0 漂移键；bit1 Boost；bit2 倒车；bit3 完赛隐藏（不参与车车碰撞）；bit4-7 预留 */
     uint16_t seg;        /* 投影缓存段索引；0xFFFF=无缓存 */
-    uint16_t reserved;
+    uint16_t drift_charge; /* 已存集气槽进度 0..65535（=0..1，不含本次 drift_t；满槽松手自动喷后清 0） */
     float slip;          /* 侧滑角 rad：速度方向 = yaw - slip（漂移时车头指向弯内） */
     int8_t drift_dir;    /* 漂移锁定方向：-1 左 / +1 右 / 0 未锁定 */
 } KartState;

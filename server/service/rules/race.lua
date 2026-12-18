@@ -67,7 +67,7 @@ function M.make_karts(spawns, length, n)
 			s = sp.s / length,
 			drift_t = 0, boost_t = 0, wall_cd = 0,
 			laps_done = 0, next_cp = 1, rank = i, drift_state = 0, flags = 0,
-			seg = 0xFFFF, reserved = 0, slip = 0, drift_dir = 0,
+			seg = 0xFFFF, drift_charge = 0, slip = 0, drift_dir = 0,
 		}
 	end
 	return karts
@@ -82,7 +82,7 @@ function M.pack_karts(karts, n)
 			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
 			k.last_input_tick or 0, k.s or 0, k.drift_t or 0, k.boost_t or 0, k.wall_cd or 0,
 			k.laps_done or 0, k.next_cp or 1, k.rank or i, k.drift_state or 0, k.flags or 0,
-			k.seg or 0xFFFF, k.reserved or 0, k.slip or 0, k.drift_dir or 0)
+			k.seg or 0xFFFF, k.drift_charge or 0, k.slip or 0, k.drift_dir or 0)
 	end
 	return table.concat(parts)
 end
@@ -91,13 +91,13 @@ function M.unpack_karts(blob, n)
 	local karts = {}
 	for i = 1, n do
 		local id, x, y, z, yaw, speed, lit, s, drift_t, boost_t, wall_cd,
-			laps_done, next_cp, rank, drift_state, flags, seg, reserved, slip, drift_dir =
+			laps_done, next_cp, rank, drift_state, flags, seg, drift_charge, slip, drift_dir =
 			string.unpack("<BfffffI4ffffBBBBBHHfb", blob, (i - 1) * 55 + 1)
 		karts[i] = {
 			id = id, x = x, y = y, z = z, yaw = yaw, speed = speed,
 			last_input_tick = lit, s = s, drift_t = drift_t, boost_t = boost_t, wall_cd = wall_cd,
 			laps_done = laps_done, next_cp = next_cp, rank = rank,
-			drift_state = drift_state, flags = flags, seg = seg, reserved = reserved,
+			drift_state = drift_state, flags = flags, seg = seg, drift_charge = drift_charge,
 			slip = slip, drift_dir = drift_dir,
 		}
 	end
@@ -114,12 +114,16 @@ function M.pack_inputs(inputs, n)
 	return table.concat(parts)
 end
 
--- 蓄力进度量化到 0..255（仅 DriftCharging 有值）：floor(ratio*255 + 0.5)，0 与满蓄为精确端点
+-- 集气槽总进度量化到 0..255：已存槽(drift_charge/65535) + 本次蓄力(drift_t/charge_time，仅 DriftCharging)，clamp 0..1；Boost 态固定 0
 local function charge_byte(k, charge_time)
-	if (k.drift_state or 0) ~= 1 then
+	local state = k.drift_state or 0
+	if state == 2 then
 		return 0
 	end
-	local r = (k.drift_t or 0) / charge_time
+	local r = (k.drift_charge or 0) / 65535
+	if state == 1 then
+		r = r + (k.drift_t or 0) / charge_time
+	end
 	if r < 0 then r = 0 elseif r > 1 then r = 1 end
 	return math.floor(r * 255 + 0.5)
 end

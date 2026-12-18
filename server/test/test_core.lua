@@ -39,7 +39,7 @@ skynet.start(function()
         spawn.s / track.length,             -- s（归一化进度）
         0, 0, 0,                            -- drift_t boost_t wall_cd
         0, 1, 1, 0, 0,                      -- laps_done next_cp rank drift_state flags
-        0xFFFF, 0,                          -- seg（无缓存） reserved
+        0xFFFF, 0,                          -- seg（无缓存） drift_charge（集气槽）
         0, 0)                               -- slip drift_dir
     -- KartInput 布局（13B）：f f f B
     local inp = string.pack("<fffB", 0, 1, 0, 0)
@@ -48,7 +48,7 @@ skynet.start(function()
     local out = core.sim_step(st, inp, 1, track.blob, tun, 1 / 30)
     assert(#out == core.STATE_SIZE, "out size")
     local id, x, y, z, yaw, speed, lit, s, drift_t, boost_t, wall_cd,
-          laps, next_cp, rank, drift_state, flags, seg, reserved, slip, drift_dir =
+          laps, next_cp, rank, drift_state, flags, seg, drift_charge, slip, drift_dir =
         string.unpack("<BfffffI4ffffBBBBBHHfb", out)
     assert(id == 0 and rank == 1 and laps == 0 and next_cp == 1, "identity fields")
     assert(y == 0, "y must stay 0")
@@ -61,7 +61,7 @@ skynet.start(function()
     assert(math.abs(s_m - spawn.s - fwd) < 0.01,
         string.format("progress mismatch: s_m=%.5f spawn.s=%.5f fwd=%.5f", s_m, spawn.s, fwd))
     assert(drift_t == 0 and boost_t == 0 and wall_cd == 0, "timers must stay 0")
-    assert(drift_state == 0 and flags == 0, "state flags")
+    assert(drift_state == 0 and flags == 0 and drift_charge == 0, "state flags")
     assert(slip == 0 and drift_dir == 0, "straight line no slip/drift_dir")
 
     -- 非法参数必须抛错（错误文本断言用 plain find，避免 `-` 被当 Lua pattern）

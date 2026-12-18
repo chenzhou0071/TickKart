@@ -160,7 +160,7 @@ namespace TickKart.Tests
 
         // 55B KartState：id@0, x@1,y@5,z@9,yaw@13,speed@17, last_input_tick@21,
         // s@25, drift_t@29,boost_t@33,wall_cd@37, laps_done@41,next_cp@42,rank@43,drift_state@44,flags@45,
-        // seg@46(0xFFFF=无缓存), reserved@48, slip@50(4B f32), drift_dir@54(1B i8)
+        // seg@46(0xFFFF=无缓存), drift_charge@48(2B u16 已存集气槽进度 0..65535), slip@50(4B f32), drift_dir@54(1B i8)
         private static byte[] MakeState(byte id, float x, float y, float z, float yaw, float speed,
             float s = 0f, ushort seg = 0xFFFF)
         {
@@ -203,7 +203,7 @@ namespace TickKart.Tests
         {
             float[] v =
             {
-                30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.6f, 0.4f, 1.2f, 5f, 0.2f,
+                30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.3f, 0.4f, 1.2f, 5f, 0.2f,
                 5f, 10f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f, 22f / 30f,
                 0.70f, 6f, 18f, 0.4f,
             };
@@ -366,6 +366,54 @@ namespace TickKart.Tests
             for (int i = 0; i < 10; ++i) SimNative.SimStep(state, release, 1, track, tuning);
             Assert.AreEqual(0, state[44]);
             Assert.AreEqual(0, (sbyte)state[54]);
+        }
+
+        [Test]
+        public void SimDriftChargeStoresAcrossDriftsAndAutoBoostsWhenSlotFull()
+        {
+            var track = MakeTrack();
+            var tuning = MakeTuning();
+            var drift = MakeInput(1f, 1f, 0f, 1);
+            var release = MakeInput(0f, 1f, 0f, 0);
+
+            // 复位到直道起点并保留集气槽字节 [48..49]，避免累计位移撞路沿
+            byte[] FreshState(byte[] prev, float speed)
+            {
+                ushort stored = (ushort)(prev[48] | (prev[49] << 8));
+                var fresh = MakeState(1, 0f, 0f, 5f, 0f, speed, 5f / 80f);
+                WriteU16(fresh, 48, stored);
+                return fresh;
+            }
+
+            // 一次约 0.4s 小漂移（进入 1 tick + 蓄力 12 tick，再松手 1 tick）
+            byte[] ShortDrift(byte[] prev)
+            {
+                int storedBefore = prev[48] | (prev[49] << 8);
+                var s = FreshState(prev, 20f);
+                for (int i = 0; i < 13; ++i) SimNative.SimStep(s, drift, 1, track, tuning);
+                Assert.AreEqual(1, s[44]);                              // 漂移蓄力中
+                Assert.AreEqual(storedBefore, s[48] | (s[49] << 8));    // 蓄力中只累计 drift_t，不改已存槽
+                SimNative.SimStep(s, release, 1, track, tuning);
+                return s;
+            }
+
+            // 前两次小漂移：每次存 1/3，未攒满不喷
+            var state = new byte[StateSize];
+            for (int round = 0; round < 2; ++round)
+            {
+                state = ShortDrift(state);
+                Assert.AreEqual(0, state[44]);                  // 回 Normal
+                Assert.AreEqual(0f, ReadF32(state, 33), 1e-6f); // 无 Boost
+                int stored = state[48] | (state[49] << 8);
+                Assert.AreEqual((round + 1) / 3f, stored / 65535f, 1e-3f);
+            }
+
+            // 第三次小漂移攒满：松手自动进入 1.5s Boost 并清空集气槽
+            state = ShortDrift(state);
+            Assert.AreEqual(2, state[44]);                          // drift_state == BOOST
+            Assert.AreEqual(1.5f, ReadF32(state, 33), 1e-4f);       // boost_t
+            Assert.AreEqual(0, state[48] | (state[49] << 8));       // 满槽喷射后清空
+            Assert.AreNotEqual(0, state[45] & 2);                   // flags bit1 Boost
         }
 
         [Test]

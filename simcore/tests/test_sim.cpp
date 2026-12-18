@@ -52,7 +52,7 @@ Tuning MakeTuning() {
     t.REVERSE_MAX_SPEED = 6.f;
     t.REVERSE_ACCEL = 6.f;
     t.OVERSPEED_DECEL = 12.f;
-    t.TURN_RATE = 2.6f;
+    t.TURN_RATE = 2.3f;
     t.GRIP_MIN = 0.4f;
     t.DRIFT_CHARGE_TIME = 1.2f;
     t.DRIFT_MIN_SPEED = 5.f;
@@ -181,13 +181,13 @@ TEST(Vehicle, SteeringGripScalesWithSpeed) {
         EXPECT_NEAR(s.k.speed, 30.f, 0.001f);
         EXPECT_NEAR(s.k.yaw, 0.f, 1e-6f);
     }
-    // 低速：grip=GRIP_MIN=0.4 → yaw += 2.6*0.4/30
+    // 低速：grip=GRIP_MIN=0.4 → yaw += 2.3*0.4/30
     {
         Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 0.f));
         s.in.steer = 1.f;
         s.Step();
         EXPECT_NEAR(s.k.speed, 0.f, 1e-5f);
-        EXPECT_NEAR(s.k.yaw, 2.6f * 0.4f / 30.f, 1e-4f);
+        EXPECT_NEAR(s.k.yaw, 2.3f * 0.4f / 30.f, 1e-4f);
     }
 }
 
@@ -200,7 +200,7 @@ TEST(Vehicle, TurnSpeedCapOnlyReducesInNormalState) {
         s.in.steer = 1.f;
         s.Step();
         EXPECT_NEAR(s.k.speed, 30.f - 12.f / 30.f, 0.001f);
-        EXPECT_NEAR(s.k.yaw, 2.6f * (0.4f + 0.6f * (29.6f / 30.f)) / 30.f, 1e-4f);
+        EXPECT_NEAR(s.k.yaw, 2.3f * (0.4f + 0.6f * (29.6f / 30.f)) / 30.f, 1e-4f);
         s.Step(60);
         EXPECT_NEAR(s.k.speed, 22.f, 0.01f);
         EXPECT_EQ((int)s.k.drift_state, 0);
@@ -330,7 +330,7 @@ TEST(Vehicle, DriftSlipBuildsLockedDirectionCounterSteerAndRecovery) {
     s.in.throttle = 1.f;
     s.in.steer = 1.f;
     s.in.buttons = 1;
-    // 0.5s 漂移：方向锁定 +1，侧滑角建立到接近稳态（约 yaw_rate/BUILD ≈ 3.1/6 ≈ 0.52，当前速度下约 0.49）
+    // 0.5s 漂移：方向锁定 +1，侧滑角建立到接近稳态（约 yaw_rate/BUILD ≈ 2.76/6 ≈ 0.46，当前速度下约 0.44）
     s.Step(15);
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_EQ((int)s.k.drift_dir, 1);
@@ -397,6 +397,8 @@ TEST(Vehicle, DriftReleaseNotChargedNoBoost) {
     EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);   // 无 Boost
     EXPECT_EQ(s.k.flags & 2, 0);
     EXPECT_EQ((int)s.k.drift_dir, 0);    // 方向锁解除
+    // 未满松手：本次蓄力折算存入集气槽（19 tick = 0.6333s → 0.5278）
+    EXPECT_NEAR((float)s.k.drift_charge / 65535.f, (19.f / 30.f) / 1.2f, 5e-4f);
     EXPECT_LE(s.k.speed, before + (12.f - 1.5f) / 30.f + 0.01f);  // 仅正常油门，无 Boost 突增
     s.Step(10);
     EXPECT_EQ((int)s.k.drift_state, 0);
@@ -422,6 +424,7 @@ TEST(Vehicle, DriftFullyChargedReleaseBoosts) {
     EXPECT_EQ((int)s.k.drift_state, 2);
     EXPECT_FLOAT_EQ(s.k.boost_t, 1.5f);
     EXPECT_NE(s.k.flags & 2, 0);
+    EXPECT_EQ((int)s.k.drift_charge, 0);  // 满槽喷射后清空集气槽
     EXPECT_NEAR(s.k.speed, charged + (15.f + 12.f - 1.5f) / 30.f, 0.02f);
     // Boost 期间侧滑角快速回正
     s.Step(15);
@@ -444,6 +447,52 @@ TEST(Vehicle, DriftFullyChargedReleaseBoosts) {
     // 约 0.75s 回落到 30
     s.Step(22);
     EXPECT_NEAR(s.k.speed, 30.f, 0.01f);
+}
+
+TEST(Vehicle, DriftChargeStoresAcrossDriftsAndAutoBoostsWhenFull) {
+    auto track = MakeSquareTrack(500.f);
+    // hold_ticks：第 1 tick 进入蓄力（drift_t=0），其后 hold_ticks-1 tick 累计；再松手 1 tick
+    auto drift_round = [&](Sim1& s, int hold_ticks) {
+        s.in.throttle = 1.f;
+        s.in.steer = 0.3f;
+        s.in.buttons = 1;
+        s.Step(hold_ticks);
+        EXPECT_EQ((int)s.k.drift_state, 1);
+        s.in.buttons = 0;
+        s.Step();
+    };
+    // 两次 0.6s 短漂移（每次存 0.5）：累计 2/3 仍不喷；第二次攒满松手自动大喷并清槽
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+        drift_round(s, 19);
+        EXPECT_EQ((int)s.k.drift_state, 0);
+        EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);
+        EXPECT_EQ(s.k.flags & 2, 0);
+        EXPECT_NEAR((float)s.k.drift_charge / 65535.f, 0.5f, 1e-3f);
+        drift_round(s, 19);
+        EXPECT_EQ((int)s.k.drift_state, 2);
+        EXPECT_FLOAT_EQ(s.k.boost_t, 1.5f);
+        EXPECT_EQ((int)s.k.drift_charge, 0);
+        EXPECT_NE(s.k.flags & 2, 0);
+        EXPECT_EQ((int)s.k.drift_dir, 0);
+    }
+    // 三次 0.4s 小漂移（每次存 1/3）：前两次不喷，第三次松手攒满自动大喷
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+        drift_round(s, 13);
+        EXPECT_EQ((int)s.k.drift_state, 0);
+        EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);
+        EXPECT_NEAR((float)s.k.drift_charge / 65535.f, 1.f / 3.f, 1e-3f);
+        drift_round(s, 13);
+        EXPECT_EQ((int)s.k.drift_state, 0);
+        EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);
+        EXPECT_NEAR((float)s.k.drift_charge / 65535.f, 2.f / 3.f, 1e-3f);
+        drift_round(s, 13);
+        EXPECT_EQ((int)s.k.drift_state, 2);
+        EXPECT_FLOAT_EQ(s.k.boost_t, 1.5f);
+        EXPECT_EQ((int)s.k.drift_charge, 0);
+        EXPECT_NE(s.k.flags & 2, 0);
+    }
 }
 
 TEST(Vehicle, WallClampSlidesAndCooldownLoss) {
@@ -563,7 +612,7 @@ TEST(Sim, StepRejectsInvalidArgsAndTracksProgress) {
     EXPECT_EQ((int)p.laps_done, 0);
     EXPECT_EQ((int)p.next_cp, 1);
     EXPECT_EQ((int)p.rank, 1);  // rank 由规则层回填，sim 不动
-    EXPECT_EQ((int)p.reserved, 0);
+    EXPECT_EQ((int)p.drift_charge, 0);
     EXPECT_FLOAT_EQ(p.y, 0.f);
     EXPECT_EQ((int)p.flags, 0);
     EXPECT_FLOAT_EQ(p.slip, 0.f);

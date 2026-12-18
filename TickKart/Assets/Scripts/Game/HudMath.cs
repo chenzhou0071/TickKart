@@ -61,7 +61,7 @@ namespace TickKart.Game
             return speedMps < -0.05f;
         }
 
-        /// <summary>快照 drift_charge 字节（0..255）→ 蓄力比例 0..1（HUD 蓄力条用）。</summary>
+        /// <summary>快照 drift_charge 字节（0..255）→ 集气槽总进度 0..1（HUD 集气条用）。</summary>
         public static float ChargeRatio(byte charge)
         {
             return Mathf.Clamp01(charge / 255f);
