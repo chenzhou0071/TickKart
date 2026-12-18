@@ -1,0 +1,303 @@
+using UnityEngine;
+
+namespace TickKart.Game
+{
+    /// <summary>
+    /// S2 HUD（IMGUI，S6 再定稿）：
+    /// 左上「圈数 1/3」「名次 r/n」；中央倒计时 3/2/1/GO!；右上剩余时间 mm:ss（≤10s 标红，仅 Racing）；
+    /// 右下 200×200 圆形速度表（0..150 km/h，270° 扫角，倒车指 0 并显示 R，覆盖 Boost 140.4 km/h）；
+    /// 观战中顶部提示「观战中：目标名（左键上一人/右键下一人）」，速度表显示观战目标速度；
+    /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
+    /// 无快照/网络告警显示「等待数据...」。
+    /// </summary>
+    public sealed class Hud : MonoBehaviour
+    {
+        public HudModel Model = new HudModel();
+
+        private const float DialSize = 200f;
+        private const float DialMargin = 20f;
+        private const float NeedlePivotFromBottom = 10f;
+        private const float NeedleHeight = 84f;
+        private const float NeedleWidth = 12f;
+
+        private Font _font;
+        private Texture2D _bgTex;
+        private Texture2D _dialTex;
+        private Texture2D _needleTex;
+        private bool _built;
+        private GUIStyle _hudText, _timerStyle, _bigText, _midText, _titleText, _spectateStyle;
+        private GUIStyle _dialLabel, _dialValue, _revStyle, _tableHeader, _tableCell, _warnStyle;
+
+        private void OnGUI()
+        {
+            if (Model == null) return;
+            EnsureBuilt();
+
+            if (Model.RaceVisible)
+            {
+                // 左上：圈数 + 名次
+                DrawPanel(new Rect(16f, 16f, 240f, 88f), new Color(0f, 0f, 0f, 0.42f));
+                GUI.Label(new Rect(28f, 20f, 220f, 34f), "圈数 " + Model.LapDisplay + "/" + Model.TotalLaps, _hudText);
+                GUI.Label(new Rect(28f, 58f, 220f, 34f), "名次 " + Model.Rank + "/" + Mathf.Max(1, Model.KartCount), _hudText);
+
+                // 右上：比赛剩余时间（仅 Racing）
+                if (Model.ShowTimer)
+                {
+                    float rem = HudMath.RemainingSeconds(Model.LastSnapshotTick, Model.TimeoutSeconds);
+                    Rect tr = new Rect(Screen.width - 240f - 16f, 16f, 240f, 46f);
+                    DrawPanel(tr, new Color(0f, 0f, 0f, 0.42f));
+                    _timerStyle.normal.textColor = rem <= 10f ? new Color(1f, 0.25f, 0.25f) : Color.white;
+                    GUI.Label(tr, "剩余 " + HudMath.FormatRemaining(rem), _timerStyle);
+                }
+            }
+
+            // 等待数据 / 网络告警（结算面板显示时不叠加提示）
+            if (Model.WaitingForData && Model.RaceEnd == null)
+            {
+                _warnStyle.normal.textColor = Model.NetworkWarning ? new Color(1f, 0.35f, 0.30f) : new Color(1f, 0.90f, 0.50f);
+                string wt = string.IsNullOrEmpty(Model.StatusText) ? "等待数据..." : Model.StatusText;
+                GUI.Label(new Rect(0f, 112f, Screen.width, 34f), wt, _warnStyle);
+            }
+
+            // 中央倒计时
+            if (!string.IsNullOrEmpty(Model.CountdownText) && Model.RaceEnd == null)
+            {
+                _bigText.normal.textColor = Model.CountdownText == "GO!" ? new Color(0.40f, 1f, 0.45f) : Color.white;
+                GUI.Label(new Rect(0f, Screen.height * 0.30f, Screen.width, 120f), Model.CountdownText, _bigText);
+            }
+
+            // 观战提示（顶部居中）
+            if (Model.Spectating && Model.RaceEnd == null)
+            {
+                _spectateStyle.normal.textColor = new Color(1f, 0.92f, 0.45f);
+                string st = string.IsNullOrEmpty(Model.SpectateName)
+                    ? "观战中（左键上一人/右键下一人）"
+                    : "观战中：" + Model.SpectateName + "（左键上一人/右键下一人）";
+                GUI.Label(new Rect(0f, 18f, Screen.width, 34f), st, _spectateStyle);
+            }
+
+            if (Model.RaceVisible)
+            {
+                DrawSpeedometer();
+            }
+
+            if (Model.RaceEnd != null)
+            {
+                DrawResults(Model.RaceEnd);
+            }
+        }
+
+        private void DrawSpeedometer()
+        {
+            var dial = new Rect(Screen.width - DialSize - DialMargin, Screen.height - DialSize - DialMargin, DialSize, DialSize);
+            GUI.DrawTexture(dial, _dialTex);
+            var center = new Vector2(dial.x + DialSize * 0.5f, dial.y + DialSize * 0.5f);
+
+            // 指针：贴图内枢轴在底边上方 10px（局部 (6,74)），画出矩形使枢轴与表盘中心重合后再绕中心旋转
+            float angle = HudMath.NeedleAngleDeg(Model.SpeedMps);
+            Matrix4x4 oldMatrix = GUI.matrix;
+            GUIUtility.RotateAroundPivot(angle, center);
+            GUI.DrawTexture(new Rect(center.x - NeedleWidth * 0.5f,
+                center.y - (NeedleHeight - NeedlePivotFromBottom), NeedleWidth, NeedleHeight), _needleTex);
+            GUI.matrix = oldMatrix;
+
+            // 刻度数字 0/30/60/90/120/150（半径 74，沿 270° 弧分布；0 左下、150 右下）
+            _dialLabel.normal.textColor = Color.white;
+            for (int k = 0; k <= 5; k++)
+            {
+                int kmh = k * 30;
+                float a = (-HudMath.SweepDeg * 0.5f + HudMath.SweepDeg * (kmh / HudMath.MaxSpeedKmh)) * Mathf.Deg2Rad;
+                float lx = center.x + Mathf.Sin(a) * 74f;
+                float ly = center.y - Mathf.Cos(a) * 74f;
+                GUI.Label(new Rect(lx - 18f, ly - 8f, 36f, 16f), kmh.ToString(), _dialLabel);
+            }
+
+            // 中心速度数字 + 倒车 R
+            _dialValue.normal.textColor = Color.white;
+            string speedText = Mathf.RoundToInt(HudMath.SpeedKmh(Model.SpeedMps)).ToString();
+            GUI.Label(new Rect(dial.x + 50f, dial.y + 104f, 100f, 28f), speedText + " km/h", _dialValue);
+            if (HudMath.IsReverse(Model.SpeedMps))
+            {
+                _revStyle.normal.textColor = new Color(1f, 0.35f, 0.30f);
+                GUI.Label(new Rect(dial.x + 136f, dial.y + 62f, 32f, 30f), "R", _revStyle);
+            }
+        }
+
+        private void DrawResults(RaceEndView r)
+        {
+            const float rowH = 30f;
+            float w = Mathf.Min(560f, Screen.width - 80f);
+            int n = r.Results.Count;
+            float h = 96f + (n + 1) * rowH + 16f;
+            float x = (Screen.width - w) * 0.5f;
+            float y = Mathf.Max(60f, (Screen.height - h) * 0.45f);
+            DrawPanel(new Rect(x, y, w, h), new Color(0.04f, 0.05f, 0.08f, 0.86f));
+
+            _titleText.normal.textColor = Color.white;
+            string title = r.Reason == "timeout" ? "比赛结束（超时）" : "比赛结算";
+            GUI.Label(new Rect(x, y + 10f, w, 40f), title, _titleText);
+            _midText.normal.textColor = new Color(0.85f, 0.88f, 0.92f);
+            GUI.Label(new Rect(x, y + 50f, w, 24f), "比赛用时 " + HudMath.FormatRaceTime(r.RaceTimeMs), _midText);
+
+            float colW = w / 4f;
+            float ty = y + 84f;
+            string[] headers = { "名次", "玩家", "圈数", "用时" };
+            _tableHeader.normal.textColor = new Color(0.75f, 0.82f, 0.95f);
+            for (int c = 0; c < 4; c++)
+            {
+                GUI.Label(new Rect(x + c * colW, ty, colW, rowH), headers[c], _tableHeader);
+            }
+            for (int i = 0; i < n; i++)
+            {
+                ResultRow row = r.Results[i];
+                float ry = ty + (i + 1) * rowH;
+                bool me = row.Id == Model.LocalPid;
+                if (me) DrawPanel(new Rect(x + 8f, ry + 2f, w - 16f, rowH - 4f), new Color(0.95f, 0.80f, 0.18f, 0.30f));
+                Color col = row.Finished ? Color.white : new Color(1f, 0.62f, 0.55f);
+                if (me) col = Color.Lerp(col, new Color(1f, 0.95f, 0.60f), 0.5f);
+                _tableCell.normal.textColor = col;
+                GUI.Label(new Rect(x, ry, colW, rowH), row.Rank.ToString(), _tableCell);
+                GUI.Label(new Rect(x + colW, ry, colW, rowH), row.Name, _tableCell);
+                GUI.Label(new Rect(x + colW * 2f, ry, colW, rowH), row.Laps + "/" + Model.TotalLaps, _tableCell);
+                string timeText = row.Finished ? HudMath.FormatRaceTime(row.TimeMs) : (r.Reason == "timeout" ? "超时 DNF" : "DNF");
+                GUI.Label(new Rect(x + colW * 3f, ry, colW, rowH), timeText, _tableCell);
+            }
+        }
+
+        private void DrawPanel(Rect rect, Color color)
+        {
+            Color old = GUI.color;
+            GUI.color = color;
+            GUI.DrawTexture(rect, _bgTex);
+            GUI.color = old;
+        }
+
+        private void EnsureBuilt()
+        {
+            if (_built) return;
+            _built = true;
+            _font = Font.CreateDynamicFontFromOSFont(new[] { "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "Arial" }, 16);
+            _bgTex = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+            _bgTex.SetPixel(0, 0, Color.white);
+            _bgTex.Apply();
+            _dialTex = BuildDialTexture((int)DialSize);
+            _needleTex = BuildNeedleTexture();
+
+            _hudText = MakeStyle(22, FontStyle.Bold, TextAnchor.UpperLeft);
+            _timerStyle = MakeStyle(24, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _bigText = MakeStyle(84, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _midText = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _titleText = MakeStyle(30, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _spectateStyle = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _dialLabel = MakeStyle(11, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _dialValue = MakeStyle(18, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _revStyle = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _tableHeader = MakeStyle(16, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _tableCell = MakeStyle(17, FontStyle.Normal, TextAnchor.MiddleCenter);
+            _warnStyle = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
+        }
+
+        private GUIStyle MakeStyle(int size, FontStyle fs, TextAnchor anchor)
+        {
+            var st = new GUIStyle(GUI.skin.label);
+            if (_font != null) st.font = _font;
+            st.fontSize = size;
+            st.fontStyle = fs;
+            st.alignment = anchor;
+            st.wordWrap = false;
+            st.normal.textColor = Color.white;
+            return st;
+        }
+
+        /// <summary>生成 200×200 表盘贴图：半透明深色圆底 + 绿→黄→红 270° 弧（左下→上→右下）+ 15/30 km/h 刻度。</summary>
+        private static Texture2D BuildDialTexture(int size)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            var px = new Color32[size * size];
+            float c = (size - 1) * 0.5f;
+            float rOuter = size * 0.48f;
+            float rRingIn = size * 0.42f;
+            float rTickOuter = size * 0.41f;
+            const float HalfSweep = 135f;
+            var clear = new Color32(0, 0, 0, 0);
+            for (int i = 0; i < px.Length; i++) px[i] = clear;
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = x - c;
+                    float dy = y - c;
+                    float r = Mathf.Sqrt(dx * dx + dy * dy);
+                    if (r > rOuter) continue;
+                    // 12 点方向为 0°，顺时针为正（与 GUIUtility.RotateAroundPivot / NeedleAngleDeg 一致）
+                    float ang = Mathf.Atan2(dx, -dy) * Mathf.Rad2Deg;
+                    Color col = new Color(0.05f, 0.06f, 0.09f, 0.55f);
+                    if (r >= rRingIn && r <= rOuter && ang >= -HalfSweep && ang <= HalfSweep)
+                    {
+                        float t = Mathf.InverseLerp(-HalfSweep, HalfSweep, ang);
+                        col = Color.Lerp(new Color(0.25f, 0.85f, 0.45f), new Color(0.95f, 0.30f, 0.25f), t);
+                        col.a = 0.95f;
+                    }
+                    if (ang >= -HalfSweep - 0.5f && ang <= HalfSweep + 0.5f && r <= rTickOuter && r >= rTickOuter - 14f)
+                    {
+                        for (int k = 0; k <= 10; k++)
+                        {
+                            float ta = -HalfSweep + k * (HalfSweep * 2f / 10f);
+                            bool major = (k % 2) == 0; // 每 30 km/h 主刻度，每 15 km/h 次刻度
+                            if (!major && r < rTickOuter - 7f) continue;
+                            float widthDeg = Mathf.Rad2Deg * (major ? 2.2f : 1.2f) / Mathf.Max(r, 1f);
+                            if (Mathf.Abs(Mathf.DeltaAngle(ang, ta)) <= widthDeg)
+                            {
+                                col = new Color(0.95f, 0.96f, 0.98f, 0.95f);
+                                break;
+                            }
+                        }
+                    }
+                    px[y * size + x] = col;
+                }
+            }
+            tex.SetPixels32(px);
+            tex.Apply();
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            return tex;
+        }
+
+        /// <summary>指针贴图 12×84：枢轴在底边上方 10px 的中心（局部 (6,74)），指针杆向上、尾部小配重、圆形轴心。</summary>
+        private static Texture2D BuildNeedleTexture()
+        {
+            const int w = 12, h = 84;
+            const float pivotY = 10f;
+            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
+            var px = new Color32[w * h];
+            var clear = new Color32(0, 0, 0, 0);
+            for (int i = 0; i < px.Length; i++) px[i] = clear;
+            var white = new Color32(245, 248, 255, 255);
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    float dx = x + 0.5f - w * 0.5f;
+                    float dy = y + 0.5f - pivotY; // 纹理 y 轴向上，指向 12 点为 +dy
+                    bool shaft = Mathf.Abs(dx) <= 2.2f && dy >= 0f && dy <= h - 16f;
+                    bool tail = Mathf.Abs(dx) <= 1.8f && dy >= -12f && dy < 0f;
+                    bool hub = dx * dx + dy * dy <= 6f * 6f;
+                    if (shaft || tail || hub) px[y * w + x] = white;
+                }
+            }
+            tex.SetPixels32(px);
+            tex.Apply();
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            return tex;
+        }
+
+        private void OnDestroy()
+        {
+            if (_bgTex != null) Destroy(_bgTex);
+            if (_dialTex != null) Destroy(_dialTex);
+            if (_needleTex != null) Destroy(_needleTex);
+            if (_font != null) Destroy(_font);
+        }
+    }
+}

@@ -1,0 +1,94 @@
+using System.Collections.Generic;
+
+namespace TickKart.Game
+{
+    /// <summary>结算面板的一行（对应 race_end.results 条目）。</summary>
+    public sealed class ResultRow
+    {
+        public long Id;
+        public string Name = "";
+        public int Rank;
+        public int Laps;
+        public int TimeMs;
+        public bool Finished;
+    }
+
+    /// <summary>大厅成员列表的一行（对应 room_state.members 条目）。</summary>
+    public sealed class MemberRow
+    {
+        public long Id;
+        public string Name = "";
+        public bool Ready;
+        public bool Offline;
+        public string Animal = "fika";
+    }
+
+    /// <summary>race_end 视图（结算面板数据，持续到回 Ready 由 NetworkRunner 清空）。</summary>
+    public sealed class RaceEndView
+    {
+        public string Reason = "";
+        public int RaceTimeMs;
+        public readonly List<ResultRow> Results = new List<ResultRow>();
+    }
+
+    /// <summary>HUD 每帧展示的数据（NetworkRunner 从快照/事件填充；Hud.OnGUI 只读）。</summary>
+    public sealed class HudModel
+    {
+        public bool RaceVisible;      // Racing/Results 期间为 true
+        public bool WaitingForData;   // 无快照或网络告警（显示 等待数据... / StatusText）
+        public bool NetworkWarning;
+        public string StatusText = "";
+        public int LapDisplay = 1;    // 1..TotalLaps
+        public int TotalLaps = 3;
+        public int Rank = 1;
+        public int KartCount;
+        public float SpeedMps;
+        public uint LastSnapshotTick;
+        public int TimeoutSeconds = 240;
+        public bool ShowTimer;        // Racing 阶段显示右上剩余时间
+        public string CountdownText = ""; // "3"/"2"/"1"/"GO!"，空=不显示
+        public RaceEndView RaceEnd;   // 非空=显示结算面板
+        public bool Spectating;
+        public string SpectateName = "";
+        public long LocalPid = -1;
+    }
+
+    /// <summary>小地图上一辆参赛车的位置/朝向（NetworkRunner 从插值快照填充）。</summary>
+    public sealed class MinimapKart
+    {
+        public int Slot;
+        public float X;
+        public float Z;
+        public float Yaw;
+    }
+
+    /// <summary>基础小地图数据（S2 IMGUI；S6 替换为正式 UI；Hud 独立绘制，右上剩余时间下方）。</summary>
+    public sealed class MinimapModel
+    {
+        public bool Visible;
+        public bool Spectating;
+        public TrackData Track;
+        public int LocalSlot = -1;
+        public int ViewSlot = -1;
+        public readonly List<MinimapKart> Karts = new List<MinimapKart>();
+    }
+
+    /// <summary>迷你大厅/准备面板数据（S2 IMGUI；S6 替换为正式大厅）。</summary>
+    public sealed class LobbyModel
+    {
+        public bool Visible = true;
+        public bool ShowJoinInputs;   // autoJoin=false 且未进房且已在线/连接中
+        public string NameInput = "unity";
+        public string RoomKeyInput = "k1";
+        public string StatusText = "";
+        public bool InRoom;
+        public string RoomKey = "";
+        public string RoomState = "";
+        public readonly List<MemberRow> Members = new List<MemberRow>();
+        public long LocalPid = -1;
+        public bool CanToggleReady;   // RoomState 为 Ready/Countdown
+        public bool LocalReady;
+        public string SelectedAnimal = "fika";
+        public static readonly string[] AnimalChoices = { "fika", "mimi", "mochi", "pudding" };
+    }
+}
