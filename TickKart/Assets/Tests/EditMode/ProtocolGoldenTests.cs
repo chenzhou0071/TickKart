@@ -9,7 +9,7 @@ using UnityEngine;
 namespace TickKart.Tests
 {
     /// <summary>
-    /// S2：协议 v2 与原生模拟插件黄金测试（EditMode）。
+    /// 协议 v3 与原生模拟插件黄金测试（EditMode）。
     /// 黄金样本直接读仓库 shared/vectors/golden.json（与 C++ gtest 共用同一份）。
     /// </summary>
     public class ProtocolGoldenTests
@@ -56,13 +56,13 @@ namespace TickKart.Tests
             return Hex(json.Substring(q1 + 1, q2 - q1 - 1));
         }
 
-        // ---------- 协议 v2 黄金对拍 ----------
+        // ---------- 协议 v3 黄金对拍 ----------
 
         [Test]
         public void HeaderMatchesGolden()
         {
-            Assert.AreEqual(2, Protocol.Version);
-            Assert.AreEqual(30, Protocol.KartWireSize);
+            Assert.AreEqual(3, Protocol.Version);
+            Assert.AreEqual(31, Protocol.KartWireSize);
             var bytes = Protocol.EncodeHeader(Protocol.ChUnreliable, 1, 0, 0xDEADBEEF);
             CollectionAssert.AreEqual(GoldenHex("header"), bytes);
             Assert.AreEqual(Protocol.HeaderSize, bytes.Length);
@@ -101,19 +101,38 @@ namespace TickKart.Tests
         [Test]
         public void SnapshotMatchesGolden()
         {
+            Assert.AreEqual(14, Protocol.MissileWireSize);
+            Assert.AreEqual(10, Protocol.BananaWireSize);
+            Assert.AreEqual(12, Protocol.EventWireSize);
+            Assert.AreEqual(16, Protocol.MaxBoxes);
+            Assert.AreEqual(8, Protocol.MaxMissiles);
+            Assert.AreEqual(8, Protocol.MaxBananas);
+            Assert.AreEqual(1, Protocol.EvtItemGet);
+            Assert.AreEqual(2, Protocol.EvtItemUse);
+            Assert.AreEqual(3, Protocol.EvtHit);
+
             var karts = new[]
             {
                 new Protocol.KartState
                 {
                     Id = 1, X = 1.5f, Y = 0f, Z = -2f, Yaw = 0.5f, Speed = 3f, LastInputTick = 6,
-                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 1, DriftCharge = 128,
+                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 1, DriftCharge = 128, Item = 2,
                 }
             };
-            var bytes = Protocol.EncodeSnapshot(7, karts);
-            Assert.AreEqual(5 + 30, bytes.Length);
+            var missiles = new[]
+            {
+                new Protocol.SnapshotMissile { Id = 7, Owner = 0, X = 4f, Z = 5f, Yaw = 1.25f }
+            };
+            var bananas = new[]
+            {
+                new Protocol.SnapshotBanana { Id = 8, Owner = 1, X = -3f, Z = 2.5f }
+            };
+            var bytes = Protocol.EncodeSnapshot(7, karts, 5, missiles, bananas);
+            Assert.AreEqual(5 + 31 + 2 + 1 + 14 + 1 + 10, bytes.Length);
             CollectionAssert.AreEqual(GoldenHex("snapshot"), bytes);
 
-            Assert.IsTrue(Protocol.DecodeSnapshot(bytes, out uint tick, out var outKarts));
+            Assert.IsTrue(Protocol.DecodeSnapshot(bytes, out uint tick, out var outKarts, out ushort boxMask,
+                out var outMissiles, out var outBananas));
             Assert.AreEqual(7u, tick);
             Assert.AreEqual(1, outKarts.Length);
             Assert.AreEqual(1, outKarts[0].Id);
@@ -128,8 +147,71 @@ namespace TickKart.Tests
             Assert.AreEqual(1, outKarts[0].DriftState);
             Assert.AreEqual(1, outKarts[0].Flags);
             Assert.AreEqual(128, outKarts[0].DriftCharge);
+            Assert.AreEqual(2, outKarts[0].Item);
+            Assert.AreEqual(5, boxMask);
+            Assert.AreEqual(1, outMissiles.Length);
+            Assert.AreEqual(7, outMissiles[0].Id);
+            Assert.AreEqual(0, outMissiles[0].Owner);
+            Assert.AreEqual(4f, outMissiles[0].X);
+            Assert.AreEqual(5f, outMissiles[0].Z);
+            Assert.AreEqual(1.25f, outMissiles[0].Yaw);
+            Assert.AreEqual(1, outBananas.Length);
+            Assert.AreEqual(8, outBananas[0].Id);
+            Assert.AreEqual(1, outBananas[0].Owner);
+            Assert.AreEqual(-3f, outBananas[0].X);
+            Assert.AreEqual(2.5f, outBananas[0].Z);
 
-            Assert.IsFalse(Protocol.DecodeSnapshot(bytes, 0, bytes.Length - 1, out _, out _));
+            // 非数组起点定位解码
+            var padded = new byte[bytes.Length + 3];
+            Buffer.BlockCopy(bytes, 0, padded, 3, bytes.Length);
+            Assert.IsTrue(Protocol.DecodeSnapshot(padded, 3, bytes.Length, out tick, out outKarts,
+                out boxMask, out outMissiles, out outBananas));
+            Assert.AreEqual(7u, tick);
+            Assert.AreEqual(1, outMissiles.Length);
+
+            Assert.IsFalse(Protocol.DecodeSnapshot(bytes, 0, bytes.Length - 1, out _, out _, out _, out _, out _));
+            Assert.IsFalse(Protocol.DecodeSnapshot(new byte[4], out _, out _, out _, out _, out _));
+        }
+
+        [Test]
+        public void EventMatchesGolden()
+        {
+            var golden = GoldenHex("event");
+            Assert.AreEqual(Protocol.EventWireSize, golden.Length);
+            Assert.IsTrue(Protocol.DecodeEvent(golden, out var ev));
+            Assert.AreEqual(Protocol.EvtItemUse, ev.Type);
+            Assert.AreEqual(2, ev.A);
+            Assert.AreEqual(7, ev.B);
+            Assert.AreEqual(0, ev.C);
+            Assert.AreEqual(9, ev.Seq);
+            Assert.AreEqual(42u, ev.Tick);
+            Assert.AreEqual(1, ev.Slot);
+            Assert.AreEqual(0, ev.Pad);
+
+            var bytes = Protocol.EncodeEvent(ev);
+            CollectionAssert.AreEqual(golden, bytes);
+
+            // 长度不足 / 空数组 / 越界偏移拒绝
+            Assert.IsFalse(Protocol.DecodeEvent(new byte[11], out _));
+            Assert.IsFalse(Protocol.DecodeEvent(null, out _));
+            Assert.IsFalse(Protocol.DecodeEvent(golden, 1, 11, out _));
+            Assert.IsFalse(Protocol.DecodeEvent(golden, 1, golden.Length, out _));
+
+            // 多字节字段小端往返
+            var ev2 = new Protocol.TkEvent
+            {
+                Type = Protocol.EvtHit, A = 2, B = 1, C = 9, Seq = 0x1234, Tick = 0x11223344u, Slot = 3, Pad = 0,
+            };
+            var b2 = Protocol.EncodeEvent(ev2);
+            Assert.AreEqual(0x34, b2[4]);
+            Assert.AreEqual(0x12, b2[5]);
+            Assert.AreEqual(0x44, b2[6]);
+            Assert.AreEqual(0x11, b2[9]);
+            Assert.IsTrue(Protocol.DecodeEvent(b2, out var outEv));
+            Assert.AreEqual(ev2.Type, outEv.Type);
+            Assert.AreEqual(ev2.Seq, outEv.Seq);
+            Assert.AreEqual(ev2.Tick, outEv.Tick);
+            Assert.AreEqual(ev2.Slot, outEv.Slot);
         }
 
         // ---------- 原生插件 simcore.dll（S2 新签名：55B state / 24B track header / 108B tuning） ----------
