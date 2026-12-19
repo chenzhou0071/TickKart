@@ -53,7 +53,7 @@ skynet.start(function()
 		assert(finite(b.x) and finite(b.z) and finite(b.s), "item box x/z/s must be finite")
 		assert(b.s >= 0 and b.s < track.length, "item box s out of range")
 	end
-	local group_s = { 188.0, 670.0, 990.0, 1310.0 }
+	local group_s = { 100.0, 500.870692, 901.741384, 1302.612076 }
 	local lat = { -5.25, -1.75, 1.75, 5.25 }
 	for g = 0, 3 do
 		for l = 0, 3 do

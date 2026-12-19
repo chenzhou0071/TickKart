@@ -33,7 +33,7 @@ namespace TickKart.TrackAuthoring
         private const int ItemBoxGroups = 4;
         private const int ItemBoxesPerGroup = 4;
         private const int ItemBoxCount = ItemBoxGroups * ItemBoxesPerGroup;
-        private static readonly double[] ItemBoxGroupS = { 188.0, 670.0, 990.0, 1310.0 };
+        private static readonly double[] ItemBoxGroupS = { 100.0, 500.870692, 901.741384, 1302.612076 };
         private static readonly double[] ItemBoxLat = { -5.25, -1.75, 1.75, 5.25 };
         private const double ItemBoxEdgeMargin = 1.0;     // 箱中心到路沿最小余量：横向距 <= road_width/2 - 1.0
         private const double ItemBoxMinSpacing = 1.5;     // 两箱中心最小间距

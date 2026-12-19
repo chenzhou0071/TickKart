@@ -194,9 +194,9 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(4, t.Spawns.Count);
             Assert.Greater(t.Points.Count, 500);
             Assert.Greater(t.Length, 500f);
-            // S3 schema v2：16 个道具箱，id 1..16 按组序 -> 横向序，4 组中心 s = 188/670/990/1310
+            // S3 schema v2：16 个道具箱，id 1..16 按组序 -> 横向序，4 组中心 s 等距（100/500.87/901.74/1302.61）
             Assert.AreEqual(16, t.ItemBoxes.Count);
-            float[] groupS = { 188f, 188f, 188f, 188f, 670f, 670f, 670f, 670f, 990f, 990f, 990f, 990f, 1310f, 1310f, 1310f, 1310f };
+            float[] groupS = { 100f, 100f, 100f, 100f, 500.87f, 500.87f, 500.87f, 500.87f, 901.74f, 901.74f, 901.74f, 901.74f, 1302.61f, 1302.61f, 1302.61f, 1302.61f };
             for (int i = 0; i < 16; i++)
             {
                 Assert.AreEqual(i + 1, t.ItemBoxes[i].Id, "item box id at " + i);
