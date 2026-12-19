@@ -7,16 +7,16 @@ namespace TickKart.Game
     /// S2 HUD（IMGUI，S6 再定稿）：
     /// 左上「圈数 1/2」「名次 r/n」；中央倒计时 3/2/1/GO!；右上剩余时间 mm:ss（≤10s 标红，仅 Racing）；
     /// 右下 200×200 圆形速度表（0..150 km/h，270° 扫角，倒车指 0 并显示 R，覆盖 Boost 140.4 km/h）；
-    /// 速度表上方蓄力条：漂移蓄力中绿→黄→红渐增、「满蓄！松手喷射」闪烁，Boost 满条金色「BOOST!」；
+    /// 速度表上方蓄力条：常驻显示集气槽总进度（平时也可见，集气 xx%），漂移蓄力中绿→黄→红渐增、「满蓄！松手喷射」闪烁，Boost 满条金色「BOOST!」；
     /// 观战中顶部提示「观战中：目标名（左键上一人/右键下一人）」，速度表显示观战目标速度；
-    /// 本机跑完 2 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一「观战」按钮，选择后关闭）；
+    /// 本机跑完 2 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一按钮：还有未完赛者时「观战」，最后完赛者时「继续」立即看战绩，倒计时到自动看战绩）；
     /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
     /// 无快照/网络告警显示「等待数据...」。
     /// </summary>
     public sealed class Hud : MonoBehaviour
     {
         public HudModel Model = new HudModel();
-        public Action<string> OnFinishChoice; // 完赛弹窗按钮回调："spectate"（观战未完赛者）
+        public Action<string> OnFinishChoice; // 完赛弹窗按钮回调："spectate"（观战未完赛者）/"continue"（最后完赛者查看战绩）
 
         private const float DialSize = 200f;
         private const float DialMargin = 20f;
@@ -113,12 +113,16 @@ namespace TickKart.Game
             _midText.normal.textColor = new Color(0.85f, 0.88f, 0.92f);
             GUI.Label(new Rect(x, y + 92f, w, 28f), "用时 " + HudMath.FormatRaceTime(Model.FinishTimeMs), _midText);
             _finishHint.normal.textColor = new Color(0.70f, 0.76f, 0.86f);
-            GUI.Label(new Rect(x + 10f, y + 126f, w - 20f, 22f), "点击观战查看尚未完赛的玩家", _finishHint);
+            bool cont = Model.FinishPopupContinue;
+            string hint = cont
+                ? "点击继续立即查看战绩" + (Model.FinishCountdownSeconds > 0 ? "（" + Model.FinishCountdownSeconds + " 秒后自动显示）" : "")
+                : "点击观战查看尚未完赛的玩家";
+            GUI.Label(new Rect(x + 10f, y + 126f, w - 20f, 22f), hint, _finishHint);
 
             const float bw = 190f;
-            if (GUI.Button(new Rect(x + (w - bw) * 0.5f, y + 164f, bw, 48f), "观战", _finishBtn))
+            if (GUI.Button(new Rect(x + (w - bw) * 0.5f, y + 164f, bw, 48f), cont ? "继续" : "观战", _finishBtn))
             {
-                if (OnFinishChoice != null) OnFinishChoice("spectate");
+                if (OnFinishChoice != null) OnFinishChoice(cont ? "continue" : "spectate");
             }
         }
 
@@ -338,8 +342,9 @@ namespace TickKart.Game
                     float dy = y - c;
                     float r = Mathf.Sqrt(dx * dx + dy * dy);
                     if (r > rOuter) continue;
-                    // 12 点方向为 0°，顺时针为正（与 GUIUtility.RotateAroundPivot / NeedleAngleDeg 一致）
-                    float ang = Mathf.Atan2(dx, -dy) * Mathf.Rad2Deg;
+                    // 纹理像素 y 向上（(0,0) 在左下），dy>0 为画面上方；12 点方向为 0°，顺时针为正
+                    // （与 GUI 刻度数字 / NeedleAngleDeg / GUIUtility.RotateAroundPivot 的屏幕方向一致）
+                    float ang = Mathf.Atan2(dx, dy) * Mathf.Rad2Deg;
                     Color col = new Color(0.05f, 0.06f, 0.09f, 0.55f);
                     if (r >= rRingIn && r <= rOuter && ang >= -HalfSweep && ang <= HalfSweep)
                     {

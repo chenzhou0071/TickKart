@@ -22,7 +22,7 @@ namespace TickKart.TrackAuthoring
         }
 
         private const string TrackId = "track01";
-        private const string TrackName = "TickKart Ring";
+        private const string TrackName = "TickKart Drift Loop";
         private const double RoadWidth = 14.0;
         private const int CheckpointCount = 8;
         private const double DenseStep = 0.05;
@@ -45,51 +45,57 @@ namespace TickKart.TrackAuthoring
         private static Seg L(double len) { return new Seg { arc = false, length = len }; }
         private static Seg A(double angleDeg, double radius) { return new Seg { arc = true, angleDeg = angleDeg, radius = radius }; }
 
-        // 段序列（闭合环道，总转角 +360°）：起点 (0,0) 朝 -x（西，主直道），s=0 为起跑线；总长 1723.6m
-        // F1 霍根海姆风格：主直道 → Castrol S 内场气球(01-04) → 长斜道 → 05 → Ford → 底部缓弧直道
-        // → Dunlop 发卡(07) → Schumacher S(08-09) → Kumho(10) → Bit(11) → 顶部直道 → RPB 高速弯(12)
-        // → 右上对称 S 弯 → 长斜直道 → NGK 减速弯(13-14) → Coca-Cola(15) 回主直道
-        private static readonly Seg[] Segs =
+        /// <summary>对称蛇形宏展开：各弧转角系数 mult × thetaDeg，半径 R = len / (kof · sin(thetaDeg))，净转角 0、前向推进 = len。</summary>
+        private static Seg[] S(double len, double thetaDeg, double kof, params int[] mult)
         {
-            L(249.033103635),   // 0  主直道（向西；起跑格 s=3.0）
-            A(135, 14),         // 1  01 Castrol S：右转入内场 → NE
-            L(50),              // 2  01→02
-            A(-100, 14),        // 3  02 左 → NW
-            L(62),              // 4  02→03
-            A(-145, 13),        // 5  03 内场顶部左发卡 → SSE
-            L(32),              // 6  03→04
-            A(72, 14),          // 7  04 右 → SW
-            L(140),             // 8  04→05 长斜直道
-            A(-60, 14),         // 9  05 左 → S
-            L(46),              // 10 05→06
-            A(98, 14),          // 11 06 Ford Kurve 右 → W
-            L(94.398621659),    // 12 底部直道前段
-            A(-16, 60),         // 13 底部弧度：左转缓弧（向下鼓出）
-            L(32.097601072),    // 14 弧度后直段
-            A(184, 18),         // 15 07 Dunlop Kehre 右发卡（R18，184° 补偿弧度净转角）
-            L(76),              // 16 回程直道
-            A(-35, 18),         // 17 08 Schumacher S 左
-            L(30),              // 18
-            A(13, 18),          // 19 09
-            L(131),             // 20 09→10 长斜直道
-            A(-74, 18),         // 21 10 Kumho Kurve 左 → N
-            L(56),              // 22 10→11
-            A(96, 16),          // 23 11 Bit Kurve 右 → E
-            L(84.308703317),    // 24 顶部直道（至 RPB）
-            A(36, 30),          // 25 12 Rheinland-Pfalz-Bogen 高速右弯 → SE
-            L(36),              // 26 长斜直道前段
-            A(-24, 26),         // 27 右上 S 弯：左（向外鼓出）
-            L(26),              // 28
-            A(48, 26),          // 29 右上 S 弯：右
-            L(26),              // 30
-            A(-24, 26),         // 31 右上 S 弯：左 → 回到原斜直道朝向
-            L(60.282695717),    // 32 长斜直道剩余（至 NGK）
-            A(-15, 18),         // 33 13 NGK Schikane 左
-            L(8),               // 34
-            A(15, 18),          // 35 14 NGK Schikane 右 → SE
-            L(72),              // 36 14→15
-            A(156, 20),         // 37 15 Coca-Cola Kurve 右 → W 回到起点主直道
-        };
+            double r = len / (kof * Math.Sin(thetaDeg * Math.PI / 180.0));
+            var arr = new Seg[mult.Length];
+            for (int i = 0; i < mult.Length; i++) arr[i] = A(mult[i] * thetaDeg, r);
+            return arr;
+        }
+
+        // 段序列（闭合环道，总转角 +360°）：起点 (0,0) 朝 -x（西，主直道），s=0 为起跑线；总长约 1603.5m
+        // 漂移回环（仅 2 段直线：主直道 118.34m + 尖峰下坡直道 41.86m，其余全为圆弧/蛇形弯；两段未知直道长度由闭合条件解出）：
+        // 底部主直道 → 底部大 S + 蛇形 → 左侧蛇形爬升 → 左上大弯 → 参考线形技术区（发卡/U 弯/顶部回头/鱼钩弯/尖峰发卡）
+        // → 右侧大回环 → 回主直道
+        // S2/S3/S5 为净转角 0 的对称蛇形宏：S2=A(+t,-t)，S3=A(+t,-2t,+t)，S5=A(+t,-2t,+2t,-2t,+t)，前向推进=给定长度
+        private static Seg[] BuildSegs()
+        {
+            var s = new List<Seg>();
+            s.Add(L(118.33886861052284));                 // 0  主直道（起终点，向西；起跑格 s=3.0）
+            s.Add(A(-40, 60));                            // 1  底部大 S：左
+            s.Add(A(80, 60));                             // 2  右
+            s.Add(A(-40, 60));                            // 3  左 → 正西
+            s.AddRange(S(85, 28, 4.0, 1, -2, 1));         // 4  底部蛇形（S3）
+            s.Add(A(90, 33));                             // 5  左下角右转 90° → 北
+            s.AddRange(S(155, 35, 4.0, 1, -2, 1));        // 6  左侧爬升蛇形（S3）→ 北
+            s.Add(A(150, 22));                            // 7  左上大弯右转
+            s.AddRange(S(50, 24, 2.0, 1, -1));            // 8  参考起点前蛇形（S2）
+            s.Add(A(-60, 24));                            // 9  参考起点下坡左弯 → 东
+            s.AddRange(S(28, 24, 2.0, 1, -1));            // 10 发卡前小 S（S2）
+            s.Add(A(-180, 12));                           // 11 发卡弯1：左 U 弯 → 西
+            s.Add(A(90, 12));                             // 12 右转 90° → 北
+            s.AddRange(S(92, 35, 4.0, 1, -2, 1));         // 13 左侧长竖线蛇形（S3）→ 北
+            s.Add(A(120, 14));                            // 14 顶部右转回头
+            s.AddRange(S(195, 30, 8.0, 1, -2, 2, -2, 1)); // 15 长斜线俯冲：双波蛇形（S5）
+            s.Add(A(120, 14));                            // 16 鱼钩弯：右
+            s.Add(A(-120, 14));                           // 17 鱼钩弯：左
+            s.Add(A(-50, 40));                            // 18 流向尖峰：左缓弯
+            s.AddRange(S(18, 26, 2.0, 1, -1));            // 19 尖峰前小 S（S2）
+            s.Add(A(155, 12));                            // 20 尖峰发卡右转
+            s.Add(L(41.86213425997912));                  // 21 尖峰下坡直道（全图第二段也是最后一段直线）
+            s.Add(A(-150, 12));                           // 22 底部发卡左转
+            s.AddRange(S(22, 26, 2.0, 1, -1));            // 23 发卡后小 S（S2）
+            s.Add(A(30, 24));                             // 24 山顶小丘
+            s.AddRange(S(48, 36, 2.0, 1, -1));            // 25 山丘后蛇形下坡（S2）
+            s.Add(A(-12, 70));                            // 26 高速轻微左弯
+            s.AddRange(S(28, 26, 2.0, 1, -1));            // 27 小 S（S2）
+            s.Add(A(177, 17));                            // 28 右侧大回环
+            s.AddRange(S(58, 28, 2.0, 1, -1));            // 29 回主直道前蛇形（S2）
+            return s.ToArray();
+        }
+
+        private static readonly Seg[] Segs = BuildSegs();
 
         [MenuItem("TickKart/Export Track01")]
         public static void ExportTrack01()

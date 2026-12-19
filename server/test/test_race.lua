@@ -9,6 +9,7 @@ skynet.start(function()
     assert(cfg.TOTAL_LAPS == 2, "TOTAL_LAPS")
     assert(cfg.RACE_TIMEOUT_S == 240, "RACE_TIMEOUT_S")
     assert(cfg.RESULTS_DURATION_S == 5, "RESULTS_DURATION_S")
+    assert(cfg.FINISH_COAST_S == 5, "FINISH_COAST_S")
     assert(cfg.TUNING_PATH == "service/rules/tuning.lua", "TUNING_PATH")
 
     -- ---------- tuning 校验与打包 ----------

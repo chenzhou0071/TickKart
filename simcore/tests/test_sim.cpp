@@ -545,6 +545,54 @@ TEST(Vehicle, CarCollisionSeparatesAndSlows) {
     EXPECT_NEAR(k2[0].speed, (10.f - 1.5f / 30.f) * 0.85f, 0.01f);
 }
 
+TEST(Vehicle, CarCollisionBouncesFrontRearAndHeadOn) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
+    // 追尾：后车 28 撞前车 15（同向 +z，间距 2.0 < 2r）→ 后车减速、前车被顶快，间距拉回 2.4 并继续拉开
+    KartState r[2] = {MakeKart(0.f, 0.f, 0.f, 28.f, 0), MakeKart(0.f, 2.0f, 0.f, 15.f, 1)};
+    ASSERT_EQ(sim_step(r, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    float gap = std::hypot(r[1].x - r[0].x, r[1].z - r[0].z);
+    EXPECT_NEAR(gap, 2.4f, 1e-3f);
+    EXPECT_LT(r[0].speed, 20.f);  // 后车明显减速
+    EXPECT_GT(r[1].speed, 15.f);  // 前车被顶快
+    EXPECT_GT(r[1].speed, r[0].speed);
+    ASSERT_EQ(sim_step(r, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_GT(std::hypot(r[1].x - r[0].x, r[1].z - r[0].z), gap + 0.1f);
+    // 对撞：两车 30 对开（间距 2.2）→ 双方反弹为倒车速度（≤0 且不低于 -REVERSE_MAX_SPEED），随后间距拉大
+    KartState h[2] = {MakeKart(0.f, 0.f, 0.f, 30.f, 0), MakeKart(0.f, 2.2f, 3.14159265f, 30.f, 1)};
+    ASSERT_EQ(sim_step(h, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_LT(h[0].speed, 0.f);
+    EXPECT_LT(h[1].speed, 0.f);
+    EXPECT_GE(h[0].speed, -t.REVERSE_MAX_SPEED - 1e-4f);
+    EXPECT_GE(h[1].speed, -t.REVERSE_MAX_SPEED - 1e-4f);
+    EXPECT_NE(h[0].flags & 4, 0);  // 倒车 flags bit2
+    float gap1 = std::hypot(h[1].x - h[0].x, h[1].z - h[0].z);
+    ASSERT_EQ(sim_step(h, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_GT(std::hypot(h[1].x - h[0].x, h[1].z - h[0].z), gap1);
+}
+
+TEST(Vehicle, CarCollisionSideImpactDeflectsApart) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
+    // 侧撞：左车 yaw=+90° 以 20 m/s 向 +x 撞右侧 10 m/s 向 +z 的车（间距 2.0 < 2r）
+    // → 双方借 slip 侧滑偏转弹开（左车转向 -z、右车转向 +x），随后间距拉大且 slip 自然回正
+    KartState k[2] = {MakeKart(0.f, 0.f, 1.5707964f, 20.f, 0), MakeKart(2.0f, 0.f, 0.f, 10.f, 1)};
+    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    float gap = std::hypot(k[1].x - k[0].x, k[1].z - k[0].z);
+    EXPECT_NEAR(gap, 2.4f, 1e-3f);
+    EXPECT_LT(k[0].speed, 10.f);          // 撞人车纵向被弹慢（速度标量大幅下降）
+    EXPECT_LT(k[0].slip, -0.5f);          // 左车 vel_yaw 向 π/2+ 偏转（-z 远离右车），clamp 到 -DRIFT_SLIP_MAX
+    EXPECT_LT(k[1].slip, -0.5f);          // 右车 vel_yaw 向 +0.7 偏转（+x 远离左车）
+    float dx0 = k[1].x - k[0].x;
+    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_GT(k[1].x - k[0].x, dx0);
+    EXPECT_GT(std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), gap);
+    EXPECT_LT(std::fabs(k[0].slip), 0.35f);  // 侧滑偏转自然回正衰减
+}
+
 TEST(Vehicle, HiddenKartSkipsCollisionAndKeepsFlag) {
     auto track = MakeSquareTrack(500.f);
     Tuning t = MakeTuning();

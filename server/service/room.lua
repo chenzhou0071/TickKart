@@ -51,6 +51,9 @@ local last_now_ms = 0 -- 最近 tick 的比赛时间（ms）
 local tick_count = 0
 local TICK_INTERVALS = { 3, 3, 4 } -- 单位 1/100s，平均 3.33 → 30Hz
 local tick_idx = 1
+local coasting = false -- 全员完赛滑行展示期：state 已是 Results，但继续 tick 广播快照让最后完赛者自然滑行
+local coast_ticks_left = 0 -- 滑行展示期剩余 tick 数
+local coast_done = nil -- 滑行展示期结束后的回调（启动 Results 停留计时）
 
 local function member_view()
 	local arr = {}
@@ -102,6 +105,7 @@ local function clear_race_data()
 	post_finish = {}
 	prev_laps, last_lap_ms = {}, {}
 	tick_count, tick_idx, last_now_ms = 0, 1, 0
+	coasting, coast_ticks_left, coast_done = false, 0, nil
 end
 
 local function remove_member(pid)
@@ -170,7 +174,7 @@ end
 local tick -- 前置声明（next_tick 与其互递归）
 
 local function next_tick()
-	if state ~= "Racing" then
+	if state ~= "Racing" and not coasting then
 		return
 	end
 	local iv = TICK_INTERVALS[tick_idx]
@@ -178,8 +182,10 @@ local function next_tick()
 	skynet.timeout(iv, tick)
 end
 
--- 结束流程（§7.4）：停 tick → Finished → 踢 offline → 结果/race_end → Results → 5s 后 Ready
-local function finish_race(reason, race_time_ms)
+-- 结束流程（§7.4）：踢 offline → 结果/race_end → Results → 5s 后 Ready
+-- coast_s > 0（全员完赛）：Results 状态下继续 tick 滑行展示 coast_s 秒（持续广播快照让最后完赛者自然滑行 + 看成绩弹窗），结束后再停留 RESULTS_DURATION_S；
+-- coast_s 缺省/0（超时等）：立即停 tick，停留 RESULTS_DURATION_S 后 Ready（与原先一致）。
+local function finish_race(reason, race_time_ms, coast_s)
 	state = "Finished"
 	countdown_gen = countdown_gen + 1
 	-- 1) 自动踢出仍 offline 的成员（防卡人）；被踢者收不到本局 race_end
@@ -207,10 +213,12 @@ local function finish_race(reason, race_time_ms)
 	end
 	-- 2) 结果表：按开赛名单全部 slot（含离场/被踢/超时未完赛）
 	local results = race.build_results(race_slots, karts, finished_order, finish_time_ms, #race_slots)
+	local coast = (coast_s and coast_s > 0) and coast_s or 0
 	local race_end = {
 		type = "race_end",
 		reason = reason,
 		race_time_ms = race_time_ms,
+		coast_s = coast, -- 最后完赛者滑行/成绩弹窗展示期（秒）；0=直接出战绩面板
 		results = results,
 	}
 	broadcast(race_end)
@@ -219,23 +227,35 @@ local function finish_race(reason, race_time_ms)
 		parts[i] = tostring(r.id) .. ":" .. tostring(r.rank)
 	end
 	skynet.error("ROOM_RACE_FINISH", "reason=" .. reason,
-		"race_time_ms=" .. tostring(race_time_ms), "results=" .. table.concat(parts, ","))
-	-- 3) Results 5s 后回 Ready 并清理比赛数据
+		"race_time_ms=" .. tostring(race_time_ms), "coast_s=" .. tostring(coast), "results=" .. table.concat(parts, ","))
+	-- 3) Results 停留 RESULTS_DURATION_S 后回 Ready 并清理比赛数据
 	state = "Results"
 	broadcast_room_state()
 	local gen = countdown_gen
-	skynet.timeout(cfg.RESULTS_DURATION_S * 100, function()
-		if gen ~= countdown_gen or state ~= "Results" then
-			return
-		end
-		state = "Ready"
-		for _, m in ipairs(members) do
-			m.ready = false
-		end
-		clear_race_data()
-		broadcast_room_state()
-		skynet.error("ROOM_RESULTS_DONE", key)
-	end)
+	local function start_results_timer()
+		skynet.timeout(cfg.RESULTS_DURATION_S * 100, function()
+			if gen ~= countdown_gen or state ~= "Results" then
+				return
+			end
+			state = "Ready"
+			for _, m in ipairs(members) do
+				m.ready = false
+			end
+			clear_race_data()
+			broadcast_room_state()
+			skynet.error("ROOM_RESULTS_DONE", key)
+		end)
+	end
+	if coast > 0 then
+		-- 全员完赛：先滑行展示 coast 秒（最后完赛者滑行 + 成绩弹窗「继续」），滑行结束才开始 Results 停留计时
+		coasting = true
+		coast_ticks_left = math.max(1, math.floor(coast * cfg.TICK_HZ + 0.5))
+		coast_done = start_results_timer
+		skynet.error("ROOM_COAST_START", key, "coast_s=" .. tostring(coast), "ticks=" .. tostring(coast_ticks_left))
+		next_tick()
+	else
+		start_results_timer()
+	end
 end
 
 -- 完赛未选择/观战时的零输入：不刹车不转向，靠 sim 内置 DRAG 阻力自然滑行减速
@@ -253,6 +273,41 @@ local function last_finish_time_ms()
 end
 
 tick = function()
+	if coasting then
+		-- 全员完赛滑行展示期（state 已是 Results）：所有车零输入自然滑行，继续 30Hz 广播快照；
+		-- 不再发圈/完赛/名次事件，避免滑行触线产生噪音；已完赛隐藏位保持
+		local n = #karts
+		local eff_inputs = {}
+		for i = 1, n do
+			eff_inputs[i] = coast_input()
+		end
+		local st = core.sim_step(race.pack_karts(karts, n), race.pack_inputs(eff_inputs, n), n,
+			track_blob, tuning_blob, cfg.TICK_DT)
+		local unpacked = race.unpack_karts(st, n)
+		for i = 1, n do
+			karts[i] = unpacked[i]
+			if finished[i] then
+				karts[i].flags = (karts[i].flags or 0) | 8
+			end
+		end
+		tick_count = tick_count + 1
+		local ms = math.floor(tick_count * cfg.TICK_DT * 1000 + 0.5)
+		last_now_ms = ms
+		send_snapshot()
+		coast_ticks_left = coast_ticks_left - 1
+		if coast_ticks_left <= 0 then
+			coasting = false
+			local done = coast_done
+			coast_done = nil
+			skynet.error("ROOM_COAST_DONE", key, "ms=" .. tostring(ms))
+			if done then
+				done()
+			end
+			return
+		end
+		next_tick()
+		return
+	end
 	if state ~= "Racing" then
 		return
 	end
@@ -315,11 +370,12 @@ tick = function()
 
 	-- 先广播本 tick 快照，再判断是否结束：
 	-- 还有未完成者时保持 tick/快照：已完赛者自然滑行并置隐藏位（他人看不到/撞不到，本人滑行期间仍可见自身），点击观战后自身也隐藏并观战未完赛者；
-	-- 最后一名活跃玩家完赛（或无活跃车）立即结算，race_time_ms 取最后完赛者用时；超时同理。
+	-- 最后一名活跃玩家完赛（或无活跃车）：立即广播 race_end（供最后完赛者「继续」弹战绩面板），但继续 tick 滑行 FINISH_COAST_S 秒（最后完赛者自然滑行 + 成绩弹窗），之后再进入 Results 停留计时；
+	-- 超时：立即停 tick 直接出战绩面板（不滑行、无成绩弹窗）。
 	send_snapshot()
 
 	if race.all_finished(n, finished_order, abandoned) then
-		finish_race("all_finished", last_finish_time_ms())
+		finish_race("all_finished", last_finish_time_ms(), cfg.FINISH_COAST_S)
 		return
 	end
 	if ms >= cfg.RACE_TIMEOUT_S * 1000 then

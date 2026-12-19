@@ -497,6 +497,7 @@ def test_full():
         assert len(res) == 1, (d.name, len(res), res)
         re = res[0]
         assert re.get("reason") == "all_finished", (d.name, re)
+        assert re.get("coast_s") == 5, (d.name, re)  # 全员完赛后滑行展示期（config.FINISH_COAST_S）
         assert isinstance(re.get("race_time_ms"), int) and re["race_time_ms"] > 0, re
         results = re.get("results")
         assert isinstance(results, list) and len(results) == 4, (d.name, results)
@@ -570,13 +571,24 @@ def test_full():
             assert k["laps_done"] == TOTAL_LAPS, (d.name, x.name, k)
             assert k["rank"] == res_by_id[x.pid]["rank"], (d.name, x.name, k, res_by_id[x.pid])
 
-    # Results 5s 后回 Ready；Ready 成员全部 false；随后可再 ready 开新一局
+    # 全员完赛后先滑行展示 coast_s 秒（期间继续广播快照让最后完赛者自然滑行），再 Results 5s 后回 Ready；
+    # Ready 成员全部 false；随后可再 ready 开新一局
+    coast_s = re_by["full1"]["coast_s"]
+    ticks_end = {d.name: (d.u.last["tick"] if d.u.last else None) for d in drivers}
+    coast_ticks_ok = False
     results_ws = {}
     ready_ws = {}
     dt_ready = None
-    deadline = time.time() + 8.0
+    deadline = time.time() + 8.0 + coast_s
     while time.time() < deadline:
         pump_keepalive(drivers)
+        if not coast_ticks_ok and time.time() - t_end >= 1.0:
+            # 滑行展示期：race_end 后 1s 内所有客户端快照 tick 必须继续推进
+            coast_ticks_ok = True
+            for d in drivers:
+                tk = d.u.last["tick"] if d.u.last else None
+                assert tk is not None and ticks_end[d.name] is not None and tk > ticks_end[d.name], \
+                    ("coast snapshots must continue after race_end", d.name, ticks_end[d.name], tk)
         for d in drivers:
             for m in d.events.get("room_state", []):
                 if m.get("state") == "Results":
@@ -588,7 +600,9 @@ def test_full():
             break
         time.sleep(0.01)
     assert dt_ready is not None, f"no Ready after race_end; diag={_diag(drivers)}"
-    assert 4.0 <= dt_ready <= 7.5, f"Results duration unexpected: {dt_ready:.2f}s"
+    assert coast_ticks_ok, "coast snapshot check never ran"
+    assert 4.0 + coast_s <= dt_ready <= 7.5 + coast_s, \
+        f"Results duration unexpected: {dt_ready:.2f}s (coast_s={coast_s})"
     assert len(results_ws) == len(drivers), (sorted(results_ws), _diag(drivers))
     for d in drivers:
         for m in (results_ws[d.name], ready_ws[d.name]):
@@ -761,6 +775,7 @@ def test_spectate():
         assert len(res) == 1, (dr.name, len(res), res)
         re = res[0]
         assert re.get("reason") == "all_finished", (dr.name, re)
+        assert re.get("coast_s") == 5, (dr.name, re)  # 全员完赛后滑行展示期（config.FINISH_COAST_S）
         assert isinstance(re.get("race_time_ms"), int) and re["race_time_ms"] > 0, re
         results = re.get("results")
         assert isinstance(results, list) and len(results) == 4, (dr.name, results)
@@ -813,14 +828,24 @@ def test_spectate():
     assert rk0 is not None, "D resume snapshot not captured"
     assert abs(kd["x"] - rk0[0]) <= 1e-3 and abs(kd["z"] - rk0[1]) <= 1e-3, (kd, rk0)
 
-    # A/B/D 收到 Results→Ready（成员只剩 3 人，全部 ready=false，C 不在其中）
+    # 全员完赛后先滑行展示 coast_s 秒（持续快照），再 Results 5s 后 A/B/D 收到 Ready
+    # （成员只剩 3 人，全部 ready=false，C 不在其中）
     core3 = (a, b, d)
+    coast_s = re_by["spec1"]["coast_s"]
+    ticks_end = {dr.name: (dr.u.last["tick"] if dr.u.last else None) for dr in core3}
+    coast_ticks_ok = False
     results_ws = {}
     ready_ws = {}
     dt_ready = None
-    deadline = time.time() + 8.0
+    deadline = time.time() + 8.0 + coast_s
     while time.time() < deadline:
         pump_keepalive(core3)
+        if not coast_ticks_ok and time.time() - t_end >= 1.0:
+            coast_ticks_ok = True
+            for dr in core3:
+                tk = dr.u.last["tick"] if dr.u.last else None
+                assert tk is not None and ticks_end[dr.name] is not None and tk > ticks_end[dr.name], \
+                    ("coast snapshots must continue after race_end", dr.name, ticks_end[dr.name], tk)
         for dr in core3:
             for m in dr.events.get("room_state", []):
                 if m.get("state") == "Results":
@@ -832,7 +857,9 @@ def test_spectate():
             break
         time.sleep(0.01)
     assert dt_ready is not None, _diag(drivers)
-    assert 4.0 <= dt_ready <= 7.5, f"Results duration unexpected: {dt_ready:.2f}s"
+    assert coast_ticks_ok, "coast snapshot check never ran"
+    assert 4.0 + coast_s <= dt_ready <= 7.5 + coast_s, \
+        f"Results duration unexpected: {dt_ready:.2f}s (coast_s={coast_s})"
     assert len(results_ws) == len(core3), (sorted(results_ws), _diag(drivers))
     need_pids = {a.pid, b.pid, d.pid}
     for dr in core3:

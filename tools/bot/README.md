@@ -58,7 +58,7 @@ tickkart_bot --kcp-test 100 [--loss 0.3] [--delay 100] [--udp-host X]
 ## 期望输出（`--autopilot track` 示例，具体数值随对局变化）
 
 ```
-BOT_TRACK points=3447 length=1723.61 gain=2.50
+BOT_TRACK points=3207 length=1603.48 gain=2.50
 BOT_SESSION pid=21 token=1504511449 udp_port=9002
 BOT_RACE_START slot=0 timeout_s=240 spectator=0 lane=-1.50
 t=1s tick=30 slot=0 id=0 x=... z=... speed=10.150 laps=0 rank=1 snaps=30 moved=... mono=ok drop_tx=0 drop_rx=0
@@ -69,7 +69,7 @@ BOT_RACE_END reason=all_finished rank=1 laps=2 finished=1 time_ms=... race_time_
 BOT_DONE slot=0 id=0 x=... z=... laps=2 rank=1 tick=... snaps=... karts=2 moved=... maxSpeed=30.00 mono=ok drop_tx=0 drop_rx=0 pings=... tcp=ok race_end=ok
 ```
 
-当前赛道 `track01.json`（3447 点 / 1723.61m）2 圈约 2–3 分钟，`--seconds` 建议 ≥ 300；两个 bot 按槽位奇偶分到左右 ±1.5m 车道避免并线相撞。
+当前赛道 `track01.json`（3207 点 / 1603.48m）2 圈约 2–3 分钟，`--seconds` 建议 ≥ 300；两个 bot 按槽位奇偶分到左右 ±1.5m 车道避免并线相撞。
 
 ## 压测（loadtest）
 

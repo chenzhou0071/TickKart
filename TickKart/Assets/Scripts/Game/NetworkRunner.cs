@@ -19,7 +19,8 @@ namespace TickKart.Game
     /// 赛道：TrackData 加载 shared/tracks/track01.json + TrackVisual 占位渲染（加载失败回退 S1 场地）；
     /// 角色：按槽位配色 + 成员 animal 实例化 Resources/Characters/<Animal>_<Color>.prefab 挂到 KartView 根下（缺失/非法回退占位）；
     /// 表现：HUD（圈数/名次/倒计时/剩余时间/圆形速度表/结算面板）、基础小地图（右上剩余时间下方）与迷你大厅面板（IMGUI），自动驾驶（TrackPilot 赛道纯追踪）；
-    /// 完赛交互：跑完 2 圈后服务端忽略输入让车自然滑行，本地镜头拉近环绕车辆特写，中央弹窗显示成绩（第 N 名/用时）与唯一「观战」按钮；
+    /// 完赛交互：跑完 2 圈后服务端忽略输入让车自然滑行，本地镜头拉近环绕车辆特写，中央弹窗显示成绩（第 N 名/用时）与唯一按钮；
+    ///   还有未完赛者时按钮为「观战」；最后完赛者（all_finished）按钮为「继续」，弹窗展示期（race_end.coast_s 秒）内点击立刻显示战绩面板，时间到自动显示战绩面板（超时结束仍直接出面板）；
     /// 观战：赛中重连/赛中 ready/完赛点击观战进入观战（race_start.spectator=true），优先观战未完赛者，鼠标左键上一人/右键下一人；
     /// 断线检测 + 自动重连（凭上次 session token 恢复座位；服务端 60s 宽限过期则新会话重新 join）；
     /// 配置优先级：命令行 --tk-* > runtime-data/client.json（向仓库根查找）> Inspector 默认值。
@@ -118,15 +119,20 @@ namespace TickKart.Game
         private bool _raceOver;
         private RaceEndView _raceEndView;
 
-        // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者
+        // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者；
+        // 最后完赛者（all_finished）：弹窗按钮为「继续」，点击立刻显示战绩面板，展示期（coast_s 秒）到自动显示战绩面板
         private const byte KartFlagHidden = 8; // KartState.flags bit3：完赛隐藏（服务端不参与碰撞；他人不可见，本人滑行期间仍可见自身，点击观战后自身隐藏）
+        private const float FinishCoastFallbackSeconds = 5f; // race_end 未带 coast_s 时最后完赛者的成绩弹窗展示期
         private bool _selfFinished;
         private bool _finishPopup;
         private int _finishRank;
         private int _finishTimeMs;
         private double _finishCamStart;
-        private string _finishChoice = ""; // "" 等待选择 | "spectate" 观战
-        private string _finishChoiceAuto = ""; // 自动选择（--tk-finish / client.json finish_action：spectate；空=弹窗手动选择）
+        private string _finishChoice = ""; // "" 等待选择 | "spectate" 观战 | "continue" 最后完赛者查看战绩
+        private string _finishChoiceAuto = ""; // 自动选择（--tk-finish / client.json finish_action：spectate/continue；空=弹窗手动选择）
+        private bool _finishFinalWait;         // 最后完赛者：race_end(all_finished) 已到，滑行 + 成绩弹窗（「继续」）展示中
+        private RaceEndView _finishPendingView; // 暂存的 race_end 视图（点击「继续」/展示期到后显示战绩面板）
+        private double _finishFinalDeadline;    // 成绩弹窗自动跳战绩面板的时刻
 
         // 30Hz 输入 + 最近 5 帧冗余（环形）
         private const int HistLen = UdpRt.RedundantFrames;
@@ -287,6 +293,11 @@ namespace TickKart.Game
             {
                 UpdateLobbyKeepalive(now);
             }
+            // 最后完赛者：成绩弹窗（「继续」）展示期到 → 自动跳战绩面板
+            if (_finishFinalWait && now >= _finishFinalDeadline)
+            {
+                FinishContinue("timer");
+            }
             SyncModels(now);
 
             if (runSeconds > 0f && now - _startedAt >= runSeconds)
@@ -345,7 +356,7 @@ namespace TickKart.Game
                     case "--tk-steer": autopilotSteer = ParseFloat(v, autopilotSteer); break;
                     case "--tk-drop-at": dropTcpAtSeconds = ParseFloat(v, dropTcpAtSeconds); break;
                     case "--tk-seconds": runSeconds = ParseFloat(v, runSeconds); break;
-                    case "--tk-finish": _finishChoiceAuto = v == "spectate" ? v : ""; break;
+                    case "--tk-finish": _finishChoiceAuto = (v == "spectate" || v == "continue") ? v : ""; break;
                     case "--tk-log": _logPath = v; break;
                     default: Debug.LogWarning("[TK] unknown arg " + a); break;
                 }
@@ -361,7 +372,7 @@ namespace TickKart.Game
             if ((s = JsonLite.GetString(json, "room_key")) != null) roomKey = s;
             if ((s = JsonLite.GetString(json, "name")) != null) playerName = s;
             if ((s = JsonLite.GetString(json, "log_path")) != null) _logPath = s;
-            if ((s = JsonLite.GetString(json, "finish_action")) != null) _finishChoiceAuto = s == "spectate" ? s : "";
+            if ((s = JsonLite.GetString(json, "finish_action")) != null) _finishChoiceAuto = (s == "spectate" || s == "continue") ? s : "";
             long n;
             double d;
             if (JsonLite.TryGetLong(json, "tcp_port", out n)) tcpPort = (int)n;
@@ -808,9 +819,32 @@ namespace TickKart.Game
                 }
             }
             view.Results.Sort((a, b) => a.Rank.CompareTo(b.Rank));
+            // 最后完赛者（all_finished 且本机刚跑完）：不立刻出战绩面板，先保持滑行特写 + 成绩弹窗（按钮「继续」），
+            // 服务端此期间继续 tick 广播快照让车自然滑行；点击「继续」立刻或展示期（coast_s）到自动切到战绩面板
+            bool finalCoaster = reason == "all_finished" && _raceActive && !_raceOver && _selfFinished && !_spectating
+                && _finishChoice != "spectate" && _finishTimeMs == raceTimeMs;
+            if (finalCoaster)
+            {
+                int coastS = (int)MiniJson.Long(msg, "coast_s", (long)FinishCoastFallbackSeconds);
+                if (coastS < 0) coastS = (int)FinishCoastFallbackSeconds;
+                _finishPendingView = view;
+                _finishFinalWait = true;
+                _finishPopup = true;
+                _finishFinalDeadline = Now + coastS;
+                _roomState = "Results";
+                Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} final_coaster=1 coast_s={coastS} (results deferred)");
+                if (coastS == 0 || _finishChoiceAuto == "continue")
+                {
+                    FinishContinue(coastS == 0 ? "coast0" : "auto");
+                }
+                return;
+            }
             _raceEndView = view;
             _raceOver = true;
             _finishPopup = false;
+            _finishFinalWait = false;
+            _finishPendingView = null;
+            _finishFinalDeadline = 0;
             _roomState = "Results";
             var sb = new StringBuilder();
             for (int i = 0; i < view.Results.Count; i++)
@@ -846,17 +880,44 @@ namespace TickKart.Game
             }
         }
 
-        /// <summary>完赛弹窗「观战」按钮 / 自动选择：发送 finish_action spectate，转观战未完赛者。</summary>
+        /// <summary>完赛弹窗按钮 / 自动选择："spectate"（观战未完赛者）；"continue"（最后完赛者立刻显示战绩面板）。</summary>
         private void OnFinishChoice(string action)
         {
+            if (action == "continue")
+            {
+                if (!_raceActive || _raceOver || !_selfFinished || !_finishFinalWait) return;
+                FinishContinue("click");
+                return;
+            }
             if (action != "spectate") return;
             if (!_raceActive || _raceOver || !_selfFinished || _finishChoice == action) return;
+            if (_finishFinalWait)
+            {
+                // 最后完赛者已无未完赛者可观战：直接切到战绩面板
+                FinishContinue("spectate");
+                return;
+            }
             _finishPopup = false;
             _finishChoice = action;
             _spectating = true;
             _spectateSlot = -1;
             SendTcp("{\"type\":\"finish_action\",\"action\":\"" + action + "\"}");
             Log($"[TK] finish_action sent action={action}");
+        }
+
+        /// <summary>最后完赛者结束滑行/成绩弹窗展示：立刻显示暂存的 race_end 战绩面板。</summary>
+        private void FinishContinue(string how)
+        {
+            if (!_finishFinalWait || _finishPendingView == null) return;
+            RaceEndView view = _finishPendingView;
+            _finishPendingView = null;
+            _finishFinalWait = false;
+            _finishFinalDeadline = 0;
+            _finishPopup = false;
+            _finishChoice = "continue";
+            _raceEndView = view;
+            _raceOver = true;
+            Log($"[TK] finish_continue how={how} -> results");
         }
 
         private void OnRaceStartMsg(Dictionary<string, object> msg, double now)
@@ -941,6 +1002,9 @@ namespace TickKart.Game
             _finishTimeMs = 0;
             _finishCamStart = 0;
             _finishChoice = "";
+            _finishFinalWait = false;
+            _finishPendingView = null;
+            _finishFinalDeadline = 0;
             Log($"[TK] race_start slot={slot} track={track} timeout_s={_timeoutSeconds} spectator={spectator} pid={_playerId} delay={simDelayMs} loss={simLossPct}%");
             if (!_udp.IsOpen)
             {
@@ -1234,6 +1298,9 @@ namespace TickKart.Game
             _finishTimeMs = 0;
             _finishCamStart = 0;
             _finishChoice = "";
+            _finishFinalWait = false;
+            _finishPendingView = null;
+            _finishFinalDeadline = 0;
             _buf?.Clear();
             _input?.Reset();
             _pilot?.Reset();
@@ -1352,6 +1419,8 @@ namespace TickKart.Game
             hm.FinishPopupVisible = _raceActive && !_raceOver && _selfFinished && _finishPopup;
             hm.FinishRank = _finishRank;
             hm.FinishTimeMs = _finishTimeMs;
+            hm.FinishPopupContinue = _finishFinalWait;
+            hm.FinishCountdownSeconds = _finishFinalWait ? Mathf.Max(0, Mathf.CeilToInt((float)(_finishFinalDeadline - now))) : 0;
             if (_raceActive)
             {
                 bool warn = _sampledCount > 0 && _buf.NetworkWarning && !_raceOver;

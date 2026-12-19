@@ -54,9 +54,11 @@ namespace TickKart.Game
         public bool Spectating;
         public string SpectateName = "";
         public long LocalPid = -1;
-        public bool FinishPopupVisible; // 本机跑完全 2 圈等待选择（观战）
+        public bool FinishPopupVisible; // 本机跑完全 2 圈等待选择（观战未完赛者 / 最后完赛者继续查看战绩）
         public int FinishRank;
         public int FinishTimeMs;
+        public bool FinishPopupContinue;   // true=最后完赛者：弹窗按钮为「继续」（点击立刻显示战绩面板，倒计时结束自动显示）
+        public int FinishCountdownSeconds; // 「继续」模式剩余秒数（0=不显示/已到期）
     }
 
     /// <summary>小地图上一辆参赛车的位置/朝向（NetworkRunner 从插值快照填充）。</summary>

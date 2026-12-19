@@ -196,6 +196,23 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     }
 }
 
+// 车车碰撞弹开冲量：把二维冲量 dv=(dvx,dvz) 施加到 k，
+// 前向分量改写速度标量，侧向分量转成 slip 偏转（速度方向 = yaw - slip，随后按正常回正衰减）。
+void apply_car_impulse(KartState& k, float dvx, float dvz, const Tuning& t) {
+    const float vel_yaw = k.yaw - k.slip;
+    const float fx = std::sin(vel_yaw), fz = std::cos(vel_yaw);
+    k.speed += dvx * fx + dvz * fz;
+    // 速度方向偏转 dtheta = dv_right / speed（倒车带符号仍成立）⇒ Δslip = -dtheta
+    const float rx = std::cos(vel_yaw), rz = -std::sin(vel_yaw);
+    const float dv_right = dvx * rx + dvz * rz;
+    if (std::fabs(k.speed) > 1.f) {
+        k.slip = clampf(k.slip - dv_right / k.speed, -t.DRIFT_SLIP_MAX, t.DRIFT_SLIP_MAX);
+    }
+    const float max_fwd = t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR;
+    if (k.speed > max_fwd) k.speed = max_fwd;
+    if (k.speed < -t.REVERSE_MAX_SPEED) k.speed = -t.REVERSE_MAX_SPEED;
+}
+
 }  // namespace
 
 extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
@@ -217,8 +234,11 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
     }
 
     // 5) 车车碰撞：i<j 按槽位升序两两配对，每对一次；
-    //    flags bit3（完赛隐藏）的车不参与碰撞，套圈时不会挡住仍在比赛的其他车
+    //    flags bit3（完赛隐藏）的车不参与碰撞，套圈时不会挡住仍在比赛的其他车。
+    //    重叠时沿法线等量分离，并按法线接近速度施加回弹冲量：前/后撞改速度标量（后车被弹慢、前车被顶快、
+    //    对撞反弹倒车），侧撞借 slip 侧滑偏转弹开（随后按正常回正衰减）；双方同时 ×CAR_LOSS 减速。
     const float min_d = 2.f * tuning->CAR_RADIUS;
+    const float bounce = 0.9f;  // 法线回弹冲量系数（接近速度的 90%）
     for (int i = 0; i < count; ++i) {
         if (karts[i].flags & FLAG_HIDDEN) continue;
         for (int j = i + 1; j < count; ++j) {
@@ -226,20 +246,40 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
             float dx = karts[j].x - karts[i].x;
             float dz = karts[j].z - karts[i].z;
             float d2 = dx * dx + dz * dz;
-            if (d2 < min_d * min_d) {
-                float d = std::sqrt(d2);
-                float nx = 1.f, nz = 0.f;
-                if (d > 1e-6f) {
-                    nx = dx / d;
-                    nz = dz / d;
+            if (d2 >= min_d * min_d) continue;
+            const float yi = karts[i].yaw - karts[i].slip;
+            const float yj = karts[j].yaw - karts[j].slip;
+            const float vix = std::sin(yi) * karts[i].speed;
+            const float viz = std::cos(yi) * karts[i].speed;
+            const float vjx = std::sin(yj) * karts[j].speed;
+            const float vjz = std::cos(yj) * karts[j].speed;
+            float d = std::sqrt(d2);
+            float nx = 1.f, nz = 0.f;
+            if (d > 1e-6f) {
+                nx = dx / d;
+                nz = dz / d;
+            } else {
+                // 完全重叠：优先沿相对速度方向分离（相对速度也为 0 时退回固定 (1,0)）
+                float rvx = vix - vjx, rvz = viz - vjz;
+                float rv = std::sqrt(rvx * rvx + rvz * rvz);
+                if (rv > 1e-6f) {
+                    nx = rvx / rv;
+                    nz = rvz / rv;
                 }
-                float push = (min_d - d) * 0.5f;
-                karts[i].x -= nx * push;
-                karts[i].z -= nz * push;
-                karts[j].x += nx * push;
-                karts[j].z += nz * push;
-                karts[i].speed *= tuning->CAR_LOSS;
-                karts[j].speed *= tuning->CAR_LOSS;
+            }
+            float push = (min_d - d) * 0.5f;
+            karts[i].x -= nx * push;
+            karts[i].z -= nz * push;
+            karts[j].x += nx * push;
+            karts[j].z += nz * push;
+            karts[i].speed *= tuning->CAR_LOSS;
+            karts[j].speed *= tuning->CAR_LOSS;
+            // 法线接近速度（>0 表示相互靠近）；冲量 i 受 -n、j 受 +n
+            const float closing = (vix - vjx) * nx + (viz - vjz) * nz;
+            if (closing > 0.05f) {
+                const float jimp = closing * bounce;
+                apply_car_impulse(karts[i], -jimp * nx, -jimp * nz, *tuning);
+                apply_car_impulse(karts[j], jimp * nx, jimp * nz, *tuning);
             }
         }
     }

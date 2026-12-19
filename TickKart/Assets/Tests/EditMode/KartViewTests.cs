@@ -97,9 +97,14 @@ namespace TickKart.EditModeTests
                 Assert.AreEqual(128, v.LastDriftCharge);
                 Assert.IsTrue(sparkL.activeSelf, "sparks visible while charging");
                 Assert.IsFalse(flameL.activeSelf, "flames hidden while charging");
-                // 漂移时前轮反打（EditMode yawRate=0 → 反打 −18°）
+                // 漂移时前轮反打（EditMode yawRate=0 → 反打 −18°）；
+                // 批处理模式下 Time.deltaTime 可能非零，多帧让打角收敛，并从车轮本地 X 轴读取
+                // （localRotation = Ry(steer)·Rx(spin)，车轮滚动自转不影响本地 X 轴方向，避免欧拉角分解回绕）
                 Transform fl = v.transform.Find("Wheel_FL");
-                Assert.AreEqual(-KartView.CounterSteerDeg, Mathf.DeltaAngle(0f, fl.localEulerAngles.y), 0.5f, "front counter-steer");
+                for (int i = 0; i < 60; i++) v.Apply(0f, 0f, 0f, 0f, 15f, false, 1, 1, 128);
+                Vector3 wheelRight = fl.localRotation * Vector3.right;
+                float steerDeg = Mathf.Atan2(-wheelRight.z, wheelRight.x) * Mathf.Rad2Deg;
+                Assert.AreEqual(-KartView.CounterSteerDeg, steerDeg, 0.5f, "front counter-steer");
 
                 // 满蓄释放喷射：火花隐藏、尾焰出现
                 v.Apply(0f, 0f, 0f, 0f, 15f, false, 2, 2, 0);

@@ -11,7 +11,7 @@
 | `service/tcp_gate.lua` | TCP 9001 网关：`u32 BE 长度 + JSON` 帧，登录/恢复会话，按 fd 写回与关闭 |
 | `service/agent.lua` | 玩家会话：登录/进房/准备/切换动物/完赛选择/重连宽限（60s）/UDP 暂离/TCP 心跳（5s ping，15s 无 pong 断开暂离） |
 | `service/room_mgr.lua` | 按 key 管理/隔离房间，满 4 人拒绝（`ROOM_FULL`） |
-| `service/room.lua` | 房间状态机（Ready/Countdown/Racing/Finished/Results）：30Hz tick 调 `tickkart_core` v2、快照广播、发车格/3s 倒计时、`lap`/`finish`/`rank_change`/`race_end` 事件、名次稳定排序与完赛名次固化、超时结算、Results 5s 后回 Ready、赛末仍 offline 自动踢出（`room_kicked`） |
+| `service/room.lua` | 房间状态机（Ready/Countdown/Racing/Finished/Results）：30Hz tick 调 `tickkart_core` v2、快照广播、发车格/3s 倒计时、`lap`/`finish`/`rank_change`/`race_end` 事件、名次稳定排序与完赛名次固化、超时结算、全员完赛后滑行展示期（`FINISH_COAST_S`，期间继续 30Hz 广播快照，结束后再 Results 5s 回 Ready）、赛末仍 offline 自动踢出（`room_kicked`） |
 | `service/hotfix.lua` | 数值热重载服务：每 1s 检查 `config.TUNING_PATH`，解析+校验成功后递增版本并推送 `tuning_update` 给订阅房间；失败打印 `TUNING_RELOAD_FAIL` 并保留旧值 |
 | `service/rules/tuning.lua` | 27 项玩法数值（极速/加速/刹车/倒车/漂移/Boost/撞墙撞车/转向等，唯一数值来源） |
 | `service/rules/race.lua` | 规则纯函数：数值校验与打包、发车状态、检查点/圈事件与稳定名次、完赛与结果表 |
@@ -51,12 +51,12 @@ cd server
 ./skynet/skynet etc/config
 ```
 
-前台运行，日志输出到 stdout/stderr（关键行：`TICKKART_BOOT_OK`、`TEST_BOOTSTRAP_OK`、`CORE_STEP_OK`、`TUNING_LOAD version=1 max_speed=30`、`TRACK_LOAD id=track01 points=3447 length=1723.61 spawns=4`、`GATE_LISTEN 9001`、`ROOM_MGR_READY`、`UDP_RT_LISTEN 9002`、`ROOM_ENTER`、`ROOM_COUNTDOWN`、`ROOM_RACE_START`、`ROOM_EVENT lap|finish|rank_change`、`ROOM_RACE_FINISH`、`ROOM_RESULTS_DONE`、`ROOM_KICK_OFFLINE`、`AGENT_LOGIN`/`AGENT_OFFLINE`/`AGENT_PONG_TIMEOUT` 等）。
+前台运行，日志输出到 stdout/stderr（关键行：`TICKKART_BOOT_OK`、`TEST_BOOTSTRAP_OK`、`CORE_STEP_OK`、`TUNING_LOAD version=1 max_speed=30`、`TRACK_LOAD id=track01 points=3207 length=1603.48 spawns=4`、`GATE_LISTEN 9001`、`ROOM_MGR_READY`、`UDP_RT_LISTEN 9002`、`ROOM_ENTER`、`ROOM_COUNTDOWN`、`ROOM_RACE_START`、`ROOM_EVENT lap|finish|rank_change`、`ROOM_RACE_FINISH`、`ROOM_COAST_START`、`ROOM_COAST_DONE`、`ROOM_RESULTS_DONE`、`ROOM_KICK_OFFLINE`、`AGENT_LOGIN`/`AGENT_OFFLINE`/`AGENT_PONG_TIMEOUT` 等）。
 
 协议要点（v2）：
 - TCP 9001：`u32 大端长度 + UTF-8 JSON`。
   - 上行：`login{name?, token?}` → `session{player_id, token, udp_port}`（带旧 token 为断线重连）；`join_room{key, animal?}` → `room_joined`（满员 `ROOM_FULL`、开赛后 `IN_RACE`）；`set_animal{animal}`（仅 `Ready`/`Countdown` 可改，成功广播 `room_state`；未进房 `NOT_IN_ROOM`、非法值 `BAD_ANIMAL`、比赛中 `IN_RACE`）；`ready` → `room_state`/`countdown{seconds:3}`/`race_start{track, slot, timeout_s, spectator?}`；`finish_action{action:"spectate"}`（仅 `Racing` 且已完赛者：隐藏自身并转为观战未完赛者；错误码 `NOT_IN_ROOM`/`NOT_RACING`/`NOT_FINISHED`/`BAD_ACTION`）；`pong{t}`。`room_state` 含 `state`（`Ready|Countdown|Racing|Finished|Results`）与 `members[{id,name,ready,offline,animal}]`（`animal` 白名单 `fika/mimi/mochi/pudding`，缺省/非法回退 `fika`，暂离/重连保留）。
-  - 下行事件（广播）：`lap{id, laps_done, lap_ms}`、`finish{id, rank, time_ms}`、`rank_change{changes:[{id, from, to}]}`（名次实际变化才发）、`race_end{reason:"all_finished"|"timeout", race_time_ms, results:[...]}`（结果按开赛名单全部 slot，含离场/被踢/超时未完赛）；单播：`room_kicked{reason:"race_end_offline"}`（赛末仍 offline 自动踢出，被踢者收不到本局 `race_end`）；心跳 `ping{t}` ↔ `pong{t}`（服务端每 5s 发 ping，15s 无 pong 断开并暂离）。
+  - 下行事件（广播）：`lap{id, laps_done, lap_ms}`、`finish{id, rank, time_ms}`、`rank_change{changes:[{id, from, to}]}`（名次实际变化才发）、`race_end{reason:"all_finished"|"timeout", race_time_ms, coast_s, results:[...]}`（`results` 按开赛名单全部 slot，含离场/被踢/超时未完赛；`coast_s` 为全员完赛后滑行展示期秒数：`all_finished` 时先广播 `race_end` 再继续广播快照 `coast_s` 秒后进入 Results 停留，`timeout` 时 `coast_s=0` 直接出战绩面板）；单播：`room_kicked{reason:"race_end_offline"}`（赛末仍 offline 自动踢出，被踢者收不到本局 `race_end`）；心跳 `ping{t}` ↔ `pong{t}`（服务端每 5s 发 ping，15s 无 pong 断开并暂离）。
 - UDP 9002：16B 小端头（`<HBBIII`: magic `0x544B`、ver `2`、ch、seq、ack、token_hash）+ payload；ch=0 首字节 `0=HELLO`、`1=INPUT`（每帧 8B：`<I4bBBB` tick/steer/throttle/brake/buttons，可冗余多帧取最新）、`2=SNAPSHOT`（v2：`tick + n + 每车 30B`：id/x/y/z/yaw/speed/last_input_tick/laps_done/rank/drift_state/flags/drift_charge）；ch=1 为 KCP 包。
 
 参数见 `service/config.lua`：
@@ -69,6 +69,7 @@ cd server
 | `TOTAL_LAPS` | 2 | 每局圈数（跨终点次数达到即完赛） |
 | `RACE_TIMEOUT_S` | 240 | 比赛兜底超时（秒），到点按当前状态结算 |
 | `RESULTS_DURATION_S` | 5 | 结算 `Results` 停留时长，之后自动回 `Ready` 并清空准备 |
+| `FINISH_COAST_S` | 5 | 全员完赛后滑行展示期（秒）：`all_finished` 后继续广播快照 `FINISH_COAST_S` 秒（最后完赛者自然滑行+看成绩弹窗），结束再停留 `RESULTS_DURATION_S` 后回 `Ready`；`timeout` 不滑行 |
 | `RECONNECT_GRACE_S` | 60 | TCP 断开后保留座位/可 token 重连的宽限 |
 | `UDP_AWAY_S` | 5 | UDP 无包多久标记暂离（2s 告警阈值见规格） |
 | `TCP_PING_INTERVAL_S` | 5 | 控制面心跳 ping 间隔 |
@@ -86,7 +87,7 @@ cd server
 
 ## 赛道数据
 
-- 赛道 JSON 位于仓库 `shared/tracks/track01.json`（F1 风格多弯环道，3447 点 / 总长 1723.614m / 路宽 14m / 8 检查点），由 `service/rules/track.lua` 加载校验（version 1、`s` 严格递增、约 0.5m 采样段长、闭合误差 < 0.1m、8 检查点）并打包为 TKT1 blob 传入 `tickkart_core`；首个房间启动时打印 `TRACK_LOAD id=track01 points=3447 length=1723.61 spawns=4`。
+- 赛道 JSON 位于仓库 `shared/tracks/track01.json`（漂移回环赛道 "TickKart Drift Loop"，3207 点 / 总长 1603.483m / 路宽 14m / 8 检查点 / 47 段展开仅 2 段直线 / 最小转弯半径 12m），由 `service/rules/track.lua` 加载校验（version 1、`s` 严格递增、约 0.5m 采样段长、闭合误差 < 0.1m、8 检查点）并打包为 TKT1 blob 传入 `tickkart_core`；首个房间启动时打印 `TRACK_LOAD id=track01 points=3207 length=1603.48 spawns=4`。
 - 赛道修改后在 Unity 中用菜单 `TickKart/Export Track01` 重新导出，再重新打包/部署服务端（`shared/tracks/track01.json` 已包含在部署 tar 中）。
 
 ## 冒烟与验收（仓库根目录）
@@ -102,7 +103,7 @@ python3 tools/smoke/dod_s1.py all      # S1：房间隔离/重连宽限/心跳�
 python3 tools/smoke/dod_s2.py all      # S2：4 人完整 2 圈 + 观战/掉线/赛末踢出/再开一局；约 5 分钟
 ```
 
-单测（gtest 26 例 + 5 个 Lua 规则测试）：
+单测（gtest 29 例 + 5 个 Lua 规则测试）：
 
 ```bash
 ./simcore/build/tests
