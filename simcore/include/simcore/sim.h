@@ -3,7 +3,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* pack(1)：内存布局即 blob 格式（KartState=55B / KartInput=13B / Tuning=108B） */
+/* pack(1)：内存布局即 blob 格式（KartState=72B / KartInput=13B / Tuning=108B） */
 #pragma pack(push, 1)
 typedef struct {
     uint8_t id;
@@ -19,11 +19,16 @@ typedef struct {
     uint8_t next_cp;     /* 下一个应通过检查点 1..8（8=终点线） */
     uint8_t rank;        /* 名次 1..4（规则层回填，sim 不改） */
     uint8_t drift_state; /* 0=Normal 1=DriftCharging 2=Boost */
-    uint8_t flags;       /* bit0 漂移键；bit1 Boost；bit2 倒车；bit3 完赛隐藏（不参与车车碰撞）；bit4-7 预留 */
+    uint8_t flags;       /* bit0 漂移键；bit1 Boost；bit2 倒车；bit3 完赛隐藏（不参与车车碰撞）；bit4 打转中；bit5 减速中；bit6-7 预留 */
     uint16_t seg;        /* 投影缓存段索引；0xFFFF=无缓存 */
     uint16_t drift_charge; /* 已存集气槽进度 0..65535（=0..1，不含本次 drift_t；满槽松手自动喷后清 0） */
     float slip;          /* 侧滑角 rad：速度方向 = yaw - slip（漂移时车头指向弯内） */
     int8_t drift_dir;    /* 漂移锁定方向：-1 左 / +1 右 / 0 未锁定 */
+    uint8_t item;        /* 道具槽：0 无 / 1 加速 / 2 追踪导弹 / 3 香蕉（规则层写，sim 只透传） */
+    float spin_t;        /* 打转剩余秒；>0 表示打转中 */
+    float spin_rate;     /* 打转角速度 rad/s（命中时写入，打转期间恒定） */
+    float slow_t;        /* 减速剩余秒 */
+    float slow_factor;   /* 减速倍率（0<f<=1；无减速状态时应为 1.0） */
 } KartState;
 typedef struct { float steer; float throttle; float brake; uint8_t buttons; } KartInput;
 typedef struct {

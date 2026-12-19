@@ -104,7 +104,7 @@ TEST(Protocol, InputGolden) {
 TEST(Protocol, SnapshotGolden) {
     const std::string json = slurp(GOLDEN_JSON);
     ASSERT_FALSE(json.empty());
-    ASSERT_EQ(55, (int)sizeof(KartState));     // 模拟态 55B，不上线
+    ASSERT_EQ(72, (int)sizeof(KartState));     // 模拟态 72B（S3 增道具槽/打转/减速），不上线
     ASSERT_EQ(13, (int)sizeof(KartInput));
     ASSERT_EQ(108, (int)sizeof(Tuning));       // 27 × f32
     ASSERT_EQ(30, (int)sizeof(SnapshotKart));  // v2 快照单车线宽

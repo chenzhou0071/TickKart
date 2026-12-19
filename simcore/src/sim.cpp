@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstring>
 
-static_assert(sizeof(KartState) == 55, "KartState must be packed 55B");
+static_assert(sizeof(KartState) == 72, "KartState must be packed 72B");
 static_assert(sizeof(KartInput) == 13, "KartInput must be packed 13B");
 static_assert(sizeof(Tuning) == 108, "Tuning must be 27 x f32 = 108B");
 
@@ -14,6 +14,8 @@ constexpr uint8_t DRIFT_NORMAL = 0;
 constexpr uint8_t DRIFT_CHARGING = 1;
 constexpr uint8_t DRIFT_BOOST = 2;
 constexpr uint8_t FLAG_HIDDEN = 8u;  // bit3：完赛隐藏（不参与车车碰撞）
+constexpr uint8_t FLAG_SPIN = 0x10u; // bit4：打转中（spin_t > 0）
+constexpr uint8_t FLAG_SLOW = 0x20u; // bit5：减速中（slow_t > 0）
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -37,6 +39,10 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     const float throttle = clampf(raw_in.throttle, 0.f, 1.f);
     const float brake = clampf(raw_in.brake, 0.f, 1.f);
     const bool drift_key = (raw_in.buttons & 1u) != 0;
+    // 打转/减速（受道具命中影响）：受影响期间左右转向输入无效
+    const bool spinning = k.spin_t > 0.f;
+    const bool slowed = k.slow_t > 0.f;
+    const float steer_eff = (spinning || slowed) ? 0.f : steer;
 
     // 入口快照：瞬移回拉与首帧判断
     const float prev_x = k.x, prev_z = k.z;
@@ -46,7 +52,34 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     const uint8_t prev_laps = k.laps_done;
 
     // 1) 漂移/Boost 状态机（用进入该步时的 speed）
-    if (k.drift_state == DRIFT_NORMAL) {
+    if (spinning) {
+        // 打转中：打断漂移/Boost，跳过漂移进入/松手喷射判定（漂移键无效果）
+        k.drift_state = DRIFT_NORMAL;
+        k.drift_t = 0.f;
+        k.boost_t = 0.f;
+        k.drift_dir = 0;
+    } else if (slowed) {
+        // 减速中：禁止进入漂移蓄力；异常处于蓄力态强制回 Normal 不喷射；Boost 照常计时
+        if (k.drift_state == DRIFT_NORMAL) {
+            // 停留普通态
+        } else if (k.drift_state == DRIFT_CHARGING) {
+            k.drift_state = DRIFT_NORMAL;
+            k.drift_t = 0.f;
+            k.drift_dir = 0;
+        } else if (k.drift_state == DRIFT_BOOST) {
+            k.drift_dir = 0;
+            k.boost_t -= dt;
+            if (k.boost_t <= 1e-4f) {
+                k.drift_state = DRIFT_NORMAL;
+                k.boost_t = 0.f;
+            }
+        } else {
+            k.drift_state = DRIFT_NORMAL;
+            k.drift_t = 0.f;
+            k.boost_t = 0.f;
+            k.drift_dir = 0;
+        }
+    } else if (k.drift_state == DRIFT_NORMAL) {
         if (drift_key && std::fabs(steer) >= t.DRIFT_MIN_STEER && k.speed >= t.DRIFT_MIN_SPEED) {
             k.drift_state = DRIFT_CHARGING;
             k.drift_t = 0.f;  // 进入当 tick 不计入 drift_t
@@ -90,10 +123,14 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     // 2) 纵向输入分支
     const bool boosting = (k.drift_state == DRIFT_BOOST);
     float vmax = boosting ? (t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR) : t.MAX_SPEED;
-    // 仅普通态转弯降极速上限：按 |steer| 从 MAX_SPEED 线性降到 MAX_SPEED*TURN_SPEED_FACTOR；
-    // 漂移蓄力（DRIFT_CHARGING）与 Boost 不减上限。
+    // 仅普通态转弯降极速上限：按 |steer_eff| 从 MAX_SPEED 线性降到 MAX_SPEED*TURN_SPEED_FACTOR；
+    // 漂移蓄力（DRIFT_CHARGING）与 Boost 不减上限；减速中 steer_eff=0 无转弯降速。
     if (k.drift_state == DRIFT_NORMAL) {
-        vmax *= 1.f - (1.f - t.TURN_SPEED_FACTOR) * std::fabs(steer);
+        vmax *= 1.f - (1.f - t.TURN_SPEED_FACTOR) * std::fabs(steer_eff);
+    }
+    // 减速中：极速上限压到 MAX_SPEED*slow_factor（只压上限，Boost 推力照旧、超速按 OVERSPEED_DECEL 回落）
+    if (slowed) {
+        vmax = std::fmin(vmax, t.MAX_SPEED * k.slow_factor);
     }
     if (brake > 0.f) {
         if (k.speed > 0.f) {
@@ -135,14 +172,18 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     // 车头 yaw 甩向弯内，速度方向 vel_yaw = yaw - slip 滞后，形成夸张街机侧滑姿态。
     float grip = t.GRIP_MIN + (1.f - t.GRIP_MIN) * std::fmin(std::fabs(k.speed) / t.MAX_SPEED, 1.f);
     float yaw_rate;
-    if (k.drift_state == DRIFT_CHARGING) {
+    if (spinning) {
+        yaw_rate = k.spin_rate;  // 打转：按命中时写入的角速度自转（忽略 steer/grip）
+    } else if (slowed) {
+        yaw_rate = 0.f;          // 减速：左右移动失效，车头朝向不变（忽略 steer/grip）
+    } else if (k.drift_state == DRIFT_CHARGING) {
         float mod = 1.f;
         if (steer * (float)k.drift_dir < 0.f) {
             mod = 1.f - (1.f - t.DRIFT_COUNTER_GAIN) * std::fabs(steer);
         }
         yaw_rate = (float)k.drift_dir * t.TURN_RATE * grip * t.DRIFT_TURN_GAIN * mod;
     } else {
-        yaw_rate = steer * t.TURN_RATE * grip;
+        yaw_rate = steer_eff * t.TURN_RATE * grip;
     }
     k.yaw += yaw_rate * dt;
     if (k.drift_state == DRIFT_CHARGING) {
@@ -193,6 +234,15 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
                 k.wall_cd = t.WALL_COOLDOWN;
             }
         }
+    }
+
+    // 5) 打转/减速计时递减（步末）；≤1e-4 归 0，slow_t 归 0 时 slow_factor 回 1.0
+    k.spin_t -= dt;
+    if (k.spin_t <= 1e-4f) k.spin_t = 0.f;
+    k.slow_t -= dt;
+    if (k.slow_t <= 1e-4f) {
+        k.slow_t = 0.f;
+        k.slow_factor = 1.f;
     }
 }
 
@@ -304,6 +354,8 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
         if (inputs[i].buttons & 1u) flags |= 1u;
         if (k.drift_state == DRIFT_BOOST) flags |= 2u;
         if (k.speed < 0.f) flags |= 4u;
+        if (k.spin_t > 0.f) flags |= FLAG_SPIN;
+        if (k.slow_t > 0.f) flags |= FLAG_SLOW;
         k.flags = flags;
         k.y = 0.f;
         if (k.drift_state != DRIFT_CHARGING) k.drift_dir = 0;

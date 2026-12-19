@@ -2,6 +2,7 @@
 #include "simcore/sim.h"
 #include "simcore/track.h"
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <vector>
 
@@ -90,6 +91,11 @@ KartState MakeKart(float x, float z, float yaw, float speed, uint8_t id = 0) {
     k.drift_state = 0;
     k.flags = 0;
     k.seg = TC_TRACK_NO_SEG;
+    k.item = 0;
+    k.spin_t = 0.f;
+    k.spin_rate = 0.f;
+    k.slow_t = 0.f;
+    k.slow_factor = 1.f;
     return k;
 }
 
@@ -615,6 +621,203 @@ TEST(Vehicle, HiddenKartSkipsCollisionAndKeepsFlag) {
     KartState n[2] = {MakeKart(0.f, 0.f, 0.f, 0.f, 0), MakeKart(0.f, 1.f, 0.f, 0.f, 1)};
     ASSERT_EQ(sim_step(n, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
     EXPECT_NEAR(std::hypot(n[1].x - n[0].x, n[1].z - n[0].z), 2.4f, 1e-3f);
+}
+
+TEST(ItemPhysics, KartStateLayout72B) {
+    EXPECT_EQ(72, (int)sizeof(KartState));
+    EXPECT_EQ(55, (int)offsetof(KartState, item));
+    EXPECT_EQ(56, (int)offsetof(KartState, spin_t));
+    EXPECT_EQ(60, (int)offsetof(KartState, spin_rate));
+    EXPECT_EQ(64, (int)offsetof(KartState, slow_t));
+    EXPECT_EQ(68, (int)offsetof(KartState, slow_factor));
+}
+
+TEST(ItemPhysics, SpinningYawRateDriftKeyInvalidAndInterrupts) {
+    auto track = MakeSquareTrack(500.f);
+    const float spin_rate = 4.f * 3.14159265f;
+    const float dt = 1.f / 30.f;
+    // 打转中 yaw 每 tick 增量 = spin_rate*dt（忽略 steer/grip）；漂移键无效；flags bit4/bit5
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 20.f));
+        s.k.spin_t = 0.5f;
+        s.k.spin_rate = spin_rate;
+        s.k.slow_t = 0.5f;
+        s.k.slow_factor = 0.4f;
+        s.in.throttle = 1.f;
+        s.in.steer = 1.f;
+        s.in.buttons = 1;
+        s.Step();
+        EXPECT_NEAR(s.k.yaw, spin_rate * dt, 1e-4f);
+        EXPECT_EQ((int)s.k.drift_state, 0);
+        EXPECT_NE(s.k.flags & 0x10, 0);
+        EXPECT_NE(s.k.flags & 0x20, 0);
+        float yaw1 = s.k.yaw;
+        s.Step();
+        EXPECT_NEAR(s.k.yaw - yaw1, spin_rate * dt, 1e-4f);
+        EXPECT_EQ((int)s.k.drift_state, 0);
+    }
+    // 漂移蓄力被打断：即使按住漂移键+转向也不进入蓄力
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+        s.k.drift_state = 1;
+        s.k.drift_t = 0.6f;
+        s.k.drift_dir = 1;
+        s.k.spin_t = 0.5f;
+        s.k.spin_rate = spin_rate;
+        s.in.throttle = 1.f;
+        s.in.steer = 1.f;
+        s.in.buttons = 1;
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 0);
+        EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);
+        EXPECT_EQ((int)s.k.drift_dir, 0);
+    }
+    // Boost 被打断：清 boost_t / 无 Boost flag
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 20.f));
+        s.k.drift_state = 2;
+        s.k.boost_t = 1.f;
+        s.k.spin_t = 0.5f;
+        s.k.spin_rate = spin_rate;
+        s.in.throttle = 1.f;
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 0);
+        EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);
+        EXPECT_EQ(s.k.flags & 2, 0);
+        EXPECT_NE(s.k.flags & 0x10, 0);
+    }
+}
+
+TEST(ItemPhysics, SlowCapsMaxSpeedAndDisablesSteering) {
+    auto track = MakeSquareTrack(500.f);
+    // 减速期间：极速上限 = MAX_SPEED*slow_factor；任意 steer 不改变 yaw；不能进入漂移蓄力
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+        s.k.slow_t = 2.f;
+        s.k.slow_factor = 0.4f;
+        s.in.throttle = 1.f;
+        s.in.steer = 1.f;
+        s.in.buttons = 1;
+        for (int i = 0; i < 50; ++i) {
+            s.Step();
+            EXPECT_LE(s.k.speed, 30.0001f);  // 只压上限，超速按 OVERSPEED_DECEL 回落
+            EXPECT_FLOAT_EQ(s.k.yaw, 0.f);
+            EXPECT_EQ((int)s.k.drift_state, 0);
+            EXPECT_NE(s.k.flags & 0x20, 0);
+        }
+        EXPECT_NEAR(s.k.speed, 12.f, 0.01f);
+        // 反向打方向同样无效
+        s.in.steer = -1.f;
+        s.Step();
+        EXPECT_FLOAT_EQ(s.k.yaw, 0.f);
+    }
+    // 减速但倍率较高（0.9）时也不叠加普通态转弯降速：vmax = 27 而非 22
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+        s.k.slow_t = 1.f;
+        s.k.slow_factor = 0.9f;
+        s.in.throttle = 1.f;
+        s.in.steer = 1.f;
+        s.Step(15);
+        EXPECT_NEAR(s.k.speed, 27.f, 0.01f);
+        EXPECT_FLOAT_EQ(s.k.yaw, 0.f);
+    }
+    // 异常处于 DRIFT_CHARGING：强制回 Normal 且不喷射（即便已蓄满）
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 20.f));
+        s.k.slow_t = 0.5f;
+        s.k.slow_factor = 0.4f;
+        s.k.drift_state = 1;
+        s.k.drift_t = 1.2f;
+        s.k.drift_dir = 1;
+        s.in.throttle = 1.f;
+        s.in.steer = 1.f;
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_state, 0);
+        EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);
+        EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);
+        EXPECT_EQ((int)s.k.drift_dir, 0);
+        EXPECT_EQ(s.k.flags & 2, 0);
+    }
+    // DRIFT_BOOST 照常但受 slow 上限约束（与 Boost 极速 39 取较小 → 12）；到期后恢复加速
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 12.f));
+        s.k.slow_t = 1.f;
+        s.k.slow_factor = 0.4f;
+        s.k.drift_state = 2;
+        s.k.boost_t = 1.5f;
+        s.in.throttle = 1.f;
+        for (int i = 0; i < 30; ++i) {
+            s.Step();
+            EXPECT_LE(s.k.speed, 12.0001f);
+            EXPECT_NE(s.k.flags & 2, 0);
+        }
+        EXPECT_FLOAT_EQ(s.k.slow_t, 0.f);
+        EXPECT_FLOAT_EQ(s.k.slow_factor, 1.f);
+        EXPECT_EQ(s.k.flags & 0x20, 0);
+        EXPECT_NE(s.k.flags & 2, 0);
+        s.Step(10);
+        EXPECT_GT(s.k.speed, 20.f);
+    }
+}
+
+TEST(ItemPhysics, SpinAndSlowTimersExpireAndResetFlags) {
+    auto track = MakeSquareTrack(500.f);
+    const float dt = 1.f / 30.f;
+    const float spin_rate = 4.f * 3.14159265f;
+    // spin_t / slow_t 到期归 0，slow_factor 回 1.0，flags bit4/bit5 清除，到期后不再自转
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 12.f));
+        s.k.spin_t = 0.1f;
+        s.k.spin_rate = spin_rate;
+        s.k.slow_t = 0.1f;
+        s.k.slow_factor = 0.4f;
+        s.in.throttle = 1.f;
+        s.Step();
+        EXPECT_NE(s.k.flags & 0x10, 0);
+        EXPECT_NE(s.k.flags & 0x20, 0);
+        EXPECT_NEAR(s.k.spin_t, 0.1f - dt, 1e-5f);
+        EXPECT_NEAR(s.k.slow_t, 0.1f - dt, 1e-5f);
+        EXPECT_FLOAT_EQ(s.k.slow_factor, 0.4f);
+        s.Step();
+        EXPECT_NE(s.k.flags & 0x10, 0);
+        s.Step();  // 第 3 tick 到期
+        EXPECT_FLOAT_EQ(s.k.spin_t, 0.f);
+        EXPECT_FLOAT_EQ(s.k.slow_t, 0.f);
+        EXPECT_FLOAT_EQ(s.k.slow_factor, 1.f);
+        EXPECT_EQ(s.k.flags & 0x10, 0);
+        EXPECT_EQ(s.k.flags & 0x20, 0);
+        EXPECT_NEAR(s.k.yaw, spin_rate * dt * 3.f, 1e-3f);
+        float yaw_done = s.k.yaw;
+        s.Step(2);
+        EXPECT_FLOAT_EQ(s.k.yaw, yaw_done);
+    }
+    // 到期后转向恢复：slow_t 仅覆盖前 2 tick，第 3 tick 起 steer 生效
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 10.f));
+        s.k.slow_t = 0.05f;
+        s.k.slow_factor = 0.4f;
+        s.in.steer = 1.f;
+        s.Step(2);
+        EXPECT_FLOAT_EQ(s.k.yaw, 0.f);
+        EXPECT_FLOAT_EQ(s.k.slow_t, 0.f);
+        EXPECT_FLOAT_EQ(s.k.slow_factor, 1.f);
+        EXPECT_EQ(s.k.flags & 0x20, 0);
+        s.Step();
+        EXPECT_GT(s.k.yaw, 0.01f);
+    }
+    // flags 保留 bit3（完赛隐藏）与 bit0（漂移键），并输出 bit4/bit5
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 10.f));
+        s.k.flags = 8;
+        s.k.spin_t = 0.5f;
+        s.k.spin_rate = spin_rate;
+        s.k.slow_t = 0.5f;
+        s.k.slow_factor = 0.9f;
+        s.in.buttons = 1;
+        s.Step();
+        EXPECT_EQ((int)s.k.flags, (8 | 1 | 0x10 | 0x20));
+    }
 }
 
 TEST(Vehicle, FixedDtConsistent) {
