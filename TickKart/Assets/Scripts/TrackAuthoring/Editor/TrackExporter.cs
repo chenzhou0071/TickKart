@@ -23,10 +23,21 @@ namespace TickKart.TrackAuthoring
 
         private const string TrackId = "track01";
         private const string TrackName = "TickKart Drift Loop";
+        private const int TrackVersion = 2;
         private const double RoadWidth = 14.0;
         private const int CheckpointCount = 8;
         private const double DenseStep = 0.05;
         private const double SampleStep = 0.5;
+
+        // S3 道具箱点位（4 组 × 4 横向并排，id 按组序 → 横向序）
+        private const int ItemBoxGroups = 4;
+        private const int ItemBoxesPerGroup = 4;
+        private const int ItemBoxCount = ItemBoxGroups * ItemBoxesPerGroup;
+        private static readonly double[] ItemBoxGroupS = { 188.0, 670.0, 990.0, 1310.0 };
+        private static readonly double[] ItemBoxLat = { -5.25, -1.75, 1.75, 5.25 };
+        private const double ItemBoxEdgeMargin = 1.0;     // 箱中心到路沿最小余量：横向距 <= road_width/2 - 1.0
+        private const double ItemBoxMinSpacing = 1.5;     // 两箱中心最小间距
+        private const double ItemBoxMinSpawnDist = 3.0;   // 箱到发车格中心最小距离（严格大于）
 
         // 线形约束（导出时自动校验）
         private const double MinTurnRadius = 11.0;    // 最急弯半径下限（满舵 22m/s 最小转弯半径约 10.1m）
@@ -104,10 +115,12 @@ namespace TickKart.TrackAuthoring
             {
                 string path = Path.GetFullPath(Path.Combine(Application.dataPath, "../../shared/tracks/track01.json"));
                 var pts = BuildPoints(out double length, out double closureError, out double minRadius, out double minGap);
+                var spawns = BuildSpawns(pts, length);
+                var boxes = BuildItemBoxes(pts, length, spawns);
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
-                File.WriteAllText(path, BuildJson(pts, length), new UTF8Encoding(false));
+                File.WriteAllText(path, BuildJson(pts, length, spawns, boxes), new UTF8Encoding(false));
                 Debug.Log($"TRACK_EXPORT_OK points={pts.Count} length={length:F3} closure_error={closureError:F5} " +
-                          $"min_radius={minRadius:F1} min_gap={minGap:F2} self_intersections=0 path={path}");
+                          $"min_radius={minRadius:F1} min_gap={minGap:F2} self_intersections=0 item_boxes={boxes.Count} path={path}");
             }
             catch (Exception e)
             {
@@ -305,11 +318,108 @@ namespace TickKart.TrackAuthoring
 
         private static string F(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
 
-        private static string BuildJson(List<Point> pts, double length)
+        private sealed class Spawn { public double x, z, yaw, s; }
+        private sealed class ItemBox { public int id; public double x, z, s; }
+
+        /// <summary>4 个发车格单排均匀分布，横向间距 = road_width/4，居中对称。</summary>
+        private static List<Spawn> BuildSpawns(List<Point> pts, double length)
+        {
+            double quarter = RoadWidth / 4.0;
+            double[] spawnLat = { -quarter * 1.5, -quarter * 0.5, quarter * 0.5, quarter * 1.5 };
+            var spawns = new List<Spawn>(4);
+            for (int i = 0; i < 4; ++i)
+            {
+                Point c = SamplePolyline(pts, length, 3.0, out double tx, out double tz);
+                spawns.Add(new Spawn
+                {
+                    x = c.x + tz * spawnLat[i],
+                    z = c.z - tx * spawnLat[i],
+                    yaw = Math.Atan2(tx, tz),
+                    s = 3.0,
+                });
+            }
+            return spawns;
+        }
+
+        /// <summary>S3 道具箱：4 组中心弧长 × 4 横向偏移，右法线 (tz, -tx) 为正；生成后立即按 spec 2.3 自检。</summary>
+        private static List<ItemBox> BuildItemBoxes(List<Point> pts, double length, List<Spawn> spawns)
+        {
+            var boxes = new List<ItemBox>(ItemBoxCount);
+            for (int g = 0; g < ItemBoxGroups; ++g)
+            {
+                for (int l = 0; l < ItemBoxesPerGroup; ++l)
+                {
+                    double lat = ItemBoxLat[l];
+                    Point c = SamplePolyline(pts, length, ItemBoxGroupS[g], out double tx, out double tz);
+                    boxes.Add(new ItemBox
+                    {
+                        id = g * ItemBoxesPerGroup + l + 1,
+                        x = c.x + tz * lat,
+                        z = c.z - tx * lat,
+                        s = ItemBoxGroupS[g],
+                    });
+                }
+            }
+            ValidateItemBoxes(boxes, pts, spawns, length);
+            return boxes;
+        }
+
+        private static double PolylineDist(List<Point> pts, double px, double pz)
+        {
+            int n = pts.Count;
+            double best = double.MaxValue;
+            for (int i = 0; i < n; ++i)
+            {
+                Point a = pts[i], b = pts[(i + 1) % n];
+                double dx = b.x - a.x, dz = b.z - a.z;
+                double l2 = dx * dx + dz * dz;
+                double t = l2 > 1e-12 ? ((px - a.x) * dx + (pz - a.z) * dz) / l2 : 0.0;
+                if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+                double cx = a.x + dx * t, cz = a.z + dz * t;
+                double d = Math.Sqrt((px - cx) * (px - cx) + (pz - cz) * (pz - cz));
+                if (d < best) best = d;
+            }
+            return best;
+        }
+
+        /// <summary>道具箱自检（spec 2.3）：id 连续、s 范围、横向距 <= road_width/2 - 1.0、箱距 >= 1.5、距发车格 > 3.0。</summary>
+        private static void ValidateItemBoxes(List<ItemBox> boxes, List<Point> pts, List<Spawn> spawns, double length)
+        {
+            if (boxes.Count < 1 || boxes.Count > ItemBoxCount)
+                throw new Exception($"item_boxes count out of range: {boxes.Count}");
+            double latLimit = RoadWidth * 0.5 - ItemBoxEdgeMargin;
+            for (int i = 0; i < boxes.Count; ++i)
+            {
+                ItemBox b = boxes[i];
+                if (b.id != i + 1)
+                    throw new Exception($"item_box {i} id {b.id} is not contiguous");
+                if (!(b.s >= 0.0 && b.s < length))
+                    throw new Exception($"item_box {b.id} s={b.s:F3} out of range");
+                double dLat = PolylineDist(pts, b.x, b.z);
+                if (!(dLat <= latLimit))
+                    throw new Exception($"item_box {b.id} lateral distance {dLat:F3}m > {latLimit:F3}m");
+                for (int k = 0; k < spawns.Count; ++k)
+                {
+                    double dx = b.x - spawns[k].x, dz = b.z - spawns[k].z;
+                    double ds = Math.Sqrt(dx * dx + dz * dz);
+                    if (!(ds > ItemBoxMinSpawnDist))
+                        throw new Exception($"item_box {b.id} too close to spawn {k}: {ds:F3}m");
+                }
+                for (int j = 0; j < i; ++j)
+                {
+                    double dx = b.x - boxes[j].x, dz = b.z - boxes[j].z;
+                    double d = Math.Sqrt(dx * dx + dz * dz);
+                    if (d < ItemBoxMinSpacing)
+                        throw new Exception($"item_boxes {boxes[j].id},{b.id} too close: {d:F3}m");
+                }
+            }
+        }
+
+        private static string BuildJson(List<Point> pts, double length, List<Spawn> spawns, List<ItemBox> boxes)
         {
             var sb = new StringBuilder(300000);
             sb.Append("{\n");
-            sb.Append($"  \"version\": 1,\n  \"id\": \"{TrackId}\",\n  \"name\": \"{TrackName}\",\n");
+            sb.Append($"  \"version\": {TrackVersion},\n  \"id\": \"{TrackId}\",\n  \"name\": \"{TrackName}\",\n");
             sb.Append($"  \"length\": {F(length)},\n  \"road_width\": {F(RoadWidth)},\n  \"checkpoint_count\": {CheckpointCount},\n");
             sb.Append("  \"points\": [\n");
             for (int i = 0; i < pts.Count; ++i)
@@ -324,20 +434,18 @@ namespace TickKart.TrackAuthoring
                 sb.Append(k < CheckpointCount ? ",\n" : "\n");
             }
             sb.Append("  ],\n  \"spawns\": [\n");
-            // 4 个发车格单排均匀分布，横向间距 = road_width/4，居中对称
-            double[] spawnS = { 3.0, 3.0, 3.0, 3.0 };
-            double quarter = RoadWidth / 4.0;
-            double[] spawnLat = { -quarter * 1.5, -quarter * 0.5, quarter * 0.5, quarter * 1.5 };
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < spawns.Count; ++i)
             {
-                Point c = SamplePolyline(pts, length, spawnS[i], out double tx, out double tz);
-                double x = c.x + tz * spawnLat[i];
-                double z = c.z - tx * spawnLat[i];
-                double yaw = Math.Atan2(tx, tz);
-                sb.Append($"    {{\"x\": {F(x)}, \"z\": {F(z)}, \"yaw\": {F(yaw)}, \"s\": {F(spawnS[i])}}}");
-                sb.Append(i < 3 ? ",\n" : "\n");
+                sb.Append($"    {{\"x\": {F(spawns[i].x)}, \"z\": {F(spawns[i].z)}, \"yaw\": {F(spawns[i].yaw)}, \"s\": {F(spawns[i].s)}}}");
+                sb.Append(i + 1 < spawns.Count ? ",\n" : "\n");
             }
-            sb.Append("  ],\n  \"item_boxes\": [],\n  \"visual\": {}\n}\n");
+            sb.Append("  ],\n  \"item_boxes\": [\n");
+            for (int i = 0; i < boxes.Count; ++i)
+            {
+                sb.Append($"    {{\"id\": {boxes[i].id}, \"x\": {F(boxes[i].x)}, \"z\": {F(boxes[i].z)}, \"s\": {F(boxes[i].s)}}}");
+                sb.Append(i + 1 < boxes.Count ? ",\n" : "\n");
+            }
+            sb.Append("  ],\n  \"visual\": {}\n}\n");
             return sb.ToString();
         }
     }

@@ -48,10 +48,13 @@ namespace TickKart.EditModeTests
             return t;
         }
 
-        private static string TinyJson()
+        private const string DefaultItemBoxesJson =
+            "[{\"id\":1,\"x\":0,\"z\":10,\"s\":10},{\"id\":2,\"x\":0,\"z\":12,\"s\":12}]";
+
+        private static string TinyJson(string itemBoxes = DefaultItemBoxesJson, bool includeItemBoxes = true)
         {
             var sb = new StringBuilder();
-            sb.Append("{\"version\":1,\"id\":\"tiny\",\"name\":\"Tiny\",\"length\":16,\"road_width\":8,\"checkpoint_count\":8,\"points\":[");
+            sb.Append("{\"version\":2,\"id\":\"tiny\",\"name\":\"Tiny\",\"length\":16,\"road_width\":8,\"checkpoint_count\":8,\"points\":[");
             for (int i = 0; i < 16; i++)
             {
                 if (i > 0) sb.Append(',');
@@ -69,7 +72,10 @@ namespace TickKart.EditModeTests
                 if (i > 0) sb.Append(',');
                 sb.Append("{\"x\":0,\"z\":").Append(3 + i).Append(",\"yaw\":0,\"s\":").Append(3 + i).Append('}');
             }
-            sb.Append("],\"item_boxes\":[],\"visual\":{}}");
+            if (includeItemBoxes)
+                sb.Append("],\"item_boxes\":").Append(itemBoxes).Append(",\"visual\":{}}");
+            else
+                sb.Append("],\"visual\":{}}");
             return sb.ToString();
         }
 
@@ -105,14 +111,74 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(16, t.Points.Count);
             Assert.AreEqual(8, t.Checkpoints.Count);
             Assert.AreEqual(4, t.Spawns.Count);
+            Assert.AreEqual(2, t.ItemBoxes.Count);
+            Assert.AreEqual(1, t.ItemBoxes[0].Id);
+            Assert.AreEqual(0f, t.ItemBoxes[0].X, 1e-4f);
+            Assert.AreEqual(10f, t.ItemBoxes[0].Z, 1e-4f);
+            Assert.AreEqual(10f, t.ItemBoxes[0].S, 1e-4f);
+            Assert.AreEqual(2, t.ItemBoxes[1].Id);
+            Assert.AreEqual(12f, t.ItemBoxes[1].S, 1e-4f);
             Assert.AreEqual(15f, t.Points[15].Z, 1e-4f);
             Assert.AreEqual(2f, t.Checkpoints[0].S, 1e-4f);
             Assert.AreEqual(6f, t.Spawns[3].Z, 1e-4f);
 
+            Assert.Throws<System.FormatException>(() => TrackData.Parse("{\"version\":1}"));
             Assert.Throws<System.FormatException>(() => TrackData.Parse("{\"version\":2}"));
-            Assert.Throws<System.FormatException>(() => TrackData.Parse("{\"version\":1,\"length\":0,\"road_width\":10}"));
-            Assert.Throws<System.FormatException>(() => TrackData.Parse("{\"version\":1,\"length\":10,\"road_width\":10,\"points\":[{\"x\":0,\"z\":0,\"s\":0}]}"));
+            Assert.Throws<System.FormatException>(() => TrackData.Parse("{\"version\":2,\"length\":0,\"road_width\":10}"));
+            Assert.Throws<System.FormatException>(() => TrackData.Parse("{\"version\":2,\"length\":10,\"road_width\":10,\"points\":[{\"x\":0,\"z\":0,\"s\":0}]}"));
             Assert.Throws<System.FormatException>(() => TrackData.Parse("not json"));
+            // schema v1 文档即便其余字段合法也必须拒绝
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson().Replace("\"version\":2", "\"version\":1")));
+        }
+
+        [Test]
+        public void TrackData_Parse_ValidatesItemBoxes()
+        {
+            // 缺失 item_boxes
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(includeItemBoxes: false)));
+            // 项数不在 [1,16]
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson("[]")));
+            var many = new StringBuilder("[");
+            for (int i = 1; i <= 17; i++)
+            {
+                if (i > 1) many.Append(',');
+                many.Append("{\"id\":").Append(i).Append(",\"x\":0,\"z\":10,\"s\":10}");
+            }
+            many.Append(']');
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(many.ToString())));
+            // id 断号 / 重复 / 非整数
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":0,\"z\":10,\"s\":10},{\"id\":3,\"x\":0,\"z\":12,\"s\":12}]")));
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":0,\"z\":10,\"s\":10},{\"id\":1,\"x\":0,\"z\":12,\"s\":12}]")));
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1.5,\"x\":0,\"z\":10,\"s\":10}]")));
+            // x/z/s 缺失或非数
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"z\":10,\"s\":10}]")));
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":\"bad\",\"z\":10,\"s\":10}]")));
+            // s 越界（须 0 <= s < length=16）
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":0,\"z\":10,\"s\":-1}]")));
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":0,\"z\":10,\"s\":16}]")));
+            // 横向距中心线 > road_width/2 - 1.0（8/2 - 1 = 3.0）
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":3.5,\"z\":10,\"s\":10}]")));
+            // 两箱距 < 1.5m
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":0,\"z\":10,\"s\":10},{\"id\":2,\"x\":0,\"z\":11,\"s\":11}]")));
+            // 距 spawn 中心 <= 3.0m（spawn 在 (0, 5)）
+            Assert.Throws<System.FormatException>(() => TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":0,\"z\":5,\"s\":5}]")));
+            // 合法边界样例
+            TrackData ok = TrackData.Parse(TinyJson(
+                "[{\"id\":1,\"x\":2.5,\"z\":9.5,\"s\":9.5},{\"id\":2,\"x\":0,\"z\":11,\"s\":11}]"));
+            Assert.AreEqual(2, ok.ItemBoxes.Count);
+            Assert.AreEqual(2.5f, ok.ItemBoxes[0].X, 1e-4f);
+            Assert.AreEqual(9.5f, ok.ItemBoxes[0].Z, 1e-4f);
+            Assert.AreEqual(9.5f, ok.ItemBoxes[0].S, 1e-4f);
         }
 
         [Test]
@@ -128,6 +194,16 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(4, t.Spawns.Count);
             Assert.Greater(t.Points.Count, 500);
             Assert.Greater(t.Length, 500f);
+            // S3 schema v2：16 个道具箱，id 1..16 按组序 -> 横向序，4 组中心 s = 188/670/990/1310
+            Assert.AreEqual(16, t.ItemBoxes.Count);
+            float[] groupS = { 188f, 188f, 188f, 188f, 670f, 670f, 670f, 670f, 990f, 990f, 990f, 990f, 1310f, 1310f, 1310f, 1310f };
+            for (int i = 0; i < 16; i++)
+            {
+                Assert.AreEqual(i + 1, t.ItemBoxes[i].Id, "item box id at " + i);
+                Assert.AreEqual(groupS[i], t.ItemBoxes[i].S, 1e-2f, "item box s at " + i);
+                Assert.GreaterOrEqual(t.ItemBoxes[i].S, 0f);
+                Assert.Less(t.ItemBoxes[i].S, t.Length);
+            }
             // 弧长单调递增且首点在原点附近（闭合环道）
             for (int i = 1; i < t.Points.Count; i++)
             {

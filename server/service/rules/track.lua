@@ -23,9 +23,74 @@ local function find_text(id)
 	return nil
 end
 
+local function finite(v)
+	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function seg_dist(px, pz, ax, az, bx, bz)
+	local dx, dz = bx - ax, bz - az
+	local l2 = dx * dx + dz * dz
+	local t = l2 > 1e-12 and ((px - ax) * dx + (pz - az) * dz) / l2 or 0
+	if t < 0 then t = 0 elseif t > 1 then t = 1 end
+	local cx, cz = ax + dx * t, az + dz * t
+	return math.sqrt((px - cx) ^ 2 + (pz - cz) ^ 2)
+end
+
+local function polyline_dist(px, pz, points)
+	local n = #points
+	local best = math.huge
+	for i = 1, n do
+		local a, b = points[i], points[i % n + 1]
+		local d = seg_dist(px, pz, a.x, a.z, b.x, b.z)
+		if d < best then best = d end
+	end
+	return best
+end
+
+-- spec 2.3：item_boxes 数组 1..16 项，id 连续 1..N，x/z/s 有限且 0<=s<length，
+-- 到中心线最近距 <= road_width/2 - 1.0，两箱距 >= 1.5，距任一 spawn > 3.0。
+local function validate_item_boxes(doc, length, road_width, points, spawns)
+	local boxes = doc.item_boxes
+	assert(type(boxes) == "table", "item_boxes missing")
+	local n = #boxes
+	assert(n >= 1 and n <= 16, "item_boxes count must be in [1,16]")
+	local seen = {}
+	for i = 1, n do
+		local b = boxes[i]
+		assert(type(b) == "table", "bad item_box")
+		local id = b.id
+		assert(type(id) == "number" and id == math.floor(id), "item_box id must be integer")
+		assert(id >= 1 and id <= n, "item_box id out of range")
+		assert(not seen[id], "duplicate item_box id")
+		seen[id] = true
+		assert(finite(b.x) and finite(b.z) and finite(b.s), "item_box x/z/s must be finite")
+		assert(b.s >= 0 and b.s < length, "item_box s out of range")
+	end
+	local limit = road_width / 2 - 1.0
+	local eps = 1e-6
+	for i = 1, n do
+		local b = boxes[i]
+		local d = polyline_dist(b.x, b.z, points)
+		assert(d <= limit + eps, string.format("item_box %d lateral dist %.3f > %.3f", i, d, limit))
+		for k = 1, 4 do
+			local sp = spawns[k]
+			local dx, dz = b.x - sp.x, b.z - sp.z
+			local ds = math.sqrt(dx * dx + dz * dz)
+			assert(ds > 3.0 + eps, string.format("item_box %d too close to spawn %d: %.3f", i, k, ds))
+		end
+		for j = 1, i - 1 do
+			local o = boxes[j]
+			local dx, dz = b.x - o.x, b.z - o.z
+			local d2 = math.sqrt(dx * dx + dz * dz)
+			assert(d2 >= 1.5 - eps, string.format("item_boxes %d,%d too close: %.3f", j, i, d2))
+		end
+	end
+	return boxes
+end
+
 local function validate(doc, id)
 	assert(type(doc) == "table", "track json must be an object")
-	assert(doc.version == 1, "track version must be 1")
+	assert(doc.version == 2, "track version must be 2")
 	assert(doc.id == id, "track id mismatch")
 	assert(type(doc.name) == "string", "track name missing")
 	assert(doc.checkpoint_count == 8, "checkpoint_count must be 8")
@@ -67,7 +132,8 @@ local function validate(doc, id)
 		local sp = spawns[i]
 		assert(tonumber(sp.x) and tonumber(sp.z) and tonumber(sp.yaw) and tonumber(sp.s) and sp.s > 0, "bad spawn")
 	end
-	return length, road_width, points, cps, spawns
+	local boxes = validate_item_boxes(doc, length, road_width, points, spawns)
+	return length, road_width, points, cps, spawns, boxes
 end
 
 function M.load(id)
@@ -75,7 +141,7 @@ function M.load(id)
 	local text, path = find_text(id)
 	assert(text, "track file not found: " .. id)
 	local doc = json.decode(text)
-	local length, road_width, points, cps, spawns = validate(doc, id)
+	local length, road_width, points, cps, spawns, boxes = validate(doc, id)
 	local parts = { string.pack("<I4I2I2I4I4ff", 0x31544B54, 1, 0, #points, 8, length, road_width) }
 	for i = 1, #points do
 		local p = points[i]
@@ -84,8 +150,10 @@ function M.load(id)
 	return {
 		id = id, name = doc.name, path = path, blob = table.concat(parts),
 		length = length, road_width = road_width, checkpoint_count = 8,
-		checkpoints = cps, spawns = spawns, points = points,
+		checkpoints = cps, spawns = spawns, points = points, item_boxes = boxes,
 	}
 end
+
+M.validate = validate
 
 return M
