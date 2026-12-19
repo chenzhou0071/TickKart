@@ -15,6 +15,7 @@ return {
 	RESULTS_DURATION_S = 5,
 	FINISH_COAST_S = 5, -- 全员完赛后滑行展示期（秒）：继续广播快照让最后完赛者自然滑行并看成绩弹窗，结束后再停留 RESULTS_DURATION_S
 	TUNING_PATH = "service/rules/tuning.lua", -- 数值表路径（相对 server/ 运行目录）
+	ITEMS_PATH = "service/rules/items.lua", -- 道具数值/权重表路径（相对 server/ 运行目录）
 	ANIMALS = { "fika", "mimi", "mochi", "pudding" }, -- 可选角色动物白名单（全房间可见的 animal）
 	DEFAULT_ANIMAL = "fika", -- 缺省/非法时的默认动物
 }
