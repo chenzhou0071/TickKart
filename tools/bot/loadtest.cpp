@@ -372,9 +372,13 @@ void run_bot(const Args& a, int room, int bot, BotResult& r, SharedStats& sh) {
             if (h != TC_HEADER_SIZE || ch != TC_CH_UNRELIABLE || sth != th || rn <= h || rbuf[h] != TC_MSG_SNAPSHOT)
                 continue;
             SnapshotKart ks[64];
+            SnapshotMissile ms[TC_ITEM_MAX_MISSILES];
+            SnapshotBanana bn[TC_ITEM_MAX_BANANAS];
             uint32_t tick = 0;
-            int n = 0;
-            if (tc_decode_snapshot(rbuf + h + 1, rn - h - 1, &tick, ks, &n) <= 0) continue;
+            uint16_t box_mask = 0;
+            int n = 64, nm = TC_ITEM_MAX_MISSILES, nb = TC_ITEM_MAX_BANANAS;
+            if (tc_decode_snapshot(rbuf + h + 1, rn - h - 1, &tick, ks, &n, &box_mask, ms, &nm, bn, &nb) <= 0)
+                continue;
             saw_snap = true;
             last_snap_seq = sseq;
             ++r.rx_pkts;

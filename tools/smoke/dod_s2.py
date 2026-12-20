@@ -5,10 +5,12 @@
   python3 tools/smoke/dod_s2.py spectate   # 掉线暂离、重连观战（输入忽略）、赛末踢出、Results 面板与重新进房
   python3 tools/smoke/dod_s2.py all        # 全部（约 3–5 分钟）
 
-协议 v2：
+协议 v3：
   TCP 9001：u32 BE 长度 + UTF-8 JSON
-  UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT）
-             SNAPSHOT：u32 tick + u8 n + n×30B KartState（<BfffffI5B>）
+  UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT）；ch1 为 KCP 事件（本脚本不消费）
+             SNAPSHOT：u32 tick + u8 n + n×31B SnapshotKart（<BfffffI6B>）
+                       + u16 box_mask + u8 n_missiles + n×14B SnapshotMissile（<BBfff>）
+                       + u8 n_bananas + n×10B SnapshotBanana（<BBff>）
 """
 import json
 import math
@@ -24,13 +26,18 @@ UDP_HOST = os.environ.get("UDP_HOST") or TCP_HOST
 UDP_PORT = int(os.environ.get("UDP_PORT", "9002"))
 TRACK_PATH = os.environ.get("TRACK_PATH", "shared/tracks/track01.json")
 
-MAGIC, VER = 0x544B, 2
+MAGIC, VER = 0x544B, 3
 TOTAL_LAPS = 2  # 与服务端 config.lua TOTAL_LAPS 一致
 HDR_STRUCT = struct.Struct("<HBBIII")
 HDR_SIZE = HDR_STRUCT.size  # 16
-# Python struct：5B = 5×u8；共 30B：id + 5×f32 + u32 + 5×u8（末字节 drift_charge 0..255）
-SNAP_KART = struct.Struct("<BfffffI5B")
-assert SNAP_KART.size == 30
+# Python struct：共 31B：id + 5×f32(x,y,z,yaw,speed) + u32(last_input_tick) + 6×u8
+# （laps_done, rank, drift_state, flags, drift_charge, item）
+SNAP_KART = struct.Struct("<BfffffI6B")
+assert SNAP_KART.size == 31
+SNAP_MISSILE = struct.Struct("<BBfff")  # 14B：id, owner, x, z, yaw
+assert SNAP_MISSILE.size == 14
+SNAP_BANANA = struct.Struct("<BBff")  # 10B：id, owner, x, z
+assert SNAP_BANANA.size == 10
 
 
 class Client:
@@ -122,7 +129,7 @@ class Client:
 
 
 class UdpEnd:
-    """UDP 实时面客户端 v2：HELLO / INPUT(1 帧) / 解析 30B SNAPSHOT 车体。"""
+    """UDP 实时面客户端 v3：HELLO / INPUT(1 帧) / 解析 31B SNAPSHOT 车体与尾部箱子/导弹/香蕉。"""
 
     def __init__(self, token):
         self.th = token & 0xFFFFFFFF
@@ -132,7 +139,14 @@ class UdpEnd:
         self.seq = 0
         self.tick = 0
         self.rx = 0
+        self.bad = 0
         self.last = None
+
+    def _bad_snap(self, what):
+        """v3 快照长度不足：丢弃该帧并限频告警（stderr，不污染验收输出）。"""
+        self.bad += 1
+        if self.bad <= 3 or self.bad % 100 == 0:
+            print(f"dod_s2: bad snapshot ({what}) count={self.bad}", file=sys.stderr)
 
     def hello(self):
         pkt = HDR_STRUCT.pack(MAGIC, VER, 0, 0, 0, self.th) + b"\x00"
@@ -165,19 +179,43 @@ class UdpEnd:
                 continue
             tick, n = struct.unpack_from("<IB", data, HDR_SIZE + 1)
             off = HDR_SIZE + 1 + 5
-            if off + n * SNAP_KART.size > len(data):
+            if off + n * SNAP_KART.size + 3 > len(data):
+                self._bad_snap("karts")
                 continue
             karts = []
             for _ in range(n):
                 (kid, x, y, z, yaw, speed, lit,
-                 laps_done, rank, drift_state, flags, drift_charge) = SNAP_KART.unpack_from(data, off)
+                 laps_done, rank, drift_state, flags, drift_charge, item) = SNAP_KART.unpack_from(data, off)
                 off += SNAP_KART.size
                 karts.append({
                     "id": kid, "x": x, "y": y, "z": z, "yaw": yaw, "speed": speed,
                     "lit": lit, "laps_done": laps_done, "rank": rank,
                     "drift_state": drift_state, "flags": flags, "drift_charge": drift_charge,
+                    "item": item,
                 })
-            snap = {"tick": tick, "seq": seq, "ack": ack, "karts": karts, "t": time.time()}
+            box_mask, n_missiles = struct.unpack_from("<HB", data, off)
+            off += 3
+            if off + n_missiles * SNAP_MISSILE.size + 1 > len(data):
+                self._bad_snap("missiles")
+                continue
+            missiles = []
+            for _ in range(n_missiles):
+                mid, owner, mx, mz, myaw = SNAP_MISSILE.unpack_from(data, off)
+                off += SNAP_MISSILE.size
+                missiles.append({"id": mid, "owner": owner, "x": mx, "z": mz, "yaw": myaw})
+            n_bananas = data[off]
+            off += 1
+            if off + n_bananas * SNAP_BANANA.size > len(data):
+                self._bad_snap("bananas")
+                continue
+            bananas = []
+            for _ in range(n_bananas):
+                bid, owner, bx, bz = SNAP_BANANA.unpack_from(data, off)
+                off += SNAP_BANANA.size
+                bananas.append({"id": bid, "owner": owner, "x": bx, "z": bz})
+            snap = {"tick": tick, "seq": seq, "ack": ack, "karts": karts,
+                    "box_mask": box_mask, "missiles": missiles, "bananas": bananas,
+                    "t": time.time()}
             self.last = snap
             self.rx += 1
             got.append(snap)

@@ -1,7 +1,9 @@
-// S2 C++ bot（Windows/POSIX 通用）。
+// S2/S3 C++ bot（Windows/POSIX 通用）。
 // 常规模式（默认）：TCP login → join_room → ready → 等 race_start（带 slot/timeout_s）→
-//       UDP HELLO → 30Hz INPUT（恒定油门/转向，或 --autopilot track 赛道纯追踪）→ 收 v2 SNAPSHOT →
+//       UDP HELLO → 30Hz INPUT（恒定油门/转向，或 --autopilot track 赛道纯追踪 + 自动用道具）→
+//       收 v3 SNAPSHOT（31B 车体 + box_mask/missiles/bananas）→ ch=1 KCP 收 12B 道具事件并校验 seq 连续性 →
 //       每秒打印己方车位姿/圈数/名次 → 收到 race_end 打印名次并退出（未收到则到 --seconds 打印 BOT_DONE）。
+//       结束前打印 KCP_EVT_OK/KCP_EVT_FAIL（FAIL 即使收到 race_end 也退出 3）。
 //       --loss/--delay 在普通模式同样生效（出/入 UDP 包丢包与固定延迟，HELLO 不模拟）。
 // KCP 测试模式（--kcp-test N）：TCP login → UDP HELLO → ch=1 KCP 发 N 条 PING
 //       期待服务端回反转字节的 PONG，校验按序不重不漏后退出（不进房）。
@@ -507,17 +509,54 @@ int main(int argc, char** argv) {
     bool have_pos = false;
     int self_laps = 0, self_rank = 0;
     RaceEvents ev;
+    int auto_item_ticks = 0;       // autopilot 持有道具累计的输入帧数
+    bool auto_item_pulse = false;  // 下一帧 INPUT 发单帧 Z 脉冲（buttons bit1）
+
+    // 事件通道（Task 11）：HELLO 后建 KCP 会话，服务端经 ch=1 可靠下发 12B 事件
+    int kcp_evt_count = 0, kcp_evt_gaps = 0, kcp_evt_dups = 0, kcp_evt_bad = 0;
+    uint16_t kcp_evt_last_seq = 0;
+    KcpClient kcp(th, [&](const std::string& msg) {
+        if ((int)msg.size() != TC_EVENT_SIZE) {
+            ++kcp_evt_bad;
+            return;
+        }
+        TcEvent e;
+        if (tc_decode_event((const uint8_t*)msg.data(), (int)msg.size(), &e) != TC_EVENT_SIZE || e.pad != 0) {
+            ++kcp_evt_bad;
+            return;
+        }
+        if (kcp_evt_count == 0) {
+            if (e.seq != 1) ++kcp_evt_gaps;  // 首条事件 seq 必须从 1 开始
+        } else if (e.seq == kcp_evt_last_seq) {
+            ++kcp_evt_dups;
+            return;
+        } else if (e.seq != (uint16_t)(kcp_evt_last_seq % 65535 + 1)) {
+            ++kcp_evt_gaps;
+        }
+        ++kcp_evt_count;
+        kcp_evt_last_seq = e.seq;
+    });
+    kcp.set_nodelay(1, 10, 2, 1);
+    kcp.set_wndsize(256, 256);
 
     auto handle_packet = [&](const uint8_t* data, int len) {
         uint8_t ch = 0;
         uint32_t sseq = 0, sack = 0, sth = 0;
         int h = tc_decode_header(data, len, &ch, &sseq, &sack, &sth);
-        if (h != TC_HEADER_SIZE || ch != TC_CH_UNRELIABLE || sth != th || len <= h || data[h] != TC_MSG_SNAPSHOT)
+        if (h != TC_HEADER_SIZE || sth != th || len <= h) return;
+        if (ch == TC_CH_KCP) {  // ch=1：16B 头后直接是 KCP 包本体，完整消息进 on_msg，ACK 由 update 发出
+            kcp.input((const char*)data + h, len - h);
             return;
+        }
+        if (ch != TC_CH_UNRELIABLE || data[h] != TC_MSG_SNAPSHOT) return;
         SnapshotKart ks[64];
+        SnapshotMissile ms[TC_ITEM_MAX_MISSILES];
+        SnapshotBanana bn[TC_ITEM_MAX_BANANAS];
         uint32_t tick = 0;
-        int n = 0;
-        if (tc_decode_snapshot(data + h + 1, len - h - 1, &tick, ks, &n) <= 0) return;
+        uint16_t box_mask = 0;
+        int n = 64, nm = TC_ITEM_MAX_MISSILES, nb = TC_ITEM_MAX_BANANAS;
+        if (tc_decode_snapshot(data + h + 1, len - h - 1, &tick, ks, &n, &box_mask, ms, &nm, bn, &nb) <= 0)
+            return;
         snap_tick = tick;
         ack = sseq;  // 回执最新快照的包序号
         nk = n;
@@ -571,6 +610,7 @@ int main(int argc, char** argv) {
         // 30Hz 上行 INPUT：count=1
         if (now >= next_send) {
             double steer_d = a.steer, thr_d = a.throttle, brk_d = 0.0;
+            uint8_t btn_u8 = 0;
             if (auto_track) {
                 const SnapshotKart* self = nullptr;
                 for (int i = 0; i < nk; ++i) {
@@ -586,11 +626,23 @@ int main(int argc, char** argv) {
                     thr_d = 0.0;
                     brk_d = 0.0;
                 }
+                // 自动用道具：持有且非打转（flags bit4=0x10）累计 15 个输入帧后，下一帧发单帧 Z 脉冲（bit1）
+                if (self && self->item != 0 && (self->flags & 0x10) == 0) {
+                    if (auto_item_pulse) {
+                        btn_u8 |= 2;
+                        auto_item_pulse = false;
+                        auto_item_ticks = 0;
+                    } else if (++auto_item_ticks >= 15) {
+                        auto_item_pulse = true;
+                    }
+                } else {
+                    auto_item_ticks = 0;
+                    auto_item_pulse = false;
+                }
             }
             uint8_t thr_u8 = (uint8_t)(std::clamp(thr_d, 0.0, 1.0) * 255.0 + 0.5);
             uint8_t brk_u8 = (uint8_t)(std::clamp(brk_d, 0.0, 1.0) * 255.0 + 0.5);
             int8_t steer_i8 = (int8_t)std::lround(std::clamp(steer_d, -1.0, 1.0) * 127.0);
-            uint8_t btn_u8 = 0;
             ++seq;
             uint32_t tk = seq;
             int hn2 = tc_encode_header(pkt, (int)sizeof(pkt), TC_CH_UNRELIABLE, seq, ack, th);
@@ -637,6 +689,29 @@ int main(int argc, char** argv) {
             rx_q.pop_front();
         }
 
+        // KCP 事件通道：每轮用单调时钟毫秒驱动 update，产出的 KCP 包加 16B ch1 头后走同一弱网模拟
+        uint32_t now_ms = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
+        kcp.update(now_ms);
+        for (const std::string& payload : kcp.take_out()) {
+            if (TC_HEADER_SIZE + (int)payload.size() > 512) {
+                std::fprintf(stderr, "BOT_KCP_DROP_OVERSIZE len=%d\n", (int)payload.size());
+                continue;
+            }
+            uint8_t kpkt[512];
+            int khn = tc_encode_header(kpkt, (int)sizeof(kpkt), TC_CH_KCP, ++seq, ack, th);
+            if (khn != TC_HEADER_SIZE) continue;
+            std::memcpy(kpkt + khn, payload.data(), payload.size());
+            int ktotal = khn + (int)payload.size();
+            if (dropped()) {
+                ++drop_tx;
+            } else if (a.delay_ms > 0) {
+                tx_q.push_back({now + std::chrono::milliseconds(a.delay_ms),
+                                std::string((const char*)kpkt, (size_t)ktotal)});
+            } else {
+                udp.send_to(kpkt, ktotal, a.udp_host.c_str(), (uint16_t)udp_port);
+            }
+        }
+
         // 控制面心跳与比赛事件
         if (!tcp_dead && !tcp_poll(tcp, &pings_rx, &ev, player_id)) tcp_dead = true;
         // 自己完赛：按 --finish-action 发送完赛选择（spectate=观战，none=不选）
@@ -681,12 +756,20 @@ int main(int argc, char** argv) {
     const SnapshotKart& k = karts[idx];
     bool got_end = ev.race_end && ev.my_rank > 0;
     bool old_ok = snap_rx > 0 && moved > 1.0 && !tcp_dead;
+    bool kcp_evt_ok = (kcp_evt_gaps == 0 && kcp_evt_dups == 0 && kcp_evt_bad == 0);
+    if (kcp_evt_ok) {
+        std::printf("KCP_EVT_OK count=%d last_seq=%u\n", kcp_evt_count, (unsigned)kcp_evt_last_seq);
+    } else {
+        std::printf("KCP_EVT_FAIL count=%d last_seq=%u gaps=%d dups=%d bad=%d\n",
+                    kcp_evt_count, (unsigned)kcp_evt_last_seq, kcp_evt_gaps, kcp_evt_dups, kcp_evt_bad);
+    }
     std::printf("BOT_DONE slot=%d id=%u x=%.3f z=%.3f laps=%d rank=%d tick=%u snaps=%d karts=%d moved=%.2f maxSpeed=%.2f mono=%s drop_tx=%llu drop_rx=%llu pings=%lld tcp=%s race_end=%s\n",
                 slot, k.id, k.x, k.z, self_laps, self_rank, snap_tick, snap_rx, nk, moved, max_speed,
                 (mono && snap_rx > 0) ? "ok" : "NO", drop_tx, drop_rx, pings_rx,
                 tcp_dead ? "closed" : "ok", ev.race_end ? (got_end ? "ok" : "NO_RESULT") : "NO");
     std::fflush(stdout);
     net_shutdown();
+    if (!kcp_evt_ok) return 3;  // KCP_EVT_FAIL 视为失败（即使收到 race_end）
     if (ev.race_end) return got_end ? 0 : 3;
     if (auto_track) return 3;  // autopilot 到点仍未收 race_end 视为失败
     return old_ok ? 0 : 3;
