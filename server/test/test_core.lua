@@ -145,7 +145,7 @@ skynet.start(function()
     assert(ractive == 1 and rt == 0, "box respawned")
     assert(#picks_re == 1 and string.unpack("<B", picks_re, 1) == 0, "no pick when far")
 
-    -- ---------- items_fire_missile：前向生成 / 锁前方车 / 满槽失败 ----------
+    -- ---------- items_fire_missile：车头生成并朝锁定目标 / 满槽失败 ----------
     -- 车 0 在原点朝 +z（s=0）；车 1 在 (5,0) 进度领先（s=0.3）
     local kblob2 = pack_state({ id = 0, x = 0, z = 0, yaw = 0, s = 0 })
         .. pack_state({ id = 1, x = 5, z = 0, yaw = 0, s = 0.3 })
@@ -157,8 +157,11 @@ skynet.start(function()
     local mid, mowner, mactive, mpad, mx, mz, myaw, mtarget =
         string.unpack("<BBBBfffbxxx", nm, 1)
     assert(mid == 1 and mowner == 0 and mactive == 1 and mpad == 0, "missile header")
-    assert(math.abs(mx) < 1e-5 and math.abs(myaw) < 1e-5, "missile x/yaw")
-    assert(math.abs(mz - items.MISSILE_LAUNCH_FORWARD_M) < 1e-4, "missile launch forward")
+    assert(math.abs(mx) < 1e-5 and math.abs(mz - items.MISSILE_LAUNCH_FORWARD_M) < 1e-4,
+        "missile launch forward")
+    -- 发射即在车头朝锁定目标 kart1 (5,0)：yaw = atan2(5 - 0, 0 - 1.5)
+    local exp_yaw = math.atan(5, -items.MISSILE_LAUNCH_FORWARD_M)
+    assert(math.abs(myaw - exp_yaw) < 1e-4, "missile yaw aims at target")
     assert(mtarget == 1, "missile target = front other kart")
     -- 8 槽全满：ok=false，missiles_blob 原样返回
     local full_slot = string.pack("<BBBBfffbxxx", 7, 0, 1, 0, 1, 2, 0, -1)

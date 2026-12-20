@@ -200,7 +200,7 @@ docs/
 **行为约束（spec §3.3/3.4/3.5）：**
 - 所有函数先校验指针/范围/配置/`dt>0`，非法返回负值且不修改输入；`boxes_step`/`advance` 返回 0 成功；`fire_missile` 成功 1 / 无空槽 0；`drop_banana` 返回 1。
 - `boxes_step`：先扣 `respawn_t` 到 0 置 `active=1` → 再按 box 下标升序对 active 箱找 `active_mask` 内空槽（`item==0`）且本 tick 未拾取过的最近车（平局小下标），半径 `≤ PICKUP_RADIUS`；命中 `active=0, respawn_t=BOX_RESPAWN_S`；一车每调用最多拾一箱。
-- `fire_missile`：首个 inactive 槽；位置 = owner 前向 `MISSILE_LAUNCH_FORWARD_M`；目标 = `active_mask` 内排除 owner 后进度 `(laps_done+s)` 最大的活跃车（= 当前第一名；自己第 1 名时锁第 2 名；平局小下标），无候选 `target=-1`。
+- `fire_missile`：首个 inactive 槽；位置 = owner 前向 `MISSILE_LAUNCH_FORWARD_M`（车头）；目标 = `active_mask` 内排除 owner 后进度 `(laps_done+s)` 最大的活跃车（= 当前第一名；自己第 1 名时锁第 2 名；平局小下标），无候选 `target=-1`；有目标时 `yaw = atan2(target.x - m.x, target.z - m.z)`（发射即在车头朝锁定目标，目标在身后时直接越过自车射向目标），无候选时保持 `owner.yaw` 直线飞行。
 - `drop_banana`：同 owner 满额先淘汰该车主 `age` 最大者，否则空槽，否则淘汰全局 `age` 最大者；位置 = owner 后向 `BANANA_DROP_BACK_M`；写入 `id, owner, active=1, x, z, age=0`（无免疫字段）。
 - `advance`：先导弹（按槽序：`target` 越界或不在 `active_mask` 时按 `fire_missile` 同规则重锁当前最前其他活跃车，无候选转 `-1` 直线；转向限速 `±MISSILE_TURN_RATE*dt` 后积分；锁定目标且距 `≤ MISSILE_HIT_RADIUS` 命中并 `apply_hit`；**无射程/超时失效**，仅命中才 `active=0`，结构体不存 `traveled`）再香蕉（按槽序：`age+=dt`；**`kart_idx == owner` 永久跳过**（永久不伤自己）；其他活跃车车序升序首个 `≤ BANANA_HIT_RADIUS` 命中并失效，单枚只中一辆）。
 - `apply_hit`：`speed *= slow_factor`；清 `drift_state/drift_t/boost_t/drift_dir/drift_charge/slip`；`spin_t=max`、`spin_rate=新`；`slow_factor=min(旧有效, 新)`、`slow_t=max`。默认数值：导弹 `spin=1.0 s / slow=1.5 s / slow_factor=0.4`（`spin_rate=4π`）；香蕉 `spin=1.4 s / slow=1.5 s / slow_factor=0.3`（`spin_rate=2π·2/1.4`）。
@@ -477,7 +477,7 @@ docs/
   - 事件 `pad==0`、`seq` 从 1 起 `prev%65535+1` 连续、4 客户端最终事件数量与 `(type,seq,tick,slot,a,b,c)` 序列完全一致；分类型计数 `item_get>0`、`item_use>0`、`hit>0` 且字段合法（get: a∈1..16,b∈1..3,c=0；use: a∈1..3,c=0，b==0（a==1）或 b∈1..255（a∈{2,3}）；hit: a∈{2,3}, b!=slot, c>=1）；
   - 与 `SERVER_LOG` 新增窗口内 `ROOM_EVENT item_get/item_use/hit` 行数/分类型计数一致。
 - 热重载场景（第一局比赛进行中，`try/finally` 必恢复原文件并校验恢复后字节与备份一致）：
-  1. 备份 `ITEMS_LUA_PATH` 原字节；把 `BOX_RESPAWN_S = 3.0` 改为 `1.0` 写回；轮询 `SERVER_LOG`（超时 2.5s，目标 spec ≤2s）等新的 `ITEMS_RELOAD version=<n> missile_speed=40 box_respawn_s=1` 与 `ROOM_ITEMS_UPDATE key ... box_respawn_s=1`，期间快照持续不断线；
+  1. 备份 `ITEMS_LUA_PATH` 原字节；把 `BOX_RESPAWN_S = 3.0` 改为 `1.0` 写回；轮询 `SERVER_LOG`（超时 2.5s，目标 spec ≤2s）等新的 `ITEMS_RELOAD version=<n> missile_speed=55 box_respawn_s=1` 与 `ROOM_ITEMS_UPDATE key ... box_respawn_s=1`，期间快照持续不断线；
   2. 恢复原文件，等 `ITEMS_RELOAD ... box_respawn_s=3` 与 `ROOM_ITEMS_UPDATE ... box_respawn_s=3`；
   3. 写入非法内容（如 `PICKUP_RADIUS = -1` 或语法错误）→ 等 `ITEMS_RELOAD_FAIL err=`，确认旧值仍生效（快照继续、事件仍可产生）；恢复原文件 → 等新的 `ITEMS_RELOAD ... box_respawn_s=3` 成功；
   4. finally 中无论成败都恢复原字节并校验一致（否则打印 `DOD_S3_RESTORE_FAIL` 非 0 退出）。
@@ -568,7 +568,8 @@ docs/
 **Interfaces:**
 - Consumes: Task 1 `TrackData.ItemBoxes`（`List<TrackItemBox>{Id,X,Z,S}`，16 项）；Task 4 `Protocol.SnapshotMissile(Id,Owner,X,Z,Yaw)`、`Protocol.SnapshotBanana(Id,Owner,X,Z)`；现有 `Art/Props/BlueFlash/{ItemBox,Missile,BananaPeel,BoostItem}.fbx` 与 `Resources/PlaceholderLit.mat`；现有 `KartView` `_flameL/_flameR`；现有 `PlaceholderRacer.CreatePart`。
 - Produces（spec §7.2/§7.3/§7.4）：
-  - `ItemVisual`（`MonoBehaviour`）：`Init(TrackData track)` 按 `track.ItemBoxes` 建 16 箱实例（`Resources.Load<GameObject>("Props/ItemBox")`，缺失用程序化占位，位置 `(x, y抬高, z)`）；`ApplySnapshot(ushort boxMask, SnapshotMissile[] missiles, SnapshotBanana[] bananas, float timeSec)`：箱 active[k]=(mask&(1<<k))!=0 显隐并按本地时间自转/上下浮动；导弹按 id 复用最多 8 池（位置 `(x, 0, z)`、yaw 朝向，模型 +Z 前向修正）；香蕉按 id 复用最多 8 池（`(x, 0, z)`）；未出现实体隐藏；`Clear()` 隐藏全部并清池；`TickIdle(float timeSec)` 用缓存 boxMask 推进箱动画。
+  - `ItemVisual`（`MonoBehaviour`）：`Init(TrackData track)` 按 `track.ItemBoxes` 建 16 箱实例（`Resources.Load<GameObject>("Props/ItemBox")`，缺失用程序化占位，位置 `(x, y抬高, z)`）；`ApplySnapshot(ushort boxMask, SnapshotMissile[] missiles, SnapshotBanana[] bananas, Protocol.KartState[] karts, float timeSec)`：箱 active[k]=(mask&(1<<k))!=0 显隐并按本地时间自转/上下浮动；导弹按 id 复用最多 8 池（位置 `(x, Alt, z)`、yaw 朝向，模型 +Z 前向修正；缓存非 owner 车的 XZ 供俯冲判定；纯客户端视觉，协议不含 y/target）；香蕉按 id 复用最多 8 池（`(x, 0, z)`）；未出现实体隐藏；`Clear()` 隐藏全部并清池与高度状态；`Tick(float timeSec, float dt)` 每帧推进箱动画与导弹梯形高度。
+  - 导弹高度梯形曲线（纯客户端视觉常量，服务端/协议保持 2D）：`MissileCruiseAltitude = 2.2f`（巡航高度，明显高于车顶 ≈0.65 m）、`MissileLowAltitude = 0.8f`（发射/俯冲低高度，离地悬空不贴地）、`MissileClimbSpeed = 5.0f` m/s、`MissileDiveSpeed = 20.0f` m/s、`MissileDiveDist = 8.0f` m、`MissileDiveReleaseDist = 12.0f` m。新导弹首次出现 `Alt = MissileLowAltitude`、`Diving = false`（车头低处）；每帧取导弹到所有非 owner 车的最小 XZ 距离 `d`：`!Diving && d <= MissileDiveDist` → `Diving = true`；`Diving && d > MissileDiveReleaseDist` → `Diving = false`（迟滞防抖）；目标高度 `Diving ? MissileLowAltitude : MissileCruiseAltitude`，`Alt` 按 `目标高于 Alt ? MissileClimbSpeed : MissileDiveSpeed` 用 `MoveTowards` 线性逼近。效果：发射后上升 → 2.2 m 巡航平顶 → 将要命中俯冲下降 → 被扭开飞过（距离拉开）重新上升 → 再次接近再俯冲。
   - `Resources/Props/*.prefab` 4 个（通过 Unity MCP/编辑器脚本按现有 `Resources/Karts`/`Characters` 桥接方式创建）：由 `Art/Props/BlueFlash/<Name>.fbx` 实例化 + `Resources/PlaceholderLit.mat`，确保 `Resources.Load<GameObject>("Props/<Name>")` 可加载。
   - `KartView`：复用现有 `_flameL/_flameR` 橙色尾焰方块；`UpdateDriftEffects` 的 `boosting` 条件扩为 `LastDriftState == 2 || (LastFlags & 2) != 0`（本机与其他车均显示）。
   - `HudModel` 新增 `byte ItemHeld`、`string ItemToast = ""`、`float ItemToastRemaining`、`bool Spinning`、`bool Slowed`。
@@ -576,7 +577,7 @@ docs/
   - `Hud`（IMGUI 风格沿用现有 Hud）：底部居中约 96×96 道具槽：空槽深灰暗框；持有高亮边框 + 颜色块（加速=橙、导弹=红、香蕉=黄）+ 中文名（`HudMath.ItemDisplayName`）+ `[Z]`；观战显示观战目标持有道具且不显 `[Z]`；`Spinning` 在槽附近显示「失控！」，`Slowed` 显示「减速中」；`ItemToast`（`ItemToastRemaining>0`）在槽上方居中显示约 2s 淡出。
 
 **行为约束（spec §7.2-§7.4）：**
-- 客户端只渲染服务端状态，不做道具本地预测；`ItemVisual` 池化复用不频繁实例化；`Clear()` 后无残留可见物。
+- 客户端只渲染服务端状态，不做道具本地预测；`ItemVisual` 池化复用不频繁实例化；`Clear()` 后无残留可见物；导弹高度动画仅在客户端本地推进，不得影响服务端位置/命中。
 - `LocalInput` Z 已映射 `buttons |= 2`（第 46 行），无需改动。
 - `Hud` 不引用 `NetworkRunner`，只读 `HudModel`；`HudMath` 纯静态方法便于单测。
 
@@ -606,8 +607,8 @@ docs/
   - `Start`：`_udp = new UdpRt { Simulator = _sim }` 后创建 `_kcp = new KcpChannel()`、`_itemVisual = new ItemVisual()`（或按现有场景挂载方式），订阅一次 `_udp.OnKcpPacket += p => _kcp.Input(p)`、`_kcp.OnMessage += HandleKcpMessage`、`_udp.OnSnapshot += HandleSnapshot`；`_itemVisual.Init(track)` 在赛道数据就绪处调用。
   - `OnSession` 的 `_udp.Open(...)` 成功处与 `OnRaceStart` 的补 Open 处：先 `_kcp.Close()`，再 `_kcp.Open(_tokenHash, send => _udp.SendKcp(send, NowSec()))`（`_tokenHash` 与 `UdpRt` 使用的值一致）；`OnRoomKicked`（707 行附近）、`HandleDisconnect`（1623 行附近）、`CloseAll`（1748 行附近）追加 `_kcp?.Close()`；`OnKicked`/断线同时 `_itemVisual?.Clear()`、清实体缓存与 toast。
   - `race_start`/`OnRaceStart`、`race_end`/`OnRaceEnd`、回 Ready、`ClearRaceState`：清空 `_latestBoxMask/_latestMissiles/_latestBananas/_hasSnapshotWorld`、`_itemVisual.Clear()`、`_itemToast=""`、`_itemToastRemaining=0`、`_autoItemTicks=0`。
-- `Update`：`_udp.Poll(now)` 后调 `_kcp.Update(now)`；本帧收到新快照则 `_itemVisual.ApplySnapshot(...)`（在 `HandleSnapshot` 内），无新快照时 `_itemVisual.TickIdle(now)`；`_itemToastRemaining -= Time.deltaTime`（≤0 清空 `_itemToast`）。
-- `HandleSnapshot`（Task 13 已改 v3 签名）：`if (_buf.Push(tick, karts, localNow, _udp.RttSec)) { _sawSnapshot = true; _latestTick = tick; _latestKarts = karts; _latestBoxMask = boxMask; _latestMissiles = missiles; _latestBananas = bananas; _hasSnapshotWorld = true; _itemVisual.ApplySnapshot(boxMask, missiles, bananas, (float)localNow); }`。
+- `Update`：`_udp.Poll(now)` 后调 `_kcp.Update(now)`；本帧收到新快照则 `_itemVisual.ApplySnapshot(...)`（在 `HandleSnapshot` 内），每帧调 `_itemVisual.Tick(now, Time.deltaTime)`（推进箱动画与导弹梯形高度）；`_itemToastRemaining -= Time.deltaTime`（≤0 清空 `_itemToast`）。
+- `HandleSnapshot`（Task 13 已改 v3 签名）：`if (_buf.Push(tick, karts, localNow, _udp.RttSec)) { _sawSnapshot = true; _latestTick = tick; _latestKarts = karts; _latestBoxMask = boxMask; _latestMissiles = missiles; _latestBananas = bananas; _hasSnapshotWorld = true; _itemVisual.ApplySnapshot(boxMask, missiles, bananas, karts, (float)localNow); }`。
 - `SyncModels`：`int viewSlot = _spectating ? _spectateSlot : _slot;` 有有效采样 `k = _sampled[viewSlot]` 时：`hm.ItemHeld = k.Item; hm.Spinning = (k.Flags & 0x10) != 0; hm.Slowed = (k.Flags & 0x20) != 0;`；否则三者清零；`hm.ItemToast = _itemToast; hm.ItemToastRemaining = _itemToastRemaining;`（非 Racing/无采样时清 toast 显示）。
 - autopilot 用道具（`UpdateInput` 的 autopilot 分支）：取 `_latestKarts` 中己方 `own`（`Id == _slot` 或按现有查找方式）：若 `own.Item != 0 && (own.Flags & 0x10) == 0` → `_autoItemTicks++`，若 `>= 15` 则本帧 `_input.SetDrive(steer, throttle, brake, 2)` 并 `_autoItemTicks = 0`（下一帧恢复 0 形成按下边沿），否则 `SetDrive(steer, throttle, brake, 0)`；若 `own.Item == 0 || (own.Flags & 0x10) != 0` → `_autoItemTicks = 0`；手动模式保持 `_input.Poll()`（Z 键已在 `LocalInput` 映射 `buttons |= 2`）。非 autopilot/观战不受影响。
 - `HudModel` 与 `KartView` 仅在服务端快照/事件驱动下更新，不引入本地计时预测。
@@ -615,7 +616,7 @@ docs/
 **Steps:**
 - [ ] Step 1: 按上述约束修改 `NetworkRunner.cs`（字段/生命周期/Update/HandleSnapshot/SyncModels/UpdateInput/事件回调）。
 - [ ] Step 2: 验证通过：Unity 编译零错误；EditMode 全绿。
-- [ ] Step 3: 实机/联调验证 **由用户执行**：4 人整局（2 Unity autopilot + 2 bot 或 4 bot）确认：Unity Console 出现 `[TK] ITEM_EVENT ...` 且 seq 连续；道具箱 16 个按 `box_mask` 显隐/重生；导弹/香蕉沿快照位置显示与消失；HUD 道具槽显示持有道具/颜色/名称/`[Z]`（观战不显 `[Z]`）、`toast` 约 2s、被打转显示「失控！」与减速「减速中」；Boost 车辆尾部橙色尾焰；Z 键（或 autopilot 15 tick 自动）使用道具；Results→Ready→再开一局后道具状态被清空；断线/被踢后 `ItemVisual` 清空无残留。
+- [ ] Step 3: 实机/联调验证 **由用户执行**：4 人整局（2 Unity autopilot + 2 bot 或 4 bot）确认：Unity Console 出现 `[TK] ITEM_EVENT ...` 且 seq 连续；道具箱 16 个按 `box_mask` 显隐/重生；导弹/香蕉沿快照位置显示与消失（导弹悬空高于车顶飞行，高度呈梯形：从车头低处上升至 2.2 m 巡航、将要命中时俯冲下降、被扭开飞过后重新上升再俯冲）；HUD 道具槽显示持有道具/颜色/名称/`[Z]`（观战不显 `[Z]`）、`toast` 约 2s、被打转显示「失控！」与减速「减速中」；Boost 车辆尾部橙色尾焰；Z 键（或 autopilot 15 tick 自动）使用道具；Results→Ready→再开一局后道具状态被清空；断线/被踢后 `ItemVisual` 清空无残留。
 - [ ] Step 4: 汇报并等指令（建议提交信息：`feat: integrate item kcp events, item visuals and hud in network runner`）。
 
 ---
@@ -639,7 +640,7 @@ docs/
   1. 标准 LUA 测试：`test_track`→`TRACK_TEST_OK`；`test_items`→`ITEMS_TEST_OK`；`test_core`→`CORE_TEST_OK`；`test_race`→`RACE_TEST_OK`；`test_hotfix`→`HOTFIX_TEST_OK`；`test_room_items`→`ROOM_ITEMS_TEST_OK`；`test_room`→`ROOM_TEST_OK`。
   2. bot：`tickkart_bot --kcp-test 100 --udp-host <UDP_HOST> --loss 0.3 --delay 100`→`KCP_TEST_OK`；autopilot chaos 整局→`BOT_DONE ... race_end=ok` 且 `KCP_EVT_OK count>0 last_seq=...`、服务端日志见 `ROOM_EVENT item_get/item_use/hit`。
   3. `dod_s2.py all`→`DOD_S2_OK`/`DOD_S2_FULL_OK`/`DOD_S2_SPECTATE_OK`；`dod_s3.py`（带 `SERVER_LOG`）→`DOD_S3_OK ...` 且 `git diff -- server/service/rules/items.lua` 为空。
-  4. 热重载（可人工或经 dod_s3）：改 `BOX_RESPAWN_S` 3.0→1.0 或 `MISSILE_SPEED` 40→20，≤2s 内日志出现 `ITEMS_RELOAD version=... missile_speed=... box_respawn_s=...` 与 `ROOM_ITEMS_UPDATE key ...`；恢复原值再次触发；写坏 `items.lua` 出现 `ITEMS_RELOAD_FAIL err=` 且旧值继续生效。
+  4. 热重载（可人工或经 dod_s3）：改 `BOX_RESPAWN_S` 3.0→1.0 或 `MISSILE_SPEED` 55→20，≤2s 内日志出现 `ITEMS_RELOAD version=... missile_speed=... box_respawn_s=...` 与 `ROOM_ITEMS_UPDATE key ...`；恢复原值再次触发；写坏 `items.lua` 出现 `ITEMS_RELOAD_FAIL err=` 且旧值继续生效。
   5. Unity 4 人整局带道具（2 Unity autopilot + 2 bot 或 4 bot）：道具槽/Z/箱/导弹/香蕉/尾焰/「失控！」/「减速中」/toast/Results→Ready→再开一局无残留。
   6. 公网服务器脱敏验收：≥2 人一轮含道具与 KCP 事件通道，记录观察结果（不写真实 IP/凭据）。
 - 报告与 spec/plan 不加入 `.gitignore`；不自动 commit/push。

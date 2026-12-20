@@ -139,8 +139,14 @@ int tc_items_fire_missile(ItemMissile* missiles, int cap, uint8_t id, uint8_t ow
     m.pad = 0;
     m.x = k.x + std::sin(k.yaw) * cfg->MISSILE_LAUNCH_FORWARD_M;
     m.z = k.z + std::cos(k.yaw) * cfg->MISSILE_LAUNCH_FORWARD_M;
+    const int target = pick_front_other(karts, kart_n, active_mask, (int)owner);
+    m.target = (int8_t)target;
+    // 车头发射后立即朝锁定目标飞行（目标在身后时直接越过自车射向目标）；无候选沿车头朝向直线飞
     m.yaw = k.yaw;
-    m.target = (int8_t)pick_front_other(karts, kart_n, active_mask, (int)owner);
+    if (target >= 0) {
+        const KartState& t = karts[target];
+        m.yaw = std::atan2(t.x - m.x, t.z - m.z);
+    }
     m.pad2[0] = 0;
     m.pad2[1] = 0;
     m.pad2[2] = 0;

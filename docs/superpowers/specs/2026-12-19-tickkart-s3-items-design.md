@@ -22,7 +22,7 @@
 | 拾取/重生 | 服务端每 tick 在 `sim_step` 之后几何判定：箱中心与车中心 XZ 距离 `≤ PICKUP_RADIUS = 2.5 m`；拾取后 `BOX_RESPAWN_S = 3.0 s` 重生（先扣冷却/重生再拾取，第 90 tick 重生；重生当 tick 可再被拾取）；多车争同一箱取距离最近者（平局 slot 小者）；同一 tick 一车最多拾一箱（按 box 下标升序处理）；仅活跃车（`active_mask`）且空槽车可拾取 |
 | 抽取权重 | 按本 tick 最新名次分段：**领跑**（第 1）加速 30 / 导弹 30 / 香蕉 40（领跑加速权重最低，避免一直领先）；**中段**（2..n-1）35 / 35 / 30；**落后**（最后一名）45 / 45 / 10；n=1 按领跑。权重表全部在 `items.lua` 可热重载 |
 | 加速道具 | 复用 S2 漂移 Boost 通道：使用即进入 `Boost` 状态 `BOOST_TIME` 秒（默认 1.5 s、极速 ×1.3、附加推力 15 m/s²，共用 `tuning.lua` 的 Boost 三参数）；瞬间生效，不限制方向；保留已存 `drift_charge`（快照集气条按 S2 规则在 Boost 态显示 0） |
-| 追踪导弹 | **单目标**（只判定锁定的最前一名其他车，非锁定车穿过不受影响；不炸多目标）；初速 **40 m/s**、最大角速度 **2.2 rad/s**、命中半径 **1.8 m**、**无射程限制**（导弹不因飞行距离消失）；发射点 = 车中心 + forward × 1.5 m；锁定目标 = `active_mask` 内除本车外进度 `(laps_done + s)` 最大的活跃车（即当前第一名；自己第 1 名时锁第 2 名；平局 slot 小者）；无候选（除自己外无活跃车）时 `target=-1` 直线飞行且仍消耗道具；目标失效（完赛/离线/不存在）时下一 tick 重新锁定当时第一名（同规则），无候选才转直线；导弹只在本 tick 命中时失效（无射程/超时失效） |
+| 追踪导弹 | **单目标**（只判定锁定的最前一名其他车，非锁定车穿过不受影响；不炸多目标）；初速 **55 m/s**、最大角速度 **2.2 rad/s**、命中半径 **1.8 m**、**无射程限制**（导弹不因飞行距离消失）；发射点 = 车中心 + forward × 1.5 m（车头）；发射即朝锁定目标（`yaw = atan2(target.x - 发射点x, target.z - 发射点z)`，目标在身后时直接从车头越过自车射向目标；无候选时沿车头朝向直线飞行）；锁定目标 = `active_mask` 内除本车外进度 `(laps_done + s)` 最大的活跃车（即当前第一名；自己第 1 名时锁第 2 名；平局 slot 小者）；无候选（除自己外无活跃车）时 `target=-1` 直线飞行且仍消耗道具；目标失效（完赛/离线/不存在）时下一 tick 重新锁定当时第一名（同规则），无候选才转直线；导弹只在本 tick 命中时失效（无射程/超时失效） |
 | 导弹命中效果 | 打转 **1.0 s**（按 `SPIN_TURNS = 2.0` 整圈换算为恒定角速度 `2π×2.0/1.0 = 4π rad/s ≈ 12.57 rad/s`，正向 yaw）+ 减速至 **40%** 持续 **1.5 s**（命中瞬间 `speed ×= 0.4`，期间极速上限 = `MAX_SPEED × 0.4`）；**受影响期间左右转向失效**（打转时按 `spin_rate` 自转；打转结束后的减速期间 `yaw_rate = 0`，期间不可进入漂移）；打断漂移/Boost、清空集气槽与侧滑 |
 | 香蕉 | 放置于本车后方 1.5 m 原地静止；碰撞半径 **1.6 m**；**永久不伤自己**（放置者任何时刻压上均不触发，只有其他活跃车触发）；**单车同时最多 2 个**（超出先移除该车主最旧），**全场最多 8 个**（再移除全局最旧）；每枚香蕉只命中一辆车 |
 | 香蕉命中效果 | 打转 **1.4 s**（按 `SPIN_TURNS = 2.0` 换算为恒定角速度 `2π×2.0/1.4 ≈ 8.98 rad/s`，正向 yaw，同速率规则）+ 减速至 **30%** 持续 **1.5 s**（命中瞬间 `speed ×= 0.3`，期间极速上限 = `MAX_SPEED × 0.3`）；受影响期间左右转向失效（同导弹） |
@@ -32,7 +32,7 @@
 | KCP 服务端 | `udp_rt` HELLO 成功通知 `kcp_rt` 建会话（`ensure`）；`kcp_rt.send` 无会话但 token 已注册时懒建会话再发；无 token 仍打 `KCP_SEND_NO_SESSION`；`agent.kcp_msg` 保留 S1 回环逻辑（兼容 `--kcp-test` 回归） |
 | 客户端 KCP | Unity 侧**复用仓库内 `server/luaclib/kcp/ikcp.c`**：新增 C ABI 包装 `simcore/include/simcore/kcp_wrap.h` + `simcore/src/kcp_wrap.cpp`，仅在 Windows `native_build/CMakeLists.txt` 编入 `simcore.dll`（不进入 `simcore` 静态库，避免服务端 `tickkart_core.so` 与 `lua_kcp.so` 符号重复）；客户端新增 `Net/KcpChannel.cs` 经 P/Invoke 封装 `tc_kcp_*`；conv = token（= tokenHash）；`nodelay(1,10,2,1)`、`wndsize(256,256)`、默认 MTU 480（保证 ch1 上行包 + 16B 头 ≤ 512） |
 | 热重载 | `hotfix` 新增 **items 独立通道**（`service/rules/items.lua` 变化 1 s 内推送；`subscribe_items/unsubscribe_items/reload_items`、`items_update`）；与 tuning 通道互不影响；导弹推进速度用实时配置（热重载即时生效），已施加的 spin/slow 计时/倍率按命中时快照；箱重生计时按配置值扣减 |
-| 客户端渲染 | 道具箱/导弹/香蕉模型从 `Art/Props/BlueFlash/*.fbx` 生成 `Resources/Props/*.prefab` 桥接；缺失模型时回退程序化占位体；Boost 尾焰为车尾橙色占位色块；HUD 底部中央道具槽（IMGUI）+ 提示文本；命中打转由服务端 yaw 自转经插值自然呈现 |
+| 客户端渲染 | 道具箱/导弹/香蕉模型从 `Art/Props/BlueFlash/*.fbx` 生成 `Resources/Props/*.prefab` 桥接；缺失模型时回退程序化占位体；导弹悬空飞行高度呈梯形曲线（发射后从车头低处 0.8 m 上升至 2.2 m 巡航、高于车顶 ≈0.65 m；将要命中时俯冲降至 0.8 m；被扭开飞过后重新上升、再次接近再俯冲；纯客户端视觉常量与动画，不贴地、不与车辆同高，协议不含 y）；Boost 尾焰为车尾橙色占位色块；HUD 底部中央道具槽（IMGUI）+ 提示文本；命中打转由服务端 yaw 自转经插值自然呈现 |
 
 ### 1.2 全局约束（沿用设计文档 + S2）
 
@@ -148,7 +148,7 @@
 |---|---|---|---|
 | 1 | `PICKUP_RADIUS` | 2.5 | 箱拾取半径 m（中心距） |
 | 2 | `BOX_RESPAWN_S` | 3.0 | 箱重生秒数 |
-| 3 | `MISSILE_SPEED` | 40.0 | 导弹飞行速度 m/s |
+| 3 | `MISSILE_SPEED` | 55.0 | 导弹飞行速度 m/s |
 | 4 | `MISSILE_TURN_RATE` | 2.2 | 导弹最大转向角速度 rad/s |
 | 5 | `MISSILE_HIT_RADIUS` | 1.8 | 导弹命中半径 m |
 | 6 | `MISSILE_SPIN_S` | 1.0 | 导弹命中打转秒数 |
@@ -201,7 +201,7 @@ void tc_items_apply_hit(KartState* k, float spin_s, float slow_s, float slow_fac
 行为约束（所有函数先校验指针/范围/配置/`dt>0`，非法返回负值且不修改输入；`boxes_step`/`advance` 返回 0 成功）：
 
 - **`tc_items_boxes_step`**：入口设 `*out_n=0`。第 1 步对所有箱：`active==0` 时 `respawn_t -= dt`，`≤ 0` 则 `active=1, respawn_t=0`。第 2 步按 box 下标升序遍历仍 `active` 的箱：在 `active_mask` 内、`karts[i].item == 0` 且本 tick 未被拾取过的车中找 XZ 距离 `≤ PICKUP_RADIUS` 的最近车（平局小下标）；命中则记入 `out`（`kart=i, box=box_idx`）、`box.active=0`、`box.respawn_t=BOX_RESPAWN_S`；每车每次调用最多拾取一箱；`out_cap` 不足时停止记录（已完成的箱状态修改不回滚）。`karts` 只读。
-- **`tc_items_fire_missile`**：找 `missiles[0..cap-1]` 中第一个 `active==0` 槽；无空槽返回 **0**（调用方不消费道具、不分配实体 id、不改 blob）；成功返回 **1**，写入：`id, owner, active=1, x=owner.kart.x + sin(yaw)*MISSILE_LAUNCH_FORWARD_M, z=owner.kart.z + cos(yaw)*MISSILE_LAUNCH_FORWARD_M, yaw=owner.yaw`；目标：在 `active_mask` 内、排除 owner，取进度 `prog = karts[i].laps_done + karts[i].s` 最大的车（= 当前第一名；自己第 1 名时锁第 2 名，平局小下标），写入 `target`（int8 槽下标）；无候选（除 owner 外无活跃车）则 `target=-1`（直线飞行）。`owner` 越界或 `id==0` 返回负值。
+- **`tc_items_fire_missile`**：找 `missiles[0..cap-1]` 中第一个 `active==0` 槽；无空槽返回 **0**（调用方不消费道具、不分配实体 id、不改 blob）；成功返回 **1**，写入：`id, owner, active=1, x=owner.kart.x + sin(yaw)*MISSILE_LAUNCH_FORWARD_M, z=owner.kart.z + cos(yaw)*MISSILE_LAUNCH_FORWARD_M`（车头前向发射点）；目标：在 `active_mask` 内、排除 owner，取进度 `prog = karts[i].laps_done + karts[i].s` 最大的车（= 当前第一名；自己第 1 名时锁第 2 名，平局小下标），写入 `target`（int8 槽下标）；`yaw`：有目标时直接朝锁定目标 `atan2(karts[target].x - x, karts[target].z - z)`（发射即朝目标飞，目标在身后时从车头越过自车射向身后目标），无候选（除 owner 外无活跃车）则 `target=-1` 且 `yaw=owner.yaw`（直线飞行）。`owner` 越界或 `id==0` 返回负值。
 - **`tc_items_drop_banana`**：总会成功（返回 1）。放置槽位：统计该 `owner` 的活跃香蕉数，若 `≥ (int)BANANA_MAX_PER_OWNER` 则移除其中 `age` 最大者（平局小下标）腾出该槽；否则取第一个 `active==0` 槽；仍无则移除全场活跃中 `age` 最大者（平局小下标）。写入：`id, owner, active=1, x=owner.kart.x - sin(yaw)*BANANA_DROP_BACK_M, z=owner.kart.z - cos(yaw)*BANANA_DROP_BACK_M, age=0`。
 - **`tc_items_advance`**（入口设 `*out_n=0`，`out_cap` 最多 `mcap+bcap` 条）：
   - **导弹**（按数组下标升序，跳过 `active==0`）：若 `target` 越界或不在 `active_mask` 内 → 按与 `fire_missile` 相同规则重新选择目标（`active_mask` 内排除 owner、进度 `(laps_done + s)` 最大、平局小下标），有候选则写入 `target`，无候选置 `target=-1`；若 `target>=0`：`desired = atan2(kt.x - m.x, kt.z - m.z)`，`diff` 归一到 `(-π, π]`，限幅到 `±MISSILE_TURN_RATE·dt` 后 `yaw += clamp`；然后 `x += sin(yaw)·MISSILE_SPEED·dt`、`z += cos(yaw)·MISSILE_SPEED·dt`；若 `target>=0` 且与目标中心距 `≤ MISSILE_HIT_RADIUS` → 命中：`tc_items_apply_hit(&karts[target], MISSILE_SPIN_S, MISSILE_SLOW_S, MISSILE_SLOW_FACTOR, 2π·SPIN_TURNS/MISSILE_SPIN_S)`，记 `out` `{source=2, attacker=owner, target, entity_id=id}`，`active=0`；**导弹无射程/超时失效**（仅命中时 `active=0`，否则持续存在并继续追踪）。
@@ -242,7 +242,7 @@ Lua 配置表 + 纯函数模块：顶层直接返回含 16 个数值字段、`DR
 return {
   version = 1,
   PICKUP_RADIUS = 2.5, BOX_RESPAWN_S = 3.0,
-  MISSILE_SPEED = 40.0, MISSILE_TURN_RATE = 2.2,
+  MISSILE_SPEED = 55.0, MISSILE_TURN_RATE = 2.2,
   MISSILE_HIT_RADIUS = 1.8, MISSILE_SPIN_S = 1.0, MISSILE_SLOW_S = 1.5,
   MISSILE_SLOW_FACTOR = 0.4, MISSILE_LAUNCH_FORWARD_M = 1.5,
   BANANA_MAX_PER_OWNER = 2.0, BANANA_HIT_RADIUS = 1.6,
@@ -460,9 +460,10 @@ int   tc_kcp_wait_snd(void* h);
 - **`SnapshotBuffer.cs`**：`SampledKart` 新增 `byte Item`（离散字段，与 Rank 等一样取较早帧 `a`）。
 - **`Game/ItemVisual.cs`（新增）**：
   - `Init(TrackData track)`：按 `track.ItemBoxes` 为每箱创建实例；模型 `Resources.Load<GameObject>("Props/ItemBox")`，缺失时程序化占位（立方体/球）；位置 `(x, 0, z)`（y 适当抬高）。每箱保存 id 与实例引用。
-  - `ApplySnapshot(ushort boxMask, SnapshotMissile[] missiles, SnapshotBanana[] bananas, float timeSec)`：道具箱 `active[k] = (boxMask & (1<<k)) != 0`，显示/隐藏并做自转 + 上下浮动（纯视觉，客户端本地时间）；导弹按 `id` 复用最多 8 个实例池（位置 `(x,0,z)`，朝向 yaw；模型前向对齐 +Z，若导入模型轴向不同在此修正）；香蕉按 `id` 复用最多 8 个实例池（位置 `(x,0,z)`）；快照未出现的实体隐藏。
-  - `Clear()`：隐藏全部箱子/导弹/香蕉并清池（`race_start` 重置、`race_end`、回 `Ready`、断线清理时调用）。
-  - `TickIdle(float timeSec)`（或合并进 ApplySnapshot）：无新快照时仍推进箱子自转（缓存最新 boxMask）。
+  - `ApplySnapshot(ushort boxMask, SnapshotMissile[] missiles, SnapshotBanana[] bananas, Protocol.KartState[] karts, float timeSec)`：道具箱 `active[k] = (boxMask & (1<<k)) != 0`，显示/隐藏并做自转 + 上下浮动（纯视觉，客户端本地时间）；导弹按 `id` 复用最多 8 个实例池（位置 `(x, Alt, z)`、朝向 `yaw`；模型前向对齐 +Z，若导入模型轴向不同在此修正；缓存最新 `karts` 中非 owner 车的 `(Id, X, Z)` 供俯冲判定）；香蕉按 `id` 复用最多 8 个实例池（位置 `(x,0,z)`）；快照未出现的实体隐藏（导弹命中消失后隐藏并回收实例状态）。
+  - 导弹高度梯形曲线（纯客户端视觉，服务端与协议 v3 仍是 2D 不含 y；协议亦不含 target，以距最近非 owner 车的 XZ 距离近似「将要命中」）：常量 `MissileCruiseAltitude = 2.2f`（巡航高度，明显高于车顶 ≈0.65 m）、`MissileLowAltitude = 0.8f`（发射/俯冲低高度，离地悬空不贴地）、`MissileClimbSpeed = 5.0f` m/s、`MissileDiveSpeed = 20.0f` m/s、`MissileDiveDist = 8.0f` m、`MissileDiveReleaseDist = 12.0f` m。新导弹首次出现时 `Alt = MissileLowAltitude`、`Diving = false`（车头低处）；每帧 `Tick` 取该导弹到所有非 owner 车的最小 XZ 距离 `d`：`!Diving && d <= MissileDiveDist` → `Diving = true`；`Diving && d > MissileDiveReleaseDist` → `Diving = false`（迟滞防抖）；目标高度 `Diving ? MissileLowAltitude : MissileCruiseAltitude`，`Alt` 以 `目标高于 Alt ? MissileClimbSpeed : MissileDiveSpeed` 用 `MoveTowards` 线性逼近。效果：发射后上升 → 2.2 m 巡航平顶 → 将要命中时俯冲下降 → 若目标扭开未命中（导弹飞过、距离再次拉开）重新上升 → 再次接近再俯冲；渲染 transform 用 `(x, Alt, z)`。
+  - `Clear()`：隐藏全部箱子/导弹/香蕉并清池与高度状态（`race_start` 重置、`race_end`、回 `Ready`、断线清理时调用）。
+  - `Tick(float timeSec, float dt)`（每帧由 `NetworkRunner.Update` 调用）：推进箱子自转/浮动（缓存最新 boxMask）与全部活跃导弹的 `Alt` 梯形高度动画（`ApplySnapshot` 仅更新实体位置/显隐与高度判定所需缓存；无新快照时也持续动画）。
 - **`Resources/Props/`（新增 4 个 prefab，由 BlueFlash FBX 桥接）**：`ItemBox.prefab`（`Art/Props/BlueFlash/ItemBox.fbx`）、`Missile.prefab`（`Missile.fbx`）、`BananaPeel.prefab`（`BananaPeel.fbx`）、`BoostItem.prefab`（`BoostItem.fbx`）；通过 Unity MCP/编辑器脚本创建（沿用现有 Karts/Characters prefab 桥接方式与占位材质 `PlaceholderLit.mat`）。`BoostItem` 预留给 S6 正式道具图标/可选 HUD 图标，S3 HUD 不强制使用。
 - **`Game/KartView.cs`**：Boost 尾焰占位色块 —— 在 `Create` 时于车尾挂默认隐藏的橙色小方块/Quad 子物体；`Apply` 时根据 `flags` bit1（或 `driftState == 2`）启用/禁用（本机与其他车均显示）。命中打转/减速由服务端 yaw 自转 + 速度下降经插值呈现，不额外做假动作。
 
@@ -530,7 +531,7 @@ int   tc_kcp_wait_snd(void* h);
 7. **S3-7 客户端**：Unity 实机或 `dod_s3.py` + 实机截图确认：道具槽（中下）空/持有三态显示、Z 键使用、箱/导弹/香蕉占位模型（BlueFlash Props + 回退）、Boost 尾焰、命中打转表现与提示正确。
 8. **S3-8 热重载 + 4 人整局**：
    - 4 人整局（2 Unity autopilot 客户端 + 2 C++ bot，或 4 bot 自动化脚本）跑完 2 圈带道具：`lap` 事件每车 2 次、`finish` 4 次、`race_end` 下发、道具事件出现（至少含 `item_get`/`item_use`/`hit`，记录实际出现的三种道具覆盖情况）；`Results` 5 s 后回 `Ready` 可再开一局。
-   - 比赛中修改 `items.lua`（如 `BOX_RESPAWN_S` 3.0→1.0 或 `MISSILE_SPEED` 40→20）：≤2 s 内日志出现 `ITEMS_RELOAD ...` 与 `ROOM_ITEMS_UPDATE ...`；改 `BOX_RESPAWN_S` 时箱重生周期变化 / 改 `MISSILE_SPEED` 时导弹飞行速度变化可观测；恢复文件后还原且 `ITEMS_RELOAD` 再次输出；房间不掉线；写坏 `items.lua` 时 `ITEMS_RELOAD_FAIL` 且旧值继续生效。
+   - 比赛中修改 `items.lua`（如 `BOX_RESPAWN_S` 3.0→1.0 或 `MISSILE_SPEED` 55→20）：≤2 s 内日志出现 `ITEMS_RELOAD ...` 与 `ROOM_ITEMS_UPDATE ...`；改 `BOX_RESPAWN_S` 时箱重生周期变化 / 改 `MISSILE_SPEED` 时导弹飞行速度变化可观测；恢复文件后还原且 `ITEMS_RELOAD` 再次输出；房间不掉线；写坏 `items.lua` 时 `ITEMS_RELOAD_FAIL` 且旧值继续生效。
    - **公网联机验收**：重新构建部署公网服务器（脱敏记录，不写真实 IP/账号/密钥），用 v3 客户端与 bot 跑通 ≥2 人一轮（含道具使用与事件通道），更新验收报告 `docs/superpowers/reports/2026-12-19-s3-acceptance.md`、README、路线图勾选。
 9. **工具/脚本**：`check_track.py` v2；新增 `tools/smoke/dod_s3.py`（4 客户端带道具整局 + 事件 seq 连续 + 快照断言 + 热重载场景）；`tools/smoke/dod_s2.py`、`tools/bot`（快照 v3、KCP 事件接收与自动用道具、`--kcp-test` 回归）同步适配，保证 S2 回归可跑。
 

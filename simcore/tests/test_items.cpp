@@ -376,7 +376,8 @@ TEST(ItemsMissile, FirePositionSlotAndFull) {
     EXPECT_EQ(0, (int)missiles[0].owner);
     EXPECT_NEAR(11.5f, missiles[0].x, 1e-4f);  // 10 + sin(π/2)*1.5
     EXPECT_NEAR(20.f, missiles[0].z, 1e-4f);
-    EXPECT_FLOAT_EQ(kPi * 0.5f, missiles[0].yaw);
+    // 发射即在车头朝锁定目标 kart1(0,0)
+    EXPECT_NEAR(std::atan2(-11.5f, -20.f), missiles[0].yaw, 1e-5f);
     EXPECT_EQ(1, (int)missiles[0].target);
     EXPECT_EQ(0, (int)missiles[0].pad);
     EXPECT_EQ(0, (int)missiles[0].pad2[0]);
@@ -390,6 +391,7 @@ TEST(ItemsMissile, FirePositionSlotAndFull) {
     EXPECT_EQ(0, (int)missiles[1].target);
     EXPECT_NEAR(0.f, missiles[1].x, 1e-5f);
     EXPECT_NEAR(1.5f, missiles[1].z, 1e-5f);  // yaw=0 → z+1.5
+    EXPECT_NEAR(std::atan2(10.f, 18.5f), missiles[1].yaw, 1e-5f);  // 朝锁定目标 kart0(10,20)
 
     // 满槽返回 0 且不修改
     ItemMissile full[8];
@@ -432,13 +434,39 @@ TEST(ItemsMissile, FireTargetSelectionRules) {
     ASSERT_EQ(1, tc_items_fire_missile(m, 8, 3, 0, karts, 4, 0x7, &cfg));
     EXPECT_EQ(1, (int)m[2].target);
 
-    // 无候选（除自己外无活跃车）→ target=-1
+    // 无候选（除自己外无活跃车）→ target=-1，yaw 保持 owner 朝向直线飞行
     ASSERT_EQ(1, tc_items_fire_missile(m, 8, 4, 0, karts, 4, 0x1, &cfg));
     EXPECT_EQ(-1, (int)m[3].target);
+    EXPECT_FLOAT_EQ(0.f, m[3].yaw);
 
     // owner 自己不在 mask、其余活跃车也不在 mask → -1
     ASSERT_EQ(1, tc_items_fire_missile(m, 8, 5, 2, karts, 4, 0x4, &cfg));
     EXPECT_EQ(-1, (int)m[4].target);
+    EXPECT_FLOAT_EQ(0.f, m[4].yaw);
+}
+
+TEST(ItemsMissile, FireAimsAtTargetBehindFromNose) {
+    ItemConfig cfg = MakeConfig();
+    // owner 第 1 名朝 +z，第 2 名在正后方 (0,-10)：导弹从车头 (0,1.5) 直接朝身后目标
+    KartState karts[2] = {MakeKart(0.f, 0.f, 0.f, 1), MakeKart(0.f, -10.f, 0.f, 2)};
+    karts[0].s = 0.8f;
+    karts[1].s = 0.5f;
+    ItemMissile m[1] = {};
+    ASSERT_EQ(1, tc_items_fire_missile(m, 1, 1, 0, karts, 2, 0x3, &cfg));
+    EXPECT_EQ(1, (int)m[0].target);
+    EXPECT_NEAR(0.f, m[0].x, 1e-5f);
+    EXPECT_NEAR(1.5f, m[0].z, 1e-5f);
+    EXPECT_NEAR(std::atan2(0.f, -11.5f), m[0].yaw, 1e-5f);  // ≈ π 朝 -z
+
+    // 下一 tick 沿该朝向朝目标飞行（往 -z），尚未进入命中距离
+    ItemBanana none[1] = {};
+    ItemHit hits[1] = {};
+    int n = 0;
+    ASSERT_EQ(0, tc_items_advance(m, 1, none, 0, karts, 2, 0x3, &cfg, kDt, hits, 1, &n));
+    EXPECT_EQ(0, n);
+    EXPECT_EQ(1, (int)m[0].active);
+    EXPECT_NEAR(0.f, m[0].x, 1e-5f);
+    EXPECT_NEAR(1.5f - cfg.MISSILE_SPEED * kDt, m[0].z, 1e-4f);
 }
 
 TEST(ItemsMissile, FireInvalidArgs) {

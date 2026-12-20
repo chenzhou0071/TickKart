@@ -45,7 +45,7 @@ skynet.start(function()
 		-- subscribe_items 返回当前 items 表并登记独立订阅
 		local cur_items = skynet.call(hotfix, "lua", "subscribe_items")
 		assert(type(cur_items) == "table", "subscribe_items must return items table")
-		assert(cur_items.MISSILE_SPEED == 40.0 and cur_items.BOX_RESPAWN_S == 3.0, "initial items fields")
+		assert(cur_items.MISSILE_SPEED == 55.0 and cur_items.BOX_RESPAWN_S == 3.0, "initial items fields")
 		assert(type(cur_items.DRAW) == "table" and cur_items.DRAW.lead.boost == 30, "initial items DRAW")
 		skynet.sleep(5)
 		assert(got == 0 and got_items == 0, "no push before change")
@@ -101,8 +101,8 @@ skynet.start(function()
 		assert(got_items == 0, "tuning reload must not push items")
 
 		-- ---------- items 通道 ----------
-		-- 合法修改：MISSILE_SPEED 40 -> 20，reload_items 立即生效并推送
-		local imod, icnt = original_items:gsub("M%.MISSILE_SPEED = 40%.0", "M.MISSILE_SPEED = 20.0")
+		-- 合法修改：MISSILE_SPEED 55 -> 20，reload_items 立即生效并推送
+		local imod, icnt = original_items:gsub("M%.MISSILE_SPEED = 55%.0", "M.MISSILE_SPEED = 20.0")
 		assert(icnt == 1, "items MISSILE_SPEED pattern")
 		write_raw(ITEMS_PATH, imod)
 		local iok, ival = skynet.call(hotfix, "lua", "reload_items")
@@ -113,7 +113,7 @@ skynet.start(function()
 		assert(got == 2, "items reload must not push tuning")
 
 		-- 非法值：负数被拒绝，保留旧值，不推送
-		local ineg, inegc = original_items:gsub("M%.MISSILE_SPEED = 40%.0", "M.MISSILE_SPEED = -5.0")
+		local ineg, inegc = original_items:gsub("M%.MISSILE_SPEED = 55%.0", "M.MISSILE_SPEED = -5.0")
 		assert(inegc == 1, "items neg pattern")
 		write_raw(ITEMS_PATH, ineg)
 		iok, ival = skynet.call(hotfix, "lua", "reload_items")
@@ -137,12 +137,12 @@ skynet.start(function()
 		local cur_items3 = skynet.call(hotfix, "lua", "subscribe_items")
 		assert(cur_items3.MISSILE_SPEED == 20.0, "items old value kept after syntax error")
 
-		-- 恢复原文件并 reload_items：回到 40 并再次推送
+		-- 恢复原文件并 reload_items：回到 55 并再次推送
 		write_raw(ITEMS_PATH, original_items)
 		iok, ival = skynet.call(hotfix, "lua", "reload_items")
-		assert(iok == true and ival.MISSILE_SPEED == 40.0, "items restore reload")
+		assert(iok == true and ival.MISSILE_SPEED == 55.0, "items restore reload")
 		skynet.sleep(5)
-		assert(got_items == 2 and last_items.MISSILE_SPEED == 40.0, "push after items restore")
+		assert(got_items == 2 and last_items.MISSILE_SPEED == 55.0, "push after items restore")
 
 		-- 取消 items 订阅不影响 tuning 订阅（两通道订阅独立）
 		skynet.call(hotfix, "lua", "subscribe")
