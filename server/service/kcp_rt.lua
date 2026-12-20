@@ -4,7 +4,8 @@
 -- 对外接口（skynet lua dispatch）：
 --   register_token(th, player)  -- agent login 时注册 th -> agent 地址（与 udp_rt 同款）
 --   feed(th, bytes)             -- udp_rt 收到 ch=1 包后把 KCP 字节喂进来
---   send(th, bytes)             -- agent 把一条事件消息交给 KCP 可靠发送
+--   ensure(th)                  -- udp_rt 收到 HELLO 后确保会话存在（已存在不重建）
+--   send(th, bytes)             -- 把一条事件消息交给 KCP 可靠发送（无会话且 token 已注册时懒建）
 local skynet = require "skynet"
 require "skynet.manager"
 local kcp = require "lua_kcp"
@@ -71,6 +72,15 @@ skynet.start(function()
 			if s and s.player == player then
 				SESS[th] = nil
 			end
+		elseif cmd == "ensure" then
+			-- HELLO 后建会话；已有会话不重建（幂等），token 未注册不建
+			local th = ...
+			if not SESS[th] and TOKENS[th] then
+				local s = new_session(th)
+				if s then
+					SESS[th] = s
+				end
+			end
 		elseif cmd == "feed" then
 			local th, bytes = ...
 			local s = SESS[th]
@@ -87,6 +97,13 @@ skynet.start(function()
 		elseif cmd == "send" then
 			local th, bytes = ...
 			local s = SESS[th]
+			if not s and TOKENS[th] then
+				-- 懒建：事件早于 HELLO 到达时先建会话（首包可能因无 BIND 被丢，由 KCP 重传补发）
+				s = new_session(th)
+				if s then
+					SESS[th] = s
+				end
+			end
 			if not s then
 				skynet.error("KCP_SEND_NO_SESSION", th)
 				return
