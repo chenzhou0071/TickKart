@@ -1,4 +1,5 @@
 -- S2 规则层：数值校验与打包、发车状态、事件与稳定名次、完赛与结果表。
+-- S3：KartState 72B（道具槽/打转/减速）、31B 快照、12B 道具事件。
 -- 约定：karts / race_slots / inputs / prev_laps / last_lap_ms / finished / finish_time_ms
 -- 均为 1 基数组，下标 i 对应 slot = i - 1、karts[i].id = i - 1；
 -- finished_order 的元素是 karts 的下标 i（1..n），不是 pid 或 slot。
@@ -68,21 +69,23 @@ function M.make_karts(spawns, length, n)
 			drift_t = 0, boost_t = 0, wall_cd = 0,
 			laps_done = 0, next_cp = 1, rank = i, drift_state = 0, flags = 0,
 			seg = 0xFFFF, drift_charge = 0, slip = 0, drift_dir = 0,
+			item = 0, spin_t = 0, spin_rate = 0, slow_t = 0, slow_factor = 1,
 		}
 	end
 	return karts
 end
 
--- n×55B：<BfffffI4ffffBBBBBHHfb
+-- n×72B：<BfffffI4ffffBBBBBHHfbBffff（S2 55B + item/spin_t/spin_rate/slow_t/slow_factor）
 function M.pack_karts(karts, n)
 	local parts = {}
 	for i = 1, n do
 		local k = karts[i]
-		parts[i] = string.pack("<BfffffI4ffffBBBBBHHfb",
+		parts[i] = string.pack("<BfffffI4ffffBBBBBHHfbBffff",
 			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
 			k.last_input_tick or 0, k.s or 0, k.drift_t or 0, k.boost_t or 0, k.wall_cd or 0,
 			k.laps_done or 0, k.next_cp or 1, k.rank or i, k.drift_state or 0, k.flags or 0,
-			k.seg or 0xFFFF, k.drift_charge or 0, k.slip or 0, k.drift_dir or 0)
+			k.seg or 0xFFFF, k.drift_charge or 0, k.slip or 0, k.drift_dir or 0,
+			k.item or 0, k.spin_t or 0, k.spin_rate or 0, k.slow_t or 0, k.slow_factor or 1)
 	end
 	return table.concat(parts)
 end
@@ -91,14 +94,16 @@ function M.unpack_karts(blob, n)
 	local karts = {}
 	for i = 1, n do
 		local id, x, y, z, yaw, speed, lit, s, drift_t, boost_t, wall_cd,
-			laps_done, next_cp, rank, drift_state, flags, seg, drift_charge, slip, drift_dir =
-			string.unpack("<BfffffI4ffffBBBBBHHfb", blob, (i - 1) * 55 + 1)
+			laps_done, next_cp, rank, drift_state, flags, seg, drift_charge, slip, drift_dir,
+			item, spin_t, spin_rate, slow_t, slow_factor =
+			string.unpack("<BfffffI4ffffBBBBBHHfbBffff", blob, (i - 1) * 72 + 1)
 		karts[i] = {
 			id = id, x = x, y = y, z = z, yaw = yaw, speed = speed,
 			last_input_tick = lit, s = s, drift_t = drift_t, boost_t = boost_t, wall_cd = wall_cd,
 			laps_done = laps_done, next_cp = next_cp, rank = rank,
 			drift_state = drift_state, flags = flags, seg = seg, drift_charge = drift_charge,
 			slip = slip, drift_dir = drift_dir,
+			item = item, spin_t = spin_t, spin_rate = spin_rate, slow_t = slow_t, slow_factor = slow_factor,
 		}
 	end
 	return karts
@@ -128,18 +133,32 @@ local function charge_byte(k, charge_time)
 	return math.floor(r * 255 + 0.5)
 end
 
--- n×30B：<BfffffI4BBBBB（不含外层 u32 tick + u8 n）；charge_time 缺省 1.2 与默认 tuning 一致
+-- n×31B：<BfffffI4BBBBBB（不含外层 u32 tick + u8 n）；charge_time 缺省 1.2 与默认 tuning 一致
+-- flags 写入前重算 bit4/bit5：spin_t>0 → 0x10，slow_t>0 → 0x20（命中当 tick 快照即时带位）
 function M.pack_snapshot_karts(karts, n, charge_time)
 	charge_time = charge_time or 1.2
 	local parts = {}
 	for i = 1, n do
 		local k = karts[i]
-		parts[i] = string.pack("<BfffffI4BBBBB",
+		local fl = (k.flags or 0) & ~0x30
+		if (k.spin_t or 0) > 0 then fl = fl | 0x10 end
+		if (k.slow_t or 0) > 0 then fl = fl | 0x20 end
+		parts[i] = string.pack("<BfffffI4BBBBBB",
 			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
-			k.last_input_tick or 0, k.laps_done or 0, k.rank or i, k.drift_state or 0, k.flags or 0,
-			charge_byte(k, charge_time))
+			k.last_input_tick or 0, k.laps_done or 0, k.rank or i, k.drift_state or 0, fl,
+			charge_byte(k, charge_time), k.item or 0)
 	end
 	return table.concat(parts)
+end
+
+-- 道具事件类型（与 protocol.h TC_EVT_* 一致）
+M.EVENT_ITEM_GET = 1
+M.EVENT_ITEM_USE = 2
+M.EVENT_HIT = 3
+
+-- 12B：<BBBBHI4BB（type, a, b, c, seq(u16), tick(u32), slot, pad=0）；seq 取 seq % 65536
+function M.pack_event(ev_type, seq, tick, slot, a, b, c)
+	return string.pack("<BBBBHI4BB", ev_type, a, b, c, seq % 65536, tick, slot, 0)
 end
 
 -- 圈事件：laps_done 相对上一 tick 增加时发 {type="lap", id=pid, laps_done, lap_ms}，

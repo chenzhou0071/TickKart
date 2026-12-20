@@ -58,7 +58,7 @@ skynet.start(function()
     ok, err = race.validate_tuning(t_missing)
     assert(ok == nil and tostring(err):find("DRAG"), "missing field rejected")
 
-    -- ---------- 发车初始化 / KartState 55B 打包往返 ----------
+    -- ---------- 发车初始化 / KartState 72B 打包往返 ----------
     local track = track_rules.load("track01")
     local n = 4
     local karts = race.make_karts(track.spawns, track.length, n)
@@ -74,9 +74,10 @@ skynet.start(function()
         assert(k.drift_t == 0 and k.boost_t == 0 and k.wall_cd == 0, "initial timers")
         assert(k.drift_state == 0 and k.flags == 0 and k.seg == 0xFFFF and k.drift_charge == 0, "initial misc")
         assert(k.slip == 0 and k.drift_dir == 0, "initial slip/drift_dir")
+        assert(k.item == 0 and k.spin_t == 0 and k.spin_rate == 0 and k.slow_t == 0 and k.slow_factor == 1, "initial item state")
     end
     local kb = race.pack_karts(karts, n)
-    assert(#kb == n * 55, "karts blob size")
+    assert(#kb == n * 72, "karts blob size")
     local unpacked = race.unpack_karts(kb, n)
     assert(#unpacked == n, "unpacked count")
     for i = 1, n do
@@ -85,6 +86,43 @@ skynet.start(function()
             assert(math.abs(unpacked[i][field] - v) < 1e-4, "roundtrip " .. field)
         end
     end
+    -- 新字段显式值往返（含非 1.0 slow_factor）与尾部字节偏移
+    karts[1].item = 2
+    karts[1].spin_t = 1.0
+    karts[1].spin_rate = 2 * math.pi * 2.0 / 1.0
+    karts[1].slow_t = 1.5
+    karts[1].slow_factor = 0.4
+    karts[2].item = 3
+    karts[2].slow_factor = 0.3
+    kb = race.pack_karts(karts, n)
+    assert(#kb == n * 72, "karts blob size v3")
+    local unpacked2 = race.unpack_karts(kb, n)
+    assert(unpacked2[1].item == 2 and unpacked2[2].item == 3, "item roundtrip")
+    assert(math.abs(unpacked2[1].spin_t - 1.0) < 1e-4 and math.abs(unpacked2[1].slow_t - 1.5) < 1e-4, "spin/slow roundtrip")
+    assert(math.abs(unpacked2[1].spin_rate - 4 * math.pi) < 1e-3 and math.abs(unpacked2[1].slow_factor - 0.4) < 1e-4, "rate/factor roundtrip")
+    assert(math.abs(unpacked2[2].slow_factor - 0.3) < 1e-4, "banana slow_factor roundtrip")
+    assert(string.unpack("<B", kb, 56) == 2, "item at offset 55")
+    assert(math.abs(string.unpack("<f", kb, 57) - 1.0) < 1e-4, "spin_t at offset 56")
+    assert(string.unpack("<B", kb, 128) == 3, "kart 2 item at offset 127")
+    -- pack_karts 缺省值：缺新字段时按 item=0/spin=0/slow=0/slow_factor=1 打包
+    karts[1].item = 0
+    karts[1].spin_t = 0
+    karts[1].spin_rate = 0
+    karts[1].slow_t = 0
+    karts[1].slow_factor = 1
+    karts[2].item = 0
+    karts[2].slow_factor = 1
+    local legacy = {}
+    for k, v in pairs(karts[1]) do legacy[k] = v end
+    legacy.item = nil
+    legacy.spin_t = nil
+    legacy.spin_rate = nil
+    legacy.slow_t = nil
+    legacy.slow_factor = nil
+    local lb = race.pack_karts({ legacy }, 1)
+    assert(#lb == 72, "legacy kart still 72B")
+    local lu = race.unpack_karts(lb, 1)[1]
+    assert(lu.item == 0 and lu.spin_t == 0 and lu.spin_rate == 0 and lu.slow_t == 0 and lu.slow_factor == 1, "new field defaults")
 
     -- ---------- KartInput 13B 打包 ----------
     local inputs = {
@@ -101,25 +139,26 @@ skynet.start(function()
             and math.abs(br - inputs[i].brake) < 1e-6 and bt == inputs[i].buttons, "input roundtrip")
     end
 
-    -- ---------- 快照单车 30B 打包 ----------
+    -- ---------- 快照单车 31B 打包 ----------
     karts[1].laps_done = 2
     karts[1].rank = 1
     karts[1].drift_state = 1
     karts[1].drift_t = 0.6
     karts[1].flags = 3
     karts[1].last_input_tick = 123
+    karts[1].item = 2
     karts[2].drift_state = 2 -- Boost 非蓄力态：charge 必须为 0
     karts[2].drift_t = 0.9
     karts[2].drift_charge = 30000 -- 即使槽非空，Boost 态也必须输出 0
     local sb = race.pack_snapshot_karts(karts, n)
-    assert(#sb == n * 30, "snapshot karts blob size")
-    local id, x, y, z, yaw, speed, lit, laps, rank, ds, fl, ch = string.unpack("<BfffffI4BBBBB", sb)
+    assert(#sb == n * 31, "snapshot karts blob size")
+    local id, x, y, z, yaw, speed, lit, laps, rank, ds, fl, ch, item = string.unpack("<BfffffI4BBBBBB", sb)
     assert(id == 0 and math.abs(x - karts[1].x) < 1e-5 and math.abs(z - karts[1].z) < 1e-5
         and math.abs(yaw - karts[1].yaw) < 1e-5 and speed == 0 and lit == 123
-        and laps == 2 and rank == 1 and ds == 1 and fl == 3, "snapshot kart fields")
+        and laps == 2 and rank == 1 and ds == 1 and fl == 3 and item == 2, "snapshot kart fields")
     assert(ch == 128, "drift_charge 0.6/1.2 -> 128, got " .. tostring(ch))
-    assert(string.unpack("<B", sb, 31) == 1, "snapshot kart 1 starts at byte 31")
-    assert(string.unpack("<B", sb, 60) == 0, "boost state drift_charge must be 0")
+    assert(string.unpack("<B", sb, 32) == 1, "snapshot kart 1 starts at byte 32")
+    assert(string.unpack("<B", sb, 61) == 0, "boost state drift_charge must be 0")
     karts[1].drift_t = 1.2
     local full = race.pack_snapshot_karts(karts, 1)
     assert(string.unpack("<B", full, 30) == 255, "full charge -> 255")
@@ -142,6 +181,47 @@ skynet.start(function()
     karts[1].drift_t = 1.2
     local clamped = race.pack_snapshot_karts(karts, 1)
     assert(string.unpack("<B", clamped, 30) == 255, "clamped full -> 255")
+    assert(string.unpack("<B", clamped, 31) == 2, "snapshot item at byte 31")
+    -- flags bit4/bit5 由 spin_t/slow_t 重算（原 flags 里的 bit4/5 先清除）
+    karts[1].flags = 0x33
+    local stale = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", stale, 29) == 0x03, "stale bit4/5 cleared, got " .. tostring(string.unpack("<B", stale, 29)))
+    karts[1].flags = 3
+    karts[1].spin_t = 1.0
+    local spin = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", spin, 29) == 0x13, "spin_t>0 sets bit4, got " .. tostring(string.unpack("<B", spin, 29)))
+    karts[1].spin_t = 0
+    karts[1].slow_t = 1.5
+    local slow = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", slow, 29) == 0x23, "slow_t>0 sets bit5, got " .. tostring(string.unpack("<B", slow, 29)))
+    karts[1].spin_t = 1.0
+    local both = race.pack_snapshot_karts(karts, 1)
+    assert(string.unpack("<B", both, 29) == 0x33, "spin+slow sets bit4|bit5")
+    assert(string.unpack("<B", both, 30) == 255 and string.unpack("<B", both, 31) == 2, "charge/item unaffected by flags")
+    karts[1].spin_t = 0
+    karts[1].slow_t = 0
+
+    -- ---------- 事件 12B 打包（pack_event） ----------
+    assert(race.EVENT_ITEM_GET == 1 and race.EVENT_ITEM_USE == 2 and race.EVENT_HIT == 3, "event constants")
+    local ev = race.pack_event(race.EVENT_ITEM_USE, 9, 42, 1, 2, 7, 0)
+    assert(#ev == 12, "event blob size")
+    local et, ea, eb, ec, eseq, etick, eslot, epad = string.unpack("<BBBBHI4BB", ev)
+    assert(et == 2 and ea == 2 and eb == 7 and ec == 0 and eseq == 9 and etick == 42
+        and eslot == 1 and epad == 0, "event roundtrip fields")
+    assert(ev == string.char(0x02, 0x02, 0x07, 0x00, 0x09, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x01, 0x00),
+        "event golden bytes")
+    local ev_get = race.pack_event(race.EVENT_ITEM_GET, 1, 100, 3, 12, 2, 0)
+    local gt, ga, gb, gc, gs, gtk, gsl, gp = string.unpack("<BBBBHI4BB", ev_get)
+    assert(gt == 1 and ga == 12 and gb == 2 and gc == 0 and gs == 1 and gtk == 100 and gsl == 3 and gp == 0, "item_get event")
+    local ev_hit = race.pack_event(race.EVENT_HIT, 2, 101, 2, 3, 0, 9)
+    local ht, ha, hb, hc, hs, htk, hsl, hp = string.unpack("<BBBBHI4BB", ev_hit)
+    assert(ht == 3 and ha == 3 and hb == 0 and hc == 9 and hs == 2 and htk == 101 and hsl == 2 and hp == 0, "hit event")
+    local ev_wrap0 = race.pack_event(race.EVENT_ITEM_GET, 65536, 1, 0, 1, 1, 0)
+    assert(string.unpack("<H", ev_wrap0, 5) == 0, "seq 65536 -> 0")
+    local ev_wrap1 = race.pack_event(race.EVENT_ITEM_GET, 65537, 1, 0, 1, 1, 0)
+    assert(string.unpack("<H", ev_wrap1, 5) == 1, "seq 65537 -> 1")
+    local ev_max = race.pack_event(race.EVENT_HIT, 65535, 1, 0, 1, 1, 0)
+    assert(string.unpack("<H", ev_max, 5) == 65535, "seq 65535 kept")
 
     local race_slots = {
         { pid = 101, name = "A" }, { pid = 102, name = "B" },
