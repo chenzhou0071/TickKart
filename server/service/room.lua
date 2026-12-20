@@ -1,12 +1,13 @@
 -- 房间服务：一个房间一个实例（key 由 newservice 参数传入）。
 -- 成员管理 + Ready/Countdown/Racing/Finished/Results 状态机；
--- Racing 期间 30Hz tick 调 sim_core（v2 物理 + 赛道进度），经 udp_rt 广播 v2 快照；
--- 圈/完赛/名次事件走 TCP push；比赛结束后 5s 自动回 Ready，赛末仍 offline 成员自动踢出。
+-- Racing 期间 30Hz tick 调 sim_core（v2 物理 + 赛道进度 + 道具阶段），经 udp_rt 广播 v3 快照，
+-- 道具事件经 kcp_rt 下行；圈/完赛/名次事件走 TCP push；比赛结束后 5s 自动回 Ready，赛末仍 offline 成员自动踢出。
 local skynet = require "skynet"
 local cfg = require "config"
 local core = require "tickkart_core"
 local track_rules = require "rules.track"
 local race = require "rules.race"
+local items = require "rules.items"
 
 local key = ... -- 房间 key
 local members = {} -- 数组：{ pid, name, token, ready, offline, animal }
@@ -33,6 +34,9 @@ local track_length = 0
 local spawns = nil
 local current_tuning = nil
 local tuning_blob = nil
+local track_boxes = nil -- 赛道道具箱点位（1 基，rules.track 的 item_boxes）
+local current_items = nil -- 当前道具数值表（rules.items 纯数据，hotfix 订阅/更新）
+local items_blob = nil -- 当前道具数值表 64B（items.pack）
 
 -- ---- 比赛数据（1 基数组，下标 i 对应 slot=i-1）----
 local karts = {} -- 1..n：KartState 同名字段表（rules.race）
@@ -49,6 +53,12 @@ local prev_laps = {} -- i -> 上一 tick 圈数
 local last_lap_ms = {} -- i -> 最近一次过线时刻（ms）
 local last_now_ms = 0 -- 最近 tick 的比赛时间（ms）
 local tick_count = 0
+local boxes_blob = nil -- 道具箱世界（16×16B；active 在每箱偏移 12）
+local missiles_blob = nil -- 导弹世界（8×20B；active 在每槽偏移 2）
+local bananas_blob = nil -- 香蕉世界（8×16B；active 在每槽偏移 2）
+local prev_item_btn = {} -- i -> bool：上一 tick 道具键（buttons bit1）是否按下（边沿检测）
+local next_entity_id = 1 -- 导弹/香蕉实体 id（1..255 循环）
+local evt_seq = 0 -- 道具事件 seq（1..65535 循环）
 local TICK_INTERVALS = { 3, 3, 4 } -- 单位 1/100s，平均 3.33 → 30Hz
 local tick_idx = 1
 local coasting = false -- 全员完赛滑行展示期：state 已是 Results，但继续 tick 广播快照让最后完赛者自然滑行
@@ -106,6 +116,9 @@ local function clear_race_data()
 	prev_laps, last_lap_ms = {}, {}
 	tick_count, tick_idx, last_now_ms = 0, 1, 0
 	coasting, coast_ticks_left, coast_done = false, 0, nil
+	boxes_blob, missiles_blob, bananas_blob = nil, nil, nil
+	prev_item_btn = {}
+	next_entity_id, evt_seq = 1, 0
 end
 
 local function remove_member(pid)
@@ -125,6 +138,7 @@ end
 
 local function quit_room()
 	skynet.send("hotfix", "lua", "unsubscribe")
+	skynet.call("hotfix", "lua", "unsubscribe_items")
 	skynet.send("room_mgr", "lua", "empty", key, skynet.self())
 	skynet.exit()
 end
@@ -133,9 +147,46 @@ end
 
 local function send_snapshot()
 	local n = #karts
-	-- v2 快照 = u32 tick, u8 n, n×SnapshotKart(30B，含 drift_charge 集气槽总进度)；udp_rt 只发给已绑定 UDP 的玩家
+	-- v3 快照 = u32 tick, u8 n, n×SnapshotKart(31B 含 item), u16 box_mask,
+	--            u8 n_missiles + n×SnapshotMissile(<BBfff>), u8 n_bananas + n×SnapshotBanana(<BBff>)；
+	-- udp_rt 只发给已绑定 UDP 的玩家
 	local charge_time = (current_tuning and current_tuning.DRIFT_CHARGE_TIME) or 1.2
-	local blob = string.pack("<I4B", tick_count, n) .. race.pack_snapshot_karts(karts, n, charge_time)
+	local base = string.pack("<I4B", tick_count, n) .. race.pack_snapshot_karts(karts, n, charge_time)
+	-- 道具箱掩码：第 k 箱（0 基）active 字节（16B 结构偏移 12 → Lua 13）非 0 置 bit k
+	local mask = 0
+	if boxes_blob and track_boxes then
+		for k = 1, #track_boxes do
+			local off = (k - 1) * core.ITEM_BOX_SIZE
+			if #boxes_blob >= off + core.ITEM_BOX_SIZE and boxes_blob:byte(off + 13) ~= 0 then
+				mask = mask | (1 << (k - 1))
+			end
+		end
+	end
+	local mparts = {}
+	if missiles_blob then
+		for i = 0, core.ITEM_MAX_MISSILES - 1 do
+			local off = i * core.ITEM_MISSILE_SIZE
+			if #missiles_blob >= off + core.ITEM_MISSILE_SIZE and missiles_blob:byte(off + 3) ~= 0 then
+				local id, owner = string.unpack("<BB", missiles_blob, off + 1)
+				local x, z, yaw = string.unpack("<fff", missiles_blob, off + 5)
+				mparts[#mparts + 1] = string.pack("<BBfff", id, owner, x, z, yaw)
+			end
+		end
+	end
+	local bparts = {}
+	if bananas_blob then
+		for i = 0, core.ITEM_MAX_BANANAS - 1 do
+			local off = i * core.ITEM_BANANA_SIZE
+			if #bananas_blob >= off + core.ITEM_BANANA_SIZE and bananas_blob:byte(off + 3) ~= 0 then
+				local id, owner = string.unpack("<BB", bananas_blob, off + 1)
+				local x, z = string.unpack("<ff", bananas_blob, off + 5)
+				bparts[#bparts + 1] = string.pack("<BBff", id, owner, x, z)
+			end
+		end
+	end
+	local blob = base .. string.pack("<H", mask) ..
+		string.pack("<B", #mparts) .. table.concat(mparts) ..
+		string.pack("<B", #bparts) .. table.concat(bparts)
 	local pids = {}
 	for i, m in ipairs(members) do
 		pids[i] = m.pid
@@ -188,6 +239,18 @@ end
 local function finish_race(reason, race_time_ms, coast_s)
 	state = "Finished"
 	countdown_gen = countdown_gen + 1
+	-- 清空道具世界与车辆道具状态：之后 coasting 快照自然为空世界（box_mask=0、无实体），不再产生道具事件
+	boxes_blob = string.rep("\0", #track_boxes * core.ITEM_BOX_SIZE)
+	missiles_blob = string.rep("\0", core.MISSILE_WORLD_SIZE)
+	bananas_blob = string.rep("\0", core.BANANA_WORLD_SIZE)
+	for i = 1, #karts do
+		karts[i].item = 0
+		karts[i].spin_t = 0
+		karts[i].spin_rate = 0
+		karts[i].slow_t = 0
+		karts[i].slow_factor = 1
+	end
+	prev_item_btn = {}
 	-- 1) 自动踢出仍 offline 的成员（防卡人）；被踢者收不到本局 race_end
 	local kicked = {}
 	for _, m in ipairs(members) do
@@ -312,6 +375,14 @@ tick = function()
 		return
 	end
 	local n = #karts
+	local ev_tick = tick_count + 1 -- 本 tick 编号（步 4 自增后与快照 tick 一致）
+	local ev_list = {} -- 本 tick 道具事件（按生成顺序发送）
+	local active_mask = 0
+	for i = 1, n do
+		if not abandoned[i] and not finished[i] then
+			active_mask = active_mask | (1 << (i - 1))
+		end
+	end
 	-- 记录上一 tick 名次（rank_change 事件）并写入本 tick 的输入序号
 	local old_rank = {}
 	for i = 1, n do
@@ -326,6 +397,43 @@ tick = function()
 		else
 			eff_inputs[i] = slot_input[i]
 		end
+	end
+	-- 道具使用阶段（sim_step 之前，按槽升序）：活跃 + 按下边沿 + 有道具 + 未打转
+	for i = 1, n do
+		local btn = (eff_inputs[i] and eff_inputs[i].buttons) or 0
+		local k = karts[i]
+		if (active_mask & (1 << (i - 1))) ~= 0 and prev_item_btn[i] ~= true
+			and (btn & 2) ~= 0 and (k.item or 0) ~= 0 and (k.spin_t or 0) <= 0 then
+			local it = k.item
+			if it == items.ITEM_BOOST then
+				k.item = 0
+				k.drift_state = 2
+				k.boost_t = current_tuning.BOOST_TIME
+				k.drift_t = 0
+				k.drift_dir = 0
+				ev_list[#ev_list + 1] = { type = race.EVENT_ITEM_USE, slot = i - 1, a = 1, b = 0, c = 0 }
+			elseif it == items.ITEM_MISSILE then
+				local eid = next_entity_id
+				local mnew, ok = core.items_fire_missile(missiles_blob, eid, i - 1,
+					race.pack_karts(karts, n), n, active_mask, items_blob)
+				if ok then -- 满 8 槽：保留道具、不耗 id、无事件
+					missiles_blob = mnew
+					k.item = 0
+					next_entity_id = next_entity_id % 255 + 1
+					ev_list[#ev_list + 1] = { type = race.EVENT_ITEM_USE, slot = i - 1, a = 2, b = eid, c = 0 }
+				end
+			elseif it == items.ITEM_BANANA then
+				local eid = next_entity_id
+				next_entity_id = next_entity_id % 255 + 1
+				bananas_blob = core.items_drop_banana(bananas_blob, eid, i - 1,
+					race.pack_karts(karts, n), n, items_blob)
+				k.item = 0
+				ev_list[#ev_list + 1] = { type = race.EVENT_ITEM_USE, slot = i - 1, a = 3, b = eid, c = 0 }
+			end
+		end
+	end
+	for i = 1, n do
+		prev_item_btn[i] = (((eff_inputs[i] and eff_inputs[i].buttons) or 0) & 2) ~= 0
 	end
 	local st = core.sim_step(race.pack_karts(karts, n), race.pack_inputs(eff_inputs, n), n,
 		track_blob, tuning_blob, cfg.TICK_DT)
@@ -366,6 +474,48 @@ tick = function()
 			txt[i] = string.format("%s:%d->%d", tostring(c.id), c.from, c.to)
 		end
 		skynet.error("ROOM_EVENT rank_change", table.concat(txt, ","))
+	end
+
+	-- 道具箱阶段（sim 后）：先扣冷却再拾取；用本 tick 最新名次按 DRAW 抽取道具
+	local picks
+	boxes_blob, picks = core.items_boxes_step(boxes_blob, #track_boxes, race.pack_karts(karts, n), n,
+		active_mask, items_blob, cfg.TICK_DT)
+	local pcount = picks:byte(1) or 0
+	for p = 1, pcount do
+		local ki, box_idx = string.unpack("<BB", picks, 2 + (p - 1) * 2)
+		local idx = ki + 1
+		local rank = (karts[idx] and karts[idx].rank) or idx
+		local it = items.roll(current_items, rank, n)
+		karts[idx].item = it
+		ev_list[#ev_list + 1] = { type = race.EVENT_ITEM_GET, slot = ki, a = box_idx + 1, b = it, c = 0 }
+	end
+	-- 道具推进/命中阶段：导弹追踪、香蕉触发（命中即写回车辆 spin/slow 状态）
+	local hits
+	missiles_blob, bananas_blob, kblob, hits = core.items_advance(missiles_blob, bananas_blob,
+		race.pack_karts(karts, n), n, active_mask, items_blob, cfg.TICK_DT)
+	karts = race.unpack_karts(kblob, n)
+	local hcount = hits:byte(1) or 0
+	for h = 1, hcount do
+		local source, attacker, target, eid = string.unpack("<BBBB", hits, 2 + (h - 1) * 4)
+		ev_list[#ev_list + 1] = { type = race.EVENT_HIT, slot = target, a = source, b = attacker, c = eid }
+	end
+	-- 道具事件下行（KCP）：按生成顺序 seq 递增（1..65535 循环），离线成员不发送
+	for _, ev in ipairs(ev_list) do
+		evt_seq = evt_seq % 65535 + 1
+		local bytes = race.pack_event(ev.type, evt_seq, ev_tick, ev.slot, ev.a, ev.b, ev.c or 0)
+		if ev.type == race.EVENT_ITEM_GET then
+			skynet.error(string.format("ROOM_EVENT item_get slot=%d box=%d item=%d", ev.slot, ev.a, ev.b))
+		elseif ev.type == race.EVENT_ITEM_USE then
+			skynet.error(string.format("ROOM_EVENT item_use slot=%d item=%d entity=%d", ev.slot, ev.a, ev.b))
+		elseif ev.type == race.EVENT_HIT then
+			skynet.error(string.format("ROOM_EVENT hit slot=%d source=%d attacker=%d entity=%d",
+				ev.slot, ev.a, ev.b, ev.c))
+		end
+		for _, m in ipairs(members) do
+			if not m.offline then
+				skynet.send("kcp_rt", "lua", "send", m.token, bytes)
+			end
+		end
 	end
 
 	-- 先广播本 tick 快照，再判断是否结束：
@@ -410,6 +560,11 @@ local function maybe_start()
 			last_lap_ms[i] = 0
 		end
 		karts = race.make_karts(spawns, track_length, n)
+		boxes_blob = items.make_boxes_blob(track_boxes)
+		missiles_blob = string.rep("\0", core.MISSILE_WORLD_SIZE)
+		bananas_blob = string.rep("\0", core.BANANA_WORLD_SIZE)
+		prev_item_btn = {}
+		next_entity_id, evt_seq = 1, 0
 		state = "Racing"
 		skynet.error("ROOM_RACE_START", key, n)
 		-- 每人一条带自己槽位号的 race_start（slot = 快照里 SnapshotKart.id = 下标-1）
@@ -613,10 +768,13 @@ skynet.start(function()
 	track_blob = tk.blob
 	track_length = tk.length
 	spawns = tk.spawns
+	track_boxes = tk.item_boxes
 	skynet.error(string.format("TRACK_LOAD id=%s points=%d length=%.2f spawns=%d",
 		RACE_TRACK, #tk.points, tk.length, #tk.spawns))
 	current_tuning = skynet.call("hotfix", "lua", "subscribe")
 	tuning_blob = race.pack_tuning(current_tuning)
+	current_items = skynet.call("hotfix", "lua", "subscribe_items")
+	items_blob = items.pack(current_items)
 	skynet.dispatch("lua", function(_, _, cmd, ...)
 		if cmd == "enter" then
 			local pid, name, token, animal = ...
@@ -652,6 +810,22 @@ skynet.start(function()
 				current_tuning = t
 				tuning_blob = race.pack_tuning(current_tuning)
 				skynet.error("ROOM_TUNING_UPDATE", key, string.format("max_speed=%g", current_tuning.MAX_SPEED))
+			end
+		elseif cmd == "items_update" then
+			-- hotfix 推送的新道具数值表：经 items.validate 校验通过才替换（下一 tick 生效）；非法值忽略
+			local t = ...
+			if type(t) == "table" then
+				local ok, err = items.validate(t)
+				if ok then
+					current_items = t
+					items_blob = items.pack(t)
+					skynet.error("ROOM_ITEMS_UPDATE", key,
+						string.format("missile_speed=%g box_respawn_s=%g", t.MISSILE_SPEED, t.BOX_RESPAWN_S))
+				else
+					skynet.error("ROOM_ITEMS_UPDATE_INVALID", key, tostring(err))
+				end
+			else
+				skynet.error("ROOM_ITEMS_UPDATE_INVALID", key, "items config must be a table")
 			end
 		end
 	end)
