@@ -12,6 +12,8 @@ namespace TickKart.Game
     /// 本机跑完 2 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一按钮：还有未完赛者时「观战」，最后完赛者时「继续」立即看战绩，倒计时到自动看战绩）；
     /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
     /// 无快照/网络告警显示「等待数据...」。
+    /// 底部中央 96×96 道具槽（空槽暗框；持有高亮边框 + 框内旋转 3D 模型预览 + 框下方中文名 + [Z] 角标，观战不显 [Z]）；
+    /// Spinning/Slowed 在槽上方提示「失控！」「减速中」；ItemToast 在槽上方约 2 s 淡出。
     /// </summary>
     public sealed class Hud : MonoBehaviour
     {
@@ -23,6 +25,10 @@ namespace TickKart.Game
         private const float NeedlePivotFromBottom = 10f;
         private const float NeedleHeight = 84f;
         private const float NeedleWidth = 12f;
+        private const float ItemSlotSize = 96f;
+        private const float ItemSlotBottomMargin = 28f;
+        private const float ItemFrameSize = 64f;
+        private const float ItemFrameTop = 7f;
 
         private Font _font;
         private Texture2D _bgTex;
@@ -32,6 +38,24 @@ namespace TickKart.Game
         private GUIStyle _hudText, _timerStyle, _bigText, _midText, _titleText, _spectateStyle;
         private GUIStyle _dialLabel, _dialValue, _revStyle, _tableHeader, _tableCell, _warnStyle;
         private GUIStyle _finishBtn, _finishHint, _chargeLabel;
+        private GUIStyle _itemNameStyle, _itemHintStyle, _itemStatusStyle, _itemToastStyle;
+        private ItemSlotPreview _itemPreview;
+        private bool _itemSlotPreviewVisible;
+
+        private void Update()
+        {
+            if (Model == null) return;
+            bool slotVisible = Model.RaceVisible && Model.RaceEnd == null;
+            byte item = slotVisible ? Model.ItemHeld : (byte)0;
+            if (item == 0)
+            {
+                if (_itemPreview != null) _itemPreview.Hide();
+                _itemSlotPreviewVisible = false;
+                return;
+            }
+            if (_itemPreview == null) _itemPreview = new ItemSlotPreview();
+            _itemSlotPreviewVisible = _itemPreview.Update(item, Time.unscaledDeltaTime);
+        }
 
         private void OnGUI()
         {
@@ -90,6 +114,7 @@ namespace TickKart.Game
             if (Model.RaceVisible)
             {
                 DrawSpeedometer();
+                if (Model.RaceEnd == null) DrawItemSlot();
             }
 
             if (Model.RaceEnd != null)
@@ -230,6 +255,87 @@ namespace TickKart.Game
             }
         }
 
+        /// <summary>底部中央道具槽：空槽深灰暗框；持有高亮边框 + 框内旋转 3D 模型 + 框下方中文名 + [Z] 角标（观战不显）。</summary>
+        private void DrawItemSlot()
+        {
+            float slotSize = ItemSlotSize;
+            float x = (Screen.width - slotSize) * 0.5f;
+            float y = Screen.height - slotSize - ItemSlotBottomMargin;
+            var slot = new Rect(x, y, slotSize, slotSize);
+
+            byte item = Model.ItemHeld;
+            bool held = item != 0;
+            Color itemColor = ItemColor(item);
+
+            DrawPanel(new Rect(slot.x - 5f, slot.y - 5f, slot.width + 10f, slot.height + 10f), new Color(0f, 0f, 0f, 0.65f));
+            DrawPanel(slot, held ? new Color(0.10f, 0.11f, 0.15f, 0.90f) : new Color(0.16f, 0.17f, 0.21f, 0.82f));
+            Color border = held ? itemColor : new Color(0.36f, 0.39f, 0.46f, 0.90f);
+            border.a = held ? 0.95f : 0.90f;
+            DrawBorder(slot, 4f, border);
+
+            var frame = new Rect(slot.x + (slotSize - ItemFrameSize) * 0.5f, slot.y + ItemFrameTop, ItemFrameSize, ItemFrameSize);
+            DrawPanel(frame, new Color(0.07f, 0.08f, 0.11f, 0.96f));
+            bool previewReady = held && _itemSlotPreviewVisible && _itemPreview != null && _itemPreview.Texture != null;
+            if (previewReady)
+            {
+                GUI.DrawTexture(frame, _itemPreview.Texture, ScaleMode.ScaleToFit, false);
+            }
+            else if (held)
+            {
+                // 模型缺失时的回退：居中颜色块
+                DrawPanel(new Rect(frame.x + (ItemFrameSize - 44f) * 0.5f, frame.y + (ItemFrameSize - 26f) * 0.5f, 44f, 26f), itemColor);
+            }
+            DrawBorder(frame, 2f, held ? itemColor : new Color(0.28f, 0.31f, 0.37f, 0.90f));
+
+            if (held)
+            {
+                _itemNameStyle.normal.textColor = Color.white;
+                GUI.Label(new Rect(slot.x, frame.yMax + 1f, slotSize, 20f), HudMath.ItemDisplayName(item), _itemNameStyle);
+                if (!Model.Spectating)
+                {
+                    var hintRect = new Rect(frame.xMax - 26f, frame.yMax - 17f, 24f, 15f);
+                    DrawPanel(hintRect, new Color(0f, 0f, 0f, 0.62f));
+                    _itemHintStyle.normal.textColor = new Color(1f, 0.92f, 0.45f);
+                    GUI.Label(hintRect, "[Z]", _itemHintStyle);
+                }
+            }
+
+            if (Model.Spinning || Model.Slowed)
+            {
+                string status = Model.Spinning && Model.Slowed ? "失控！ 减速中" : (Model.Spinning ? "失控！" : "减速中");
+                _itemStatusStyle.normal.textColor = Model.Spinning ? new Color(1f, 0.35f, 0.28f) : new Color(1f, 0.78f, 0.30f);
+                GUI.Label(new Rect(x - 100f, y - 34f, slotSize + 200f, 28f), status, _itemStatusStyle);
+            }
+
+            if (Model.ItemToastRemaining > 0f && !string.IsNullOrEmpty(Model.ItemToast))
+            {
+                float alpha = Mathf.Clamp01(Model.ItemToastRemaining / 0.5f);
+                var toastRect = new Rect(x - 160f, y - 100f, slotSize + 320f, 34f);
+                DrawPanel(new Rect(toastRect.x + 80f, toastRect.y, toastRect.width - 160f, toastRect.height), new Color(0f, 0f, 0f, 0.45f * alpha));
+                _itemToastStyle.normal.textColor = new Color(1f, 0.95f, 0.72f, alpha);
+                GUI.Label(toastRect, Model.ItemToast, _itemToastStyle);
+            }
+        }
+
+        private void DrawBorder(Rect rect, float thickness, Color color)
+        {
+            DrawPanel(new Rect(rect.x, rect.y, rect.width, thickness), color);
+            DrawPanel(new Rect(rect.x, rect.yMax - thickness, rect.width, thickness), color);
+            DrawPanel(new Rect(rect.x, rect.y, thickness, rect.height), color);
+            DrawPanel(new Rect(rect.xMax - thickness, rect.y, thickness, rect.height), color);
+        }
+
+        private static Color ItemColor(byte item)
+        {
+            switch (item)
+            {
+                case 1: return new Color(1f, 0.55f, 0.15f);  // 加速=橙
+                case 2: return new Color(0.95f, 0.25f, 0.22f); // 追踪导弹=红
+                case 3: return new Color(1f, 0.88f, 0.25f);  // 香蕉=黄
+                default: return new Color(0.45f, 0.48f, 0.55f);
+            }
+        }
+
         private void DrawResults(RaceEndView r)
         {
             const float rowH = 30f;
@@ -299,6 +405,10 @@ namespace TickKart.Game
             _dialLabel = MakeStyle(11, FontStyle.Bold, TextAnchor.MiddleCenter);
             _dialValue = MakeStyle(18, FontStyle.Bold, TextAnchor.MiddleCenter);
             _chargeLabel = MakeStyle(14, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _itemNameStyle = MakeStyle(14, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _itemHintStyle = MakeStyle(11, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _itemStatusStyle = MakeStyle(18, FontStyle.Bold, TextAnchor.MiddleCenter);
+            _itemToastStyle = MakeStyle(20, FontStyle.Bold, TextAnchor.MiddleCenter);
             _revStyle = MakeStyle(22, FontStyle.Bold, TextAnchor.MiddleCenter);
             _tableHeader = MakeStyle(16, FontStyle.Bold, TextAnchor.MiddleCenter);
             _tableCell = MakeStyle(17, FontStyle.Normal, TextAnchor.MiddleCenter);
@@ -408,6 +518,11 @@ namespace TickKart.Game
 
         private void OnDestroy()
         {
+            if (_itemPreview != null)
+            {
+                _itemPreview.Dispose();
+                _itemPreview = null;
+            }
             if (_bgTex != null) Destroy(_bgTex);
             if (_dialTex != null) Destroy(_dialTex);
             if (_needleTex != null) Destroy(_needleTex);

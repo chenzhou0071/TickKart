@@ -69,6 +69,17 @@ namespace TickKart.EditModeTests
         }
 
         [Test]
+        public void ItemDisplayName_MapsKnownItemsAndDefaultsToEmpty()
+        {
+            Assert.AreEqual("", HudMath.ItemDisplayName(0));
+            Assert.AreEqual("加速", HudMath.ItemDisplayName(1));
+            Assert.AreEqual("追踪导弹", HudMath.ItemDisplayName(2));
+            Assert.AreEqual("香蕉", HudMath.ItemDisplayName(3));
+            Assert.AreEqual("", HudMath.ItemDisplayName(4));
+            Assert.AreEqual("", HudMath.ItemDisplayName(255));
+        }
+
+        [Test]
         public void WorldToMap_CentersAndPreservesAspect()
         {
             var panel = new Rect(0f, 0f, 200f, 200f);

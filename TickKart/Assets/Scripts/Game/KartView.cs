@@ -170,7 +170,8 @@ namespace TickKart.Game
         private void UpdateDriftEffects()
         {
             bool charging = LastDriftState == 1;
-            bool boosting = LastDriftState == 2;
+            // 集气满自动喷射（driftState==2）或服务端 flags bit1（道具加速）均显示橙色尾焰
+            bool boosting = LastDriftState == 2 || (LastFlags & 2) != 0;
             SetActive(_sparkL, charging);
             SetActive(_sparkR, charging);
             SetActive(_flameL, boosting);

@@ -59,6 +59,11 @@ namespace TickKart.Game
         public int FinishTimeMs;
         public bool FinishPopupContinue;   // true=最后完赛者：弹窗按钮为「继续」（点击立刻显示战绩面板，倒计时结束自动显示）
         public int FinishCountdownSeconds; // 「继续」模式剩余秒数（0=不显示/已到期）
+        public byte ItemHeld;          // 道具槽 0=空 1=加速 2=追踪导弹 3=香蕉（本机或观战目标）
+        public string ItemToast = "";  // 道具事件提示（ItemToastRemaining>0 时在道具槽上方显示）
+        public float ItemToastRemaining; // 秒，>0 显示
+        public bool Spinning;          // 快照 flags bit4：被打转（失控！）
+        public bool Slowed;            // 快照 flags bit5：减速中
     }
 
     /// <summary>小地图上一辆参赛车的位置/朝向（NetworkRunner 从插值快照填充）。</summary>

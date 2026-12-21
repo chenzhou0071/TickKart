@@ -51,6 +51,18 @@ namespace TickKart.Game
             return Mathf.Clamp(lapsDone + 1, 1, totalLaps);
         }
 
+        /// <summary>道具槽显示名：0 空、1 加速、2 追踪导弹、3 香蕉；未知值返回空串。</summary>
+        public static string ItemDisplayName(byte item)
+        {
+            switch (item)
+            {
+                case 1: return "加速";
+                case 2: return "追踪导弹";
+                case 3: return "香蕉";
+                default: return "";
+            }
+        }
+
         public static float SpeedKmh(float speedMps)
         {
             return Mathf.Abs(speedMps) * 3.6f;
