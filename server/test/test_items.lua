@@ -233,8 +233,9 @@ skynet.start(function()
     for i = 1, 16 do
         local off = (i - 1) * 16 + 1
         local x, z, respawn, active = string.unpack("<fffB", tbb, off)
-        assert(math.abs(x - track.item_boxes[i].x) < 1e-5
-            and math.abs(z - track.item_boxes[i].z) < 1e-5, "track01 box pos " .. i)
+        -- blob 以 float32 存储，track01 坐标可达数百米（ulp 约 3e-5），容差取 1e-3
+        assert(math.abs(x - track.item_boxes[i].x) < 1e-3
+            and math.abs(z - track.item_boxes[i].z) < 1e-3, "track01 box pos " .. i)
         assert(respawn == 0 and active == 1, "track01 box state " .. i)
     end
     local empty = items.make_boxes_blob({})
