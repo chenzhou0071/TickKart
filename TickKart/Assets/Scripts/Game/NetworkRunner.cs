@@ -22,6 +22,7 @@ namespace TickKart.Game
     /// 完赛交互：跑完 2 圈后服务端忽略输入让车自然滑行，本地镜头拉近环绕车辆特写，中央弹窗显示成绩（第 N 名/用时）与唯一按钮；
     ///   还有未完赛者时按钮为「观战」；最后完赛者（all_finished）按钮为「继续」，弹窗展示期（race_end.coast_s 秒）内点击立刻显示战绩面板，时间到自动显示战绩面板（超时结束仍直接出面板）；
     /// 观战：赛中重连/赛中 ready/完赛点击观战进入观战（race_start.spectator=true），优先观战未完赛者，鼠标左键上一人/右键下一人；
+    /// S3 道具：v3 快照驱动 ItemVisual（道具箱/导弹/香蕉）与 HUD 道具槽；KCP ch1 12B 事件日志与本机 toast；autopilot 自动用道具；
     /// 断线检测 + 自动重连（凭上次 session token 恢复座位；服务端 60s 宽限过期则新会话重新 join）；
     /// 配置优先级：命令行 --tk-* > runtime-data/client.json（向仓库根查找）> Inspector 默认值。
     /// </summary>
@@ -54,10 +55,12 @@ namespace TickKart.Game
 
         private TcpGate _tcp;
         private UdpRt _udp;
+        private KcpChannel _kcp;
         private SnapshotBuffer _buf;
         private NetSimulator _sim;
         private LocalInput _input;
         private KartView[] _racers;
+        private ItemVisual _itemVisual;
         private Camera _cam;
         private float _baseFov = 60f;
         private float _camDist = 10f;
@@ -110,6 +113,10 @@ namespace TickKart.Game
         private int _timeoutSeconds = 240;
         private uint _latestTick;
         private Protocol.KartState[] _latestKarts;
+        private ushort _latestBoxMask;
+        private Protocol.SnapshotMissile[] _latestMissiles;
+        private Protocol.SnapshotBanana[] _latestBananas;
+        private bool _hasSnapshotWorld;
         private int _sampledCount;
         private double _countdownStart = -1;
         private int _countdownSeconds;
@@ -118,6 +125,9 @@ namespace TickKart.Game
         private int _spectateSlot = -1;
         private bool _raceOver;
         private RaceEndView _raceEndView;
+        private string _itemToast = "";
+        private float _itemToastRemaining;
+        private int _autoItemTicks;
 
         // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者；
         // 最后完赛者（all_finished）：弹窗按钮为「继续」，点击立刻显示战绩面板，展示期（coast_s 秒）到自动显示战绩面板
@@ -201,11 +211,15 @@ namespace TickKart.Game
             if (_cam != null) _baseFov = _cam.fieldOfView;
             _sim = new NetSimulator { DelayMs = simDelayMs, LossPct = simLossPct };
             _udp = new UdpRt { Simulator = _sim };
+            _kcp = new KcpChannel();
+            _udp.OnKcpPacket += p => _kcp.Input(p);
+            _kcp.OnMessage += HandleKcpMessage;
             _udp.OnSnapshot += HandleSnapshot;
             _buf = new SnapshotBuffer();
             _input = new LocalInput { Autopilot = autopilot, AutopilotSteer = autopilotSteer };
             _tcp = new TcpGate();
             _racers = new KartView[SnapshotBuffer.MaxKarts];
+            _itemVisual = gameObject.AddComponent<ItemVisual>();
 
             TrackData track;
             string trackErr;
@@ -214,6 +228,7 @@ namespace TickKart.Game
                 _track = track;
                 _pilot = new TrackPilot();
                 TrackVisual.Build(_track);
+                _itemVisual.Init(_track);
                 Log($"[TK] track loaded id={_track.Id} points={_track.Points.Count} length={_track.Length:0.0} spawns={_track.Spawns.Count}");
             }
             else
@@ -251,6 +266,7 @@ namespace TickKart.Game
             double now = Now;
             PumpTcp(now);
             _udp.Poll(now);
+            if (_kcp != null) _kcp.Update(now);
 
             if (dropTcpAtSeconds > 0f && !_dropSimulated && now - _startedAt >= dropTcpAtSeconds)
             {
@@ -297,6 +313,16 @@ namespace TickKart.Game
             if (_finishFinalWait && now >= _finishFinalDeadline)
             {
                 FinishContinue("timer");
+            }
+            if (_itemVisual != null) _itemVisual.Tick((float)now, Time.deltaTime);
+            if (_itemToastRemaining > 0f)
+            {
+                _itemToastRemaining -= Time.deltaTime;
+                if (_itemToastRemaining <= 0f)
+                {
+                    _itemToastRemaining = 0f;
+                    _itemToast = "";
+                }
             }
             SyncModels(now);
 
@@ -543,10 +569,14 @@ namespace TickKart.Game
                 ConnectAndLogin();
                 return;
             }
-            // 新 token → 重开 UDP 端点（seq 从 HELLO=0 重新开始）
+            // 新 token → 重开 UDP 端点（seq 从 HELLO=0 重新开始）并重建 KCP 会话
             if (!_udp.Open(EffectiveUdpHost, _udpPort, _tokenHash))
             {
                 Log($"[TK] udp open failed: {EffectiveUdpHost}:{_udpPort} {_udp.LastError}");
+            }
+            else
+            {
+                OpenKcp();
             }
             _keepaliveHelloSent = false;
             _nextKeepaliveAt = 0;
@@ -683,6 +713,7 @@ namespace TickKart.Game
                 _countdownStart = -1;
                 _goUntil = 0;
                 if (_raceActive || _raceEndView != null) ClearRaceState();
+                ClearItemWorld();
                 if (autoReady && _inRoom && !_manualReadyCancel && prevState != "" && prevState != "Ready")
                 {
                     SendReady(true);
@@ -704,6 +735,7 @@ namespace TickKart.Game
                 ? "已被移出房间（离线超时）" + (autoJoin ? "，稍后自动重新进入" : "，请重新进入房间")
                 : "已被移出房间：" + reason;
             ClearRaceState();
+            _kcp?.Close();
             _udp.Close();
             if (autoJoin)
             {
@@ -797,6 +829,7 @@ namespace TickKart.Game
 
         private void OnRaceEnd(Dictionary<string, object> msg)
         {
+            ClearItemWorld();
             string reason = MiniJson.Str(msg, "reason", "?");
             int raceTimeMs = (int)MiniJson.Long(msg, "race_time_ms", 0);
             var view = new RaceEndView { Reason = reason, RaceTimeMs = raceTimeMs };
@@ -976,6 +1009,7 @@ namespace TickKart.Game
             _sampledCount = 0;
             _latestTick = 0;
             _latestKarts = null;
+            ClearItemWorld();
             _sawSnapshot = false;
             _buf.Clear();
             _inputTick = 0;
@@ -1011,6 +1045,10 @@ namespace TickKart.Game
                 if (!_udp.Open(EffectiveUdpHost, _udpPort, _tokenHash))
                 {
                     Log($"[TK] udp open failed: {EffectiveUdpHost}:{_udpPort} {_udp.LastError}");
+                }
+                else
+                {
+                    OpenKcp();
                 }
             }
             SendHello(now);
@@ -1070,10 +1108,26 @@ namespace TickKart.Game
                     {
                         float steer, throttle, brake;
                         _pilot.ControlForSlot(_track, _slot, own.X, own.Z, own.Yaw, out steer, out throttle, out brake);
-                        _input.SetDrive(steer, throttle, brake, 0);
+                        // 自动驾驶用道具：持有时累计约 0.5s（15 tick）发一帧 Z 脉冲，下一帧恢复 0 形成按下边沿
+                        byte buttons = 0;
+                        if (own.Item != 0 && (own.Flags & 0x10) == 0)
+                        {
+                            _autoItemTicks++;
+                            if (_autoItemTicks >= 15)
+                            {
+                                buttons = 2;
+                                _autoItemTicks = 0;
+                            }
+                        }
+                        else
+                        {
+                            _autoItemTicks = 0;
+                        }
+                        _input.SetDrive(steer, throttle, brake, buttons);
                     }
                     else
                     {
+                        _autoItemTicks = 0;
                         _input.Reset();
                     }
                 }
@@ -1143,7 +1197,59 @@ namespace TickKart.Game
                 _sawSnapshot = true;
                 _latestTick = tick;
                 _latestKarts = karts;
+                _latestBoxMask = boxMask;
+                _latestMissiles = missiles;
+                _latestBananas = bananas;
+                _hasSnapshotWorld = true;
+                if (_itemVisual != null) _itemVisual.ApplySnapshot(boxMask, missiles, bananas, karts, (float)localNow);
             }
+        }
+
+        /// <summary>ch=1 KCP 可靠消息：12B 服务端道具事件 → 日志 + 本机 toast（获得/使用/被命中）。</summary>
+        private void HandleKcpMessage(byte[] payload)
+        {
+            Protocol.TkEvent ev;
+            if (!Protocol.DecodeEvent(payload, out ev))
+            {
+                Log($"[TK] ITEM_EVENT decode failed len={(payload == null ? 0 : payload.Length)}");
+                return;
+            }
+            Log($"[TK] ITEM_EVENT type={ev.Type} seq={ev.Seq} tick={ev.Tick} slot={ev.Slot} a={ev.A} b={ev.B} c={ev.C}");
+            if (ev.Slot != _slot) return;
+            string toast = null;
+            switch (ev.Type)
+            {
+                case Protocol.EvtItemGet: toast = "获得 " + HudMath.ItemDisplayName(ev.B); break;
+                case Protocol.EvtItemUse: toast = "使用了 " + HudMath.ItemDisplayName(ev.A); break;
+                case Protocol.EvtHit: toast = "被 " + HudMath.ItemDisplayName(ev.A) + " 命中！"; break;
+            }
+            if (!string.IsNullOrEmpty(toast))
+            {
+                _itemToast = toast;
+                _itemToastRemaining = 2f;
+            }
+        }
+
+        /// <summary>重开 KCP 会话：conv = tokenHash，发送经 UdpRt.SendKcp(ch1)。</summary>
+        private void OpenKcp()
+        {
+            if (_kcp == null || !_udp.IsOpen) return;
+            _kcp.Close();
+            _kcp.Open(_tokenHash, send => _udp.SendKcp(send, Now));
+            if (!_kcp.IsOpen) Log("[TK] kcp open failed: " + (_kcp.LastError ?? "unknown"));
+        }
+
+        /// <summary>清空道具实体缓存/视觉与 toast（race_start/race_end/回 Ready/断线/清理时调用）。</summary>
+        private void ClearItemWorld()
+        {
+            _latestBoxMask = 0;
+            _latestMissiles = null;
+            _latestBananas = null;
+            _hasSnapshotWorld = false;
+            if (_itemVisual != null) _itemVisual.Clear();
+            _itemToast = "";
+            _itemToastRemaining = 0f;
+            _autoItemTicks = 0;
         }
 
         // ---------------- 插值渲染 / 观战 ----------------
@@ -1290,6 +1396,7 @@ namespace TickKart.Game
             _sampledCount = 0;
             _latestTick = 0;
             _latestKarts = null;
+            ClearItemWorld();
             _lastKartCount = 0;
             _sawSnapshot = false;
             _animalSetPending = false;
@@ -1439,6 +1546,11 @@ namespace TickKart.Game
                     hm.Drifting = k.DriftState == 1;
                     hm.Boosting = k.DriftState == 2;
                     hm.DriftCharge = HudMath.ChargeRatio(k.DriftCharge);
+                    hm.ItemHeld = k.Item;
+                    hm.Spinning = (k.Flags & 0x10) != 0;
+                    hm.Slowed = (k.Flags & 0x20) != 0;
+                    hm.ItemToast = _itemToast;
+                    hm.ItemToastRemaining = _itemToastRemaining;
                 }
                 else
                 {
@@ -1449,6 +1561,11 @@ namespace TickKart.Game
                     hm.Drifting = false;
                     hm.Boosting = false;
                     hm.DriftCharge = 0f;
+                    hm.ItemHeld = 0;
+                    hm.Spinning = false;
+                    hm.Slowed = false;
+                    hm.ItemToast = "";
+                    hm.ItemToastRemaining = 0f;
                 }
                 hm.ShowTimer = !_raceOver;
             }
@@ -1465,6 +1582,11 @@ namespace TickKart.Game
                 hm.Boosting = false;
                 hm.DriftCharge = 0f;
                 hm.ShowTimer = false;
+                hm.ItemHeld = 0;
+                hm.Spinning = false;
+                hm.Slowed = false;
+                hm.ItemToast = "";
+                hm.ItemToastRemaining = 0f;
             }
             hm.CountdownText = ComputeCountdownText(now);
 
@@ -1621,6 +1743,7 @@ namespace TickKart.Game
         {
             Log($"[TK] tcp disconnected race={_raceActive} slot={_slot}");
             _hadDisconnect = true;
+            _kcp?.Close();
             _udp.Close();
             _inRoom = false;
             _joinPending = false;
@@ -1746,6 +1869,7 @@ namespace TickKart.Game
 
         private void CloseAll()
         {
+            try { _kcp?.Close(); } catch { }
             try { _udp?.Dispose(); } catch { }
             try { _tcp?.Dispose(); } catch { }
             try { _logWriter?.Flush(); _logWriter?.Dispose(); } catch { }
