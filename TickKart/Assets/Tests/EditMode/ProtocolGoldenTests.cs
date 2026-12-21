@@ -214,9 +214,9 @@ namespace TickKart.Tests
             Assert.AreEqual(ev2.Slot, outEv.Slot);
         }
 
-        // ---------- 原生插件 simcore.dll（S2 新签名：55B state / 24B track header / 108B tuning） ----------
+        // ---------- 原生插件 simcore.dll（S3 72B state / 24B track header / 108B tuning） ----------
 
-        private const int StateSize = 55;
+        private const int StateSize = 72;
         private const int InputSize = 13;
         private const int TuningSize = 108;
         private const int TrackHeaderSize = 24;
@@ -240,9 +240,10 @@ namespace TickKart.Tests
 
         private static float ReadF32(byte[] b, int off) => BitConverter.ToSingle(b, off);
 
-        // 55B KartState：id@0, x@1,y@5,z@9,yaw@13,speed@17, last_input_tick@21,
+        // 72B KartState：id@0, x@1,y@5,z@9,yaw@13,speed@17, last_input_tick@21,
         // s@25, drift_t@29,boost_t@33,wall_cd@37, laps_done@41,next_cp@42,rank@43,drift_state@44,flags@45,
-        // seg@46(0xFFFF=无缓存), drift_charge@48(2B u16 已存集气槽进度 0..65535), slip@50(4B f32), drift_dir@54(1B i8)
+        // seg@46(0xFFFF=无缓存), drift_charge@48(2B u16 已存集气槽进度 0..65535), slip@50(4B f32), drift_dir@54(1B i8),
+        // item@55, spin_t@56, spin_rate@60, slow_t@64, slow_factor@68
         private static byte[] MakeState(byte id, float x, float y, float z, float yaw, float speed,
             float s = 0f, ushort seg = 0xFFFF)
         {
@@ -267,6 +268,11 @@ namespace TickKart.Tests
             WriteU16(b, 48, 0);
             WriteF32(b, 50, 0f);
             b[54] = 0;
+            b[55] = 0;
+            WriteF32(b, 56, 0f);
+            WriteF32(b, 60, 0f);
+            WriteF32(b, 64, 0f);
+            WriteF32(b, 68, 1f);
             return b;
         }
 

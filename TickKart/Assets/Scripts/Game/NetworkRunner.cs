@@ -1134,7 +1134,8 @@ namespace TickKart.Game
             _udp.SendInput(now, ticks, steer, thr, brk, btn);
         }
 
-        private void HandleSnapshot(uint tick, Protocol.KartState[] karts, double localNow, uint seq, uint ack)
+        private void HandleSnapshot(uint tick, Protocol.KartState[] karts, ushort boxMask,
+            Protocol.SnapshotMissile[] missiles, Protocol.SnapshotBanana[] bananas, double localNow, uint seq, uint ack)
         {
             if (!_raceActive) return;
             if (_buf.Push(tick, karts, localNow, _udp.RttSec))

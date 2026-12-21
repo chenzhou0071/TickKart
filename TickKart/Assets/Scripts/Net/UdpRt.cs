@@ -23,7 +23,7 @@ namespace TickKart.Net
 
         public string LastError { get; private set; }
         public bool IsOpen => _sock != null;
-        /// <summary>最近收到的快照包 seq（用于回填到 INPUT 的 ack 字段）。</summary>
+        /// <summary>最近收到的快照包 seq（用于回填到 INPUT/KCP 包的 ack 字段）。</summary>
         public uint LastServerSeq { get; private set; }
         /// <summary>RTT 估计（秒），由服务器快照包头 ack 匹配本地发送时刻得到。</summary>
         public float RttSec { get; private set; }
@@ -33,10 +33,14 @@ namespace TickKart.Net
 
         public long TxPackets { get; private set; }
         public long RxSnapshots { get; private set; }
+        public long RxKcp { get; private set; }
         public long RxBad { get; private set; }
 
-        /// <summary>快照回调（主线程）：tick, karts, 本地到达时刻(秒), 包 seq, 包 ack。</summary>
-        public event Action<uint, Protocol.KartState[], double, uint, uint> OnSnapshot;
+        /// <summary>快照回调（主线程，v3）：tick, karts, boxMask, missiles, bananas, 本地到达时刻(秒), 包 seq, 包 ack。</summary>
+        public event Action<uint, Protocol.KartState[], ushort, Protocol.SnapshotMissile[], Protocol.SnapshotBanana[], double, uint, uint> OnSnapshot;
+
+        /// <summary>ch=1 KCP 负载回调（主线程）：直接转发给 KcpChannel.Input。</summary>
+        public event Action<byte[]> OnKcpPacket;
 
         private readonly double[] _sentAt = new double[SentRing];
         private readonly uint[] _sentSeq = new uint[SentRing];
@@ -47,6 +51,9 @@ namespace TickKart.Net
         {
             public uint Tick;
             public Protocol.KartState[] Karts;
+            public ushort BoxMask;
+            public Protocol.SnapshotMissile[] Missiles;
+            public Protocol.SnapshotBanana[] Bananas;
             public uint Seq;
             public uint Ack;
         }
@@ -81,6 +88,7 @@ namespace TickKart.Net
                 };
                 _sock.Bind(new IPEndPoint(IPAddress.Any, 0));
                 _sock.Connect(new IPEndPoint(addr, port));
+                SendHello(); // 绑定 token_hash；服务端收到 HELLO 即建/复用 KCP 会话
                 return true;
             }
             catch (Exception e)
@@ -143,6 +151,23 @@ namespace TickKart.Net
             catch (ObjectDisposedException) { }
         }
 
+        /// <summary>发送一个 KCP 包（ch=1）：16B 头 + payload，经弱网模拟与 Tx 计数；总长 >512 丢弃并告警。</summary>
+        public void SendKcp(byte[] kcpPacket, double nowSec)
+        {
+            if (_sock == null || kcpPacket == null || kcpPacket.Length == 0) return;
+            byte[] hdr = Protocol.EncodeHeader(Protocol.ChKcp, ++_seqOut, LastServerSeq, _tokenHash);
+            int total = hdr.Length + kcpPacket.Length;
+            if (total > 512)
+            {
+                UnityEngine.Debug.LogWarning($"[TK] SendKcp oversize {total}B dropped");
+                return;
+            }
+            var pkt = new byte[total];
+            Buffer.BlockCopy(hdr, 0, pkt, 0, hdr.Length);
+            Buffer.BlockCopy(kcpPacket, 0, pkt, hdr.Length, kcpPacket.Length);
+            SendRaw(pkt, nowSec, true);
+        }
+
         /// <summary>主线程每帧调用：释放模拟器到期的包 + 非阻塞收包并解析 SNAPSHOT。</summary>
         public void Poll(double nowSec)
         {
@@ -176,21 +201,37 @@ namespace TickKart.Net
                 if (n < Protocol.HeaderSize + 1) { RxBad++; continue; }
 
                 Protocol.Header h;
-                if (!Protocol.DecodeHeader(_recvBuf, 0, n, out h)) { RxBad++; continue; }
-                if (h.Channel != Protocol.ChUnreliable || h.TokenHash != _tokenHash) { RxBad++; continue; }
+                if (!Protocol.DecodeHeader(_recvBuf, 0, n, out h) || h.TokenHash != _tokenHash) { RxBad++; continue; }
+                if (h.Channel == Protocol.ChKcp)
+                {
+                    var payload = new byte[n - Protocol.HeaderSize];
+                    Buffer.BlockCopy(_recvBuf, Protocol.HeaderSize, payload, 0, payload.Length);
+                    RxKcp++;
+                    OnKcpPacket?.Invoke(payload);
+                    continue;
+                }
+                if (h.Channel != Protocol.ChUnreliable) { RxBad++; continue; }
                 byte msgType = _recvBuf[Protocol.HeaderSize];
                 if (msgType != Protocol.MsgSnapshot) continue;
 
                 uint tick;
                 Protocol.KartState[] karts;
-                if (!Protocol.DecodeSnapshot(_recvBuf, Protocol.HeaderSize + 1, n - Protocol.HeaderSize - 1, out tick, out karts))
+                ushort boxMask;
+                Protocol.SnapshotMissile[] missiles;
+                Protocol.SnapshotBanana[] bananas;
+                if (!Protocol.DecodeSnapshot(_recvBuf, Protocol.HeaderSize + 1, n - Protocol.HeaderSize - 1,
+                    out tick, out karts, out boxMask, out missiles, out bananas))
                 {
                     RxBad++;
                     continue;
                 }
                 RxSnapshots++;
                 LastServerSeq = h.Seq;
-                _snapBatch.Add(new PendingSnapshot { Tick = tick, Karts = karts, Seq = h.Seq, Ack = h.Ack });
+                _snapBatch.Add(new PendingSnapshot
+                {
+                    Tick = tick, Karts = karts, BoxMask = boxMask, Missiles = missiles, Bananas = bananas,
+                    Seq = h.Seq, Ack = h.Ack,
+                });
             }
 
             if (_snapBatch.Count == 0) return;
@@ -226,7 +267,7 @@ namespace TickKart.Net
             {
                 PendingSnapshot s = _snapBatch[i];
                 double arrival = nowSec - (double)(newestTick - s.Tick) * SnapshotPeriod;
-                OnSnapshot?.Invoke(s.Tick, s.Karts, arrival, s.Seq, s.Ack);
+                OnSnapshot?.Invoke(s.Tick, s.Karts, s.BoxMask, s.Missiles, s.Bananas, arrival, s.Seq, s.Ack);
             }
             _snapBatch.Clear();
         }
