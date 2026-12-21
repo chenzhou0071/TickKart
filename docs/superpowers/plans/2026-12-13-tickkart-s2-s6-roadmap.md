@@ -54,18 +54,20 @@
 
 **依赖**：S2 的载具状态机、快照 v2、事件通道（S1 Task 11 KCP 已在服务端与 bot 侧验证）。
 
+> **进度（2026-12-21）**：S3 正式 spec 与实施计划已入库（`docs/superpowers/specs/2026-12-19-tickkart-s3-items-design.md`、`docs/superpowers/plans/2026-12-19-tickkart-s3-items.md`），Task 1–17 全部实施完成并分任务提交。最终实现要点：track01 schema v2 含 16 个道具箱（4 组×4 横向并排，组 `s`≈100/500.87/901.74/1302.61）；`server/service/rules/items.lua` 16 项数值 + `DRAW` 权重（lead 30/30/40、mid 35/35/30、trail 45/45/10），hotfix 双通道热重载；导弹车头前 1.5m 以 55 m/s 发射并立即朝锁定目标、打转 1.0s + 减速至 40%×1.5s，香蕉车后 1.5m 放置、每车上限 2、打转 1.4s + 减速至 30%×1.5s（S3-4/S3-5 表中早期草案数值 30%/1.0s/50% 以 spec 为准），受影响期间左右转向失效；协议 v3 包头 ver 3，快照 31B/车（含 `item`）+ `box_mask(u16)` + 导弹 14B/枚 + 香蕉 10B/个，12B 道具事件（`item_get`/`item_use`/`hit`，seq 1..65535）走 KCP ch=1（`kcp_wrap` 编入 `simcore.dll` + Unity `KcpChannel`，未采用早期 kcp2k 方案）；客户端为 3D 道具模型（`Assets/Resources/Props/*`，导弹空中梯形高度为纯视觉）、道具槽 3D 旋转预览 + 名称 + `[Z]`、Boost 尾焰、「失控！」「减速中」与约 2s toast、Z 键/autopilot 15 tick 自动使用。实现方本地检查全绿（gtest 64/64、EditMode 42/42、luaclib 与 WIN-DLL 重编、`check_track.py`、`py_compile`、三份规则/赛道文件未被污染）；运行期已留存实证：标准 Lua 测试 7 个全部通过（`test_track/test_core/test_race/test_hotfix/test_room_items/test_room` 及补验修复 f32 坐标容差后通过的 `test_items`，`ITEMS_TEST_OK fields=16 boxes=16 DIST lead=0.303/0.301/0.396 mid=0.342/0.356/0.302 trail=0.447/0.452/0.101`）、bot `--kcp-test` 回环与 chaos 整局（`KCP_EVT_OK count=35 last_seq=35`）、`dod_s2.py all`、`dod_s3.py`（4 客户端 2 圈事件一致 + 热重载 3.0→1.0→恢复→非法拒绝→恢复；Task 17 补验复跑 `DOD_S3_OK events=82 reload_ms=766.7 box_respawn_ms=1000.0`）。Unity 4 人实机整局待用户补验；验收报告见 `docs/superpowers/reports/2026-12-19-s3-acceptance.md`。**（2026-12-21 补充）公网 v3 已部署（`TICKKART_BOOT_OK`、`ITEMS_LOAD version=1 missile_speed=55 box_respawn_s=3`、`KCP_RT_READY`、TCP 9001/UDP 9002 监听）并通过外网 `tcp_login.py` 冒烟；公网 2 bot autopilot 2 圈含道具整局通过（`finish` 120433/123467ms、两端 `KCP_EVT_OK count=36 last_seq=36`、服务端 `item_get 16 + item_use 16 + hit 4 = 36`，脱敏记录见验收报告 §3.6）；Windows64 S3 客户端已重新打包（`build-3c67b249a4`，180.5MB，0 error / 2 warning）并替换桌面 `TickKart-win64`（track01 v2 + 玩法说明 S3 版，保留 `runtime-data/client.json`）。仅剩 Unity 4 人实机整局带道具表现待用户补验。**
+
 ### 任务清单
 
 | # | 任务 | 关键文件/接口 | 验收 |
 |---|---|---|---|
-| S3-1 | 道具箱点位进 track JSON（v2） + 服务端拾取判定（距离阈值）与 3s 重生 | `shared/tracks/track01.json`、`simcore/src/items.cpp`（纯函数判定） | gtest：拾取/冷却/重生时序；快照带箱状态位 |
-| S3-2 | 抽取权重表（按名次段加权，落后拿好道具） | `server/service/rules/items.lua` | 单测：不同名次的分布统计符合权重 |
-| S3-3 | 加速道具（瞬时 Boost 状态复用 S2 漂移 Boost 通道） | 同上 | 服务端权威生效，客户端表现 boost 尾焰（占位色块） |
-| S3-4 | 追踪导弹：生成→锁定前方最近车→限转向速率追踪→命中判定→打转 1.0s+减速至 30%×1.5s | `simcore/src/items.cpp`（导弹运动纯函数） | gtest：必中直线目标；急弯目标可甩掉；命中效果数值正确 |
-| S3-5 | 香蕉：原地放置、自身免疫 N 秒、命中打转 1.0s+减速至 50%×1.5s | 同上 | gtest + 实机 |
-| S3-6 | 协议 v3：快照加道具槽/状态标志；新事件类型 item_get/item_use/hit（走 KCP，Unity 侧此时接入 kcp2k） | `protocol.h`、`TickKart/Assets/Scripts/Net/KcpChannel.cs` | 事件不重不漏（chaos 下）；黄金更新 |
-| S3-7 | 客户端：道具箱/导弹/香蕉占位模型；道具槽 HUD（中下）；命中打转表现；Z 键使用 | `TickKart/Assets/Scripts/Game/ItemVisual.cs`、`Hud.cs` | 手感与提示正确 |
-| S3-8 | 热重载验收 + 4 人整局带道具验收 | — | 比赛中 reload `items.lua` 数值生效 | 
+| S3-1 | ✅ 已完成 — 道具箱点位进 track JSON（v2：16 箱 = 4 组×4 横向并排，组 `s`≈100/500.87/901.74/1302.61）+ 服务端拾取判定（`PICKUP_RADIUS=2.5`，单槽：已持道具不拾）与 `BOX_RESPAWN_S=3.0` 重生 | `shared/tracks/track01.json`、`simcore/src/items.cpp`（纯函数判定） | gtest：拾取/冷却/重生时序；快照 v3 带 `box_mask` |
+| S3-2 | ✅ 已完成 — 抽取权重表（按名次段加权：`DRAW` lead 30/30/40、mid 35/35/30、trail 45/45/10；`pick_segment`：n≤1 或第一名 lead、最后一名 trail、其余 mid） | `server/service/rules/items.lua` | 单测：不同名次的分布统计符合权重（`test_items.lua` 标准测试通过，`ITEMS_TEST_OK fields=16 boxes=16 DIST lead=0.303/0.301/0.396 mid=0.342/0.356/0.302 trail=0.447/0.452/0.101`） |
+| S3-3 | ✅ 已完成 — 加速道具（瞬时 Boost 复用 S2 Boost 通道 1.5s×1.3） | 同上 | 服务端权威生效，客户端 Boost 尾焰（3D 资源 BoostItem）+ 道具槽 3D 旋转预览 |
+| S3-4 | ✅ 已完成 — 追踪导弹：车头前 1.5m 以 55 m/s 发射并立即朝锁定目标（除自己外进度最靠前的活跃车，每 tick 实时跟踪，无赛道约束）→ 限转向速率 2.2 rad/s → 命中半径 1.8m → 打转 1.0s + 减速至 40%×1.5s（`MISSILE_SLOW_FACTOR=0.4`，路线表早期草案 30% 以 spec 为准；受影响期间左右转向失效） | `simcore/src/items.cpp`（导弹运动纯函数） | gtest：必中直线目标；急弯目标可甩掉；命中效果数值正确；客户端导弹梯形高度（0.8→2.2m 巡航，临近俯冲，被扭开再拉起）为纯视觉 |
+| S3-5 | ✅ 已完成 — 香蕉：车后 1.5m 原地放置（每车上限 2、场上池 8）、自身免疫、命中半径 1.6m、命中打转 1.4s + 减速至 30%×1.5s（`BANANA_SLOW_FACTOR=0.3`，路线表早期草案 1.0s/50% 以 spec 为准） | 同上 | gtest（ItemsBanana/ItemsHit）+ 快照香蕉实体与客户端表现 |
+| S3-6 | ✅ 已完成 — 协议 v3：包头 ver 3；快照每车 31B（含 `item`）+ `box_mask(u16)` + 导弹 14B/枚 + 香蕉 10B/个；12B 道具事件（`item_get`/`item_use`/`hit`，seq 1..65535）走 KCP ch=1 可靠通道（`kcp_wrap` 编入 `simcore.dll` + Unity `KcpChannel`，替代早期 kcp2k 方案；服务端 `kcp_rt` ensure/懒建） | `protocol.h`、`TickKart/Assets/Scripts/Net/KcpChannel.cs`、`server/service/kcp_rt.lua`、`server/service/udp_rt.lua` | 事件不重不漏（chaos 下）；黄金样本（C++/C#）更新 |
+| S3-7 | ✅ 已完成 — 客户端：道具箱/导弹/香蕉 3D 模型（`Assets/Resources/Props/*`）；道具槽 HUD（中下，3D 模型旋转 + 名称 + `[Z]`）；命中打转/减速表现（「失控！」「减速中」）与约 2s toast；Z 键使用（autopilot 15 tick 自动） | `TickKart/Assets/Scripts/Game/ItemVisual.cs`、`ItemSlotPreview.cs`、`Hud.cs`、`NetworkRunner.cs` | 手感与提示正确（Unity EditMode 42 例；Unity 实机整局待补验） |
+| S3-8 | ✅ 已完成 — 热重载验收 + 4 人整局带道具验收：`test_hotfix` 双通道通过；`dod_s3.py` 4 客户端 2 圈整局（80 条事件 4 端一致、与服务端 `ROOM_EVENT` 对账）+ `items.lua` 热重载 3.0→1.0→恢复→写非法值拒绝保留旧值→恢复；两条 autopilot bot chaos 整局 `KCP_EVT_OK count=35 last_seq=35` | — | 比赛中 reload `items.lua` 数值生效；公网 v3 部署与 2 bot 含道具整局已验收通过（2026-12-21，脱敏记录见验收报告 §3.6）；Unity 4 人实机待用户补验（详见 `docs/superpowers/reports/2026-12-19-s3-acceptance.md`） |
 
 ### spec 展开时需敲定
 
