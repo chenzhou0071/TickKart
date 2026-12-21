@@ -6,9 +6,12 @@ namespace TickKart.EditModeTests
 {
     public class SnapshotBufferTests
     {
-        private static Protocol.KartState Kart(byte id, float x, float z, float yaw, float speed)
+        private static Protocol.KartState Kart(byte id, float x, float z, float yaw, float speed, byte item = 0)
         {
-            return new Protocol.KartState { Id = id, X = x, Y = 0f, Z = z, Yaw = yaw, Speed = speed, LastInputTick = 1 };
+            return new Protocol.KartState
+            {
+                Id = id, X = x, Y = 0f, Z = z, Yaw = yaw, Speed = speed, LastInputTick = 1, Item = item,
+            };
         }
 
         // 两帧之间按渲染时间（服务器估计 − 100ms）线性插值
@@ -72,7 +75,7 @@ namespace TickKart.EditModeTests
         public void RejectsOldTicksAndClampsBeforeFirst()
         {
             var buf = new SnapshotBuffer();
-            Assert.IsTrue(buf.Push(5, new[] { Kart(0, 1f, 2f, 0f, 0f) }, 1.0, 0.04f));
+            Assert.IsTrue(buf.Push(5, new[] { Kart(0, 1f, 2f, 0f, 0f, 7) }, 1.0, 0.04f));
             Assert.IsFalse(buf.Push(5, new[] { Kart(0, 9f, 9f, 0f, 0f) }, 1.0, 0.04f));
             Assert.IsFalse(buf.Push(4, new[] { Kart(0, 9f, 9f, 0f, 0f) }, 1.0, 0.04f));
             Assert.AreEqual(2, buf.Rejected);
@@ -83,6 +86,7 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(1, n);
             Assert.AreEqual(1f, sampled[0].X, 1e-4f);
             Assert.AreEqual(2f, sampled[0].Z, 1e-4f);
+            Assert.AreEqual(7, sampled[0].Item); // 单帧定格分支取该帧 Item
         }
 
         // S2：插值帧的离散字段取较早帧 a（避免名次/圈数随插值跳变）
@@ -96,7 +100,7 @@ namespace TickKart.EditModeTests
                 new Protocol.KartState
                 {
                     Id = 0, X = 0f, Y = 0f, Z = 0f, Yaw = 0f, Speed = 30f, LastInputTick = 11,
-                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 5, DriftCharge = 96,
+                    LapsDone = 1, Rank = 2, DriftState = 1, Flags = 5, DriftCharge = 96, Item = 2,
                 }
             }, 1.0, rtt);
             buf.Push(4, new[]
@@ -104,7 +108,7 @@ namespace TickKart.EditModeTests
                 new Protocol.KartState
                 {
                     Id = 0, X = 3f, Y = 0f, Z = 0f, Yaw = 0f, Speed = 30f, LastInputTick = 14,
-                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 6, DriftCharge = 200,
+                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 6, DriftCharge = 200, Item = 0,
                 }
             }, 1.1, rtt);
 
@@ -118,6 +122,7 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(1, sampled[0].DriftState);
             Assert.AreEqual(5, sampled[0].Flags);
             Assert.AreEqual(96, sampled[0].DriftCharge);
+            Assert.AreEqual(2, sampled[0].Item);
         }
 
         // S2：外推与定格帧取最新帧的离散字段
@@ -130,7 +135,7 @@ namespace TickKart.EditModeTests
                 new Protocol.KartState
                 {
                     Id = 0, X = 5f, Y = 0f, Z = 7f, Yaw = 0f, Speed = 30f, LastInputTick = 40,
-                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 3, DriftCharge = 77,
+                    LapsDone = 2, Rank = 1, DriftState = 2, Flags = 3, DriftCharge = 77, Item = 3,
                 }
             }, 1.0, 0.04f);
 
@@ -143,6 +148,7 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(2, sampled[0].DriftState);
             Assert.AreEqual(3, sampled[0].Flags);
             Assert.AreEqual(77, sampled[0].DriftCharge);
+            Assert.AreEqual(3, sampled[0].Item);
 
             buf.Sample(1.25, sampled); // >100ms 定格
             Assert.IsTrue(buf.NetworkWarning);
@@ -151,6 +157,7 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(2, sampled[0].LapsDone);
             Assert.AreEqual(3, sampled[0].Flags);
             Assert.AreEqual(77, sampled[0].DriftCharge);
+            Assert.AreEqual(3, sampled[0].Item);
         }
     }
 }

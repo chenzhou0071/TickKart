@@ -5,14 +5,14 @@ namespace TickKart.Sim
 {
     /// <summary>
     /// simcore 原生插件（TickKart/Assets/Plugins/SimCore/simcore.dll）的 P/Invoke 封装。
-    /// 与服务端/模拟核心共用同一份 C++ 源码（simcore/src/{sim,track}.cpp）。
+    /// 与服务端/模拟核心共用同一份 C++ 源码（simcore/src/{sim,track,items}.cpp）。
     /// 客户端 S2 运行时不跑本地预测，插件仅用于 EditMode 测试与后续预测模式。
     /// </summary>
     public static class SimNative
     {
         /// <summary>固定模拟步长 1/30s（与服务端 config.lua TICK_DT 一致）。</summary>
         public const float TickDt = 1f / 30f;
-        public const int KartStateSize = 55;
+        public const int KartStateSize = 72;
         public const int KartInputSize = 13;
         public const int TuningSize = 108;
         public const int TrackHeaderSize = 24;
@@ -26,7 +26,7 @@ namespace TickKart.Sim
 
         /// <summary>
         /// 推进 n 辆车一帧（默认 dt = 1/30）。
-        /// state: n×55B KartState（pack 1）；input: n×13B KartInput；
+        /// state: n×72B KartState（pack 1）；input: n×13B KartInput；
         /// trackBlob: TKT1（24B 头 + 12B×N 点）；tuningBlob: 27×f32=108B。
         /// 参数不合法抛 ArgumentException；原生返回非 0（如 dt 非法 rc=-2）抛 InvalidOperationException。
         /// </summary>
