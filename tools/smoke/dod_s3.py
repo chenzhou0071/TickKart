@@ -65,6 +65,7 @@ EVENT_NAMES = {EV_GET: "item_get", EV_USE: "item_use", EV_HIT: "hit"}
 
 TC_FLAG_SPIN = 0x10
 TC_FLAG_SLOW = 0x20
+TC_FLAG_STUN = 0x40
 
 # 热重载场景常量
 RELOAD_TIMEOUT_S = 2.5
@@ -503,7 +504,7 @@ class Driver:
         self.events = {}
         self.t_start = 0.0
         self.next_hello = 0.0
-        # 自动用道具（同 Task 11）：持 item!=0 && (flags&0x10)==0 计 15 tick 后一帧 buttons=2
+        # 自动用道具（同 Task 11）：持 item!=0 && 未受击（flags 0x10/0x40 均为 0）计 15 tick 后一帧 buttons=2
         self.item_ticks = 0
         self.item_pulse = False
 
@@ -637,7 +638,7 @@ def drive_race(drivers, timeout_s, stop_fn, on_tick, tick_hz=30.0):
                 d.next_hello = now + 0.3
             k = own_kart(d)
             buttons = 0
-            if k is not None and k["item"] != 0 and (k["flags"] & TC_FLAG_SPIN) == 0:
+            if k is not None and k["item"] != 0 and (k["flags"] & (TC_FLAG_SPIN | TC_FLAG_STUN)) == 0:
                 if d.item_pulse:
                     buttons = 2
                     d.item_pulse = False
@@ -999,7 +1000,7 @@ def test_full(items_path, orig, log):
                 if prev is not None and prev != 0 and k["item"] == 0:
                     obs["item_cleared"] = True
                 obs["prev_items"][kk] = k["item"]
-                if (k["flags"] & (TC_FLAG_SPIN | TC_FLAG_SLOW)) != 0:
+                if (k["flags"] & (TC_FLAG_SPIN | TC_FLAG_SLOW | TC_FLAG_STUN)) != 0:
                     obs["flags_0x30"] = True
             if last["missiles"]:
                 obs["missiles"] = True

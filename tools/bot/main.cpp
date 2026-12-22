@@ -626,8 +626,8 @@ int main(int argc, char** argv) {
                     thr_d = 0.0;
                     brk_d = 0.0;
                 }
-                // 自动用道具：持有且非打转（flags bit4=0x10）累计 15 个输入帧后，下一帧发单帧 Z 脉冲（bit1）
-                if (self && self->item != 0 && (self->flags & 0x10) == 0) {
+                // 自动用道具：持有且未受击（香蕉失控 bit4=0x10 / 导弹晕眩 bit6=0x40 期间不可用）累计 15 个输入帧后，下一帧发单帧 Z 脉冲（bit1）
+                if (self && self->item != 0 && (self->flags & (0x10 | 0x40)) == 0) {
                     if (auto_item_pulse) {
                         btn_u8 |= 2;
                         auto_item_pulse = false;
