@@ -128,6 +128,8 @@ namespace TickKart.Game
         private string _itemToast = "";
         private float _itemToastRemaining;
         private int _autoItemTicks;
+        private int _incomingMissileId = -1; // 本机被锁定的来袭导弹实体 id（-1=无）：他人 ITEM_USE 导弹目标为本站时记录，快照中消失/本地命中清除；S6 预警音效预留
+        private double _incomingMissileAt;   // 收到导弹锁定事件的本地时刻（调试/S6 音效预留）
 
         // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者；
         // 最后完赛者（all_finished）：弹窗按钮为「继续」，点击立刻显示战绩面板，展示期（coast_s 秒）到自动显示战绩面板
@@ -1201,6 +1203,23 @@ namespace TickKart.Game
                 _latestMissiles = missiles;
                 _latestBananas = bananas;
                 _hasSnapshotWorld = true;
+                // 来袭导弹预警：导弹从快照（命中/失效）消失即清除红边状态
+                if (_incomingMissileId >= 0)
+                {
+                    bool stillAlive = false;
+                    if (missiles != null)
+                    {
+                        for (int i = 0; i < missiles.Length; i++)
+                        {
+                            if (missiles[i].Id == _incomingMissileId)
+                            {
+                                stillAlive = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!stillAlive) _incomingMissileId = -1;
+                }
                 if (_itemVisual != null) _itemVisual.ApplySnapshot(boxMask, missiles, bananas, karts, (float)localNow);
             }
         }
@@ -1215,13 +1234,23 @@ namespace TickKart.Game
                 return;
             }
             Log($"[TK] ITEM_EVENT type={ev.Type} seq={ev.Seq} tick={ev.Tick} slot={ev.Slot} a={ev.A} b={ev.B} c={ev.C}");
+            // 导弹锁定预警：发射事件 c=目标槽位+1（0=无目标），slot=发射者；在 slot 过滤前记录目标为本站的来袭导弹
+            if (ev.Type == Protocol.EvtItemUse && ev.A == 2 && ev.C > 0 && (ev.C - 1) == _slot)
+            {
+                _incomingMissileId = ev.B;
+                _incomingMissileAt = Now;
+                Log($"[TK] incoming missile id={_incomingMissileId} from slot={ev.Slot}");
+            }
             if (ev.Slot != _slot) return;
             string toast = null;
             switch (ev.Type)
             {
                 case Protocol.EvtItemGet: toast = "获得 " + HudMath.ItemDisplayName(ev.B); break;
                 case Protocol.EvtItemUse: toast = "使用了 " + HudMath.ItemDisplayName(ev.A); break;
-                case Protocol.EvtHit: toast = "被 " + HudMath.ItemDisplayName(ev.A) + " 命中！"; break;
+                case Protocol.EvtHit:
+                    if (ev.A == 2 && _incomingMissileId == ev.C) _incomingMissileId = -1; // 命中瞬间切黑边，清除红边预警
+                    toast = "被 " + HudMath.ItemDisplayName(ev.A) + " 命中！";
+                    break;
             }
             if (!string.IsNullOrEmpty(toast))
             {
@@ -1250,6 +1279,8 @@ namespace TickKart.Game
             _itemToast = "";
             _itemToastRemaining = 0f;
             _autoItemTicks = 0;
+            _incomingMissileId = -1;
+            _incomingMissileAt = 0;
         }
 
         // ---------------- 插值渲染 / 观战 ----------------
@@ -1339,7 +1370,7 @@ namespace TickKart.Game
             return DefaultAnimal;
         }
 
-        /// <summary>按槽位配色 + 冻结的槽位动物实例化角色 prefab 挂到 KartView 根下本地零位零旋转；缺失/非法回退占位。</summary>
+        /// <summary>按槽位配色 + 冻结的槽位动物实例化角色 prefab 挂到 KartView Visual 节点下本地零位零旋转（随车模旋转/抖动/闪烁）；缺失/非法回退占位。</summary>
         private void AttachCharacter(KartView view, byte slot)
         {
             if (view == null) return;
@@ -1351,11 +1382,11 @@ namespace TickKart.Game
             if (prefab == null)
             {
                 Log($"[TK] character fallback slot={slot} prefab=Characters/{prefabName} (missing)");
-                PlaceholderRacer.CreatePart(view.transform, "CharacterPlaceholder",
+                PlaceholderRacer.CreatePart(view.VisualTransform, "CharacterPlaceholder",
                     new Vector3(0f, 0.78f, -0.05f), new Vector3(0.5f, 0.7f, 0.45f), SlotColors[colorIdx]);
                 return;
             }
-            GameObject character = Instantiate(prefab, view.transform);
+            GameObject character = Instantiate(prefab, view.VisualTransform);
             character.name = "Character_" + prefabName;
             character.transform.localPosition = Vector3.zero;
             character.transform.localRotation = Quaternion.identity;
@@ -1549,6 +1580,11 @@ namespace TickKart.Game
                     hm.ItemHeld = k.Item;
                     hm.Spinning = (k.Flags & 0x10) != 0;
                     hm.Slowed = (k.Flags & 0x20) != 0;
+                    hm.Stunned = (k.Flags & 0x40) != 0;
+                    // 黑边/红边只给本人（被命中者/被锁定者），观战/他人不显示
+                    bool localView = !_spectating && !_raceOver && _slot >= 0 && viewSlot == _slot;
+                    hm.HitFlash = localView && (k.Flags & (0x10 | 0x40)) != 0;
+                    hm.IncomingMissile = localView && _incomingMissileId >= 0;
                     hm.ItemToast = _itemToast;
                     hm.ItemToastRemaining = _itemToastRemaining;
                 }
@@ -1564,6 +1600,9 @@ namespace TickKart.Game
                     hm.ItemHeld = 0;
                     hm.Spinning = false;
                     hm.Slowed = false;
+                    hm.Stunned = false;
+                    hm.HitFlash = false;
+                    hm.IncomingMissile = false;
                     hm.ItemToast = "";
                     hm.ItemToastRemaining = 0f;
                 }
@@ -1585,6 +1624,9 @@ namespace TickKart.Game
                 hm.ItemHeld = 0;
                 hm.Spinning = false;
                 hm.Slowed = false;
+                hm.Stunned = false;
+                hm.HitFlash = false;
+                hm.IncomingMissile = false;
                 hm.ItemToast = "";
                 hm.ItemToastRemaining = 0f;
             }

@@ -13,7 +13,9 @@ namespace TickKart.Game
     /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
     /// 无快照/网络告警显示「等待数据...」。
     /// 底部中央 96×96 道具槽（空槽暗框；持有高亮边框 + 框内旋转 3D 模型预览 + 框下方中文名 + [Z] 角标，观战不显 [Z]）；
-    /// Spinning/Slowed 在槽上方提示「失控！」「减速中」；ItemToast 在槽上方约 2 s 淡出。
+    /// Spinning/Slowed/Stunned 在槽上方提示「失控！」「减速中」「眩晕！」；ItemToast 在槽上方约 2 s 淡出；
+    /// 全屏受击/预警边缘遮罩（最底层，仅本机非观战）：HitFlash 半透明黑色径向暗角（黑边），
+    /// IncomingMissile 且未命中时红色边缘闪烁（命中切黑边，导弹消失清除）。
     /// </summary>
     public sealed class Hud : MonoBehaviour
     {
@@ -34,6 +36,7 @@ namespace TickKart.Game
         private Texture2D _bgTex;
         private Texture2D _dialTex;
         private Texture2D _needleTex;
+        private Texture2D _vignetteTex;
         private bool _built;
         private GUIStyle _hudText, _timerStyle, _bigText, _midText, _titleText, _spectateStyle;
         private GUIStyle _dialLabel, _dialValue, _revStyle, _tableHeader, _tableCell, _warnStyle;
@@ -61,6 +64,9 @@ namespace TickKart.Game
         {
             if (Model == null) return;
             EnsureBuilt();
+
+            // 全屏边缘遮罩先画（最底层，不遮挡 HUD 文字/面板）
+            if (Model.RaceVisible && Model.RaceEnd == null) DrawScreenEdgeOverlay();
 
             if (Model.RaceVisible)
             {
@@ -121,6 +127,30 @@ namespace TickKart.Game
             {
                 DrawResults(Model.RaceEnd);
             }
+        }
+
+        /// <summary>
+        /// 本机屏幕边缘遮罩：受击窗口内（HitFlash）半透明黑色径向暗角/黑边；
+        /// 被导弹锁定且尚未命中（IncomingMissile）时红色边缘闪烁；命中瞬间黑边优先（红切黑）。
+        /// NetworkRunner 已保证观战/他人视角下两标志为 false。
+        /// </summary>
+        private void DrawScreenEdgeOverlay()
+        {
+            bool hit = Model.HitFlash;
+            bool incoming = !hit && Model.IncomingMissile;
+            if (!hit && !incoming) return;
+            Color old = GUI.color;
+            if (hit)
+            {
+                GUI.color = new Color(0f, 0f, 0f, 0.62f);
+            }
+            else
+            {
+                float blink = Mathf.PingPong(Time.unscaledTime * 7f, 1f);
+                GUI.color = new Color(1f, 0.12f, 0.10f, Mathf.Lerp(0.25f, 0.85f, blink));
+            }
+            GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), _vignetteTex, ScaleMode.StretchToFill, true);
+            GUI.color = old;
         }
 
         private void DrawFinishPopup()
@@ -300,10 +330,14 @@ namespace TickKart.Game
                 }
             }
 
-            if (Model.Spinning || Model.Slowed)
+            if (Model.Stunned || Model.Spinning || Model.Slowed)
             {
-                string status = Model.Spinning && Model.Slowed ? "失控！ 减速中" : (Model.Spinning ? "失控！" : "减速中");
-                _itemStatusStyle.normal.textColor = Model.Spinning ? new Color(1f, 0.35f, 0.28f) : new Color(1f, 0.78f, 0.30f);
+                string status;
+                if (Model.Stunned) status = Model.Slowed ? "眩晕！ 减速中" : "眩晕！";
+                else if (Model.Spinning && Model.Slowed) status = "失控！ 减速中";
+                else if (Model.Spinning) status = "失控！";
+                else status = "减速中";
+                _itemStatusStyle.normal.textColor = (Model.Stunned || Model.Spinning) ? new Color(1f, 0.35f, 0.28f) : new Color(1f, 0.78f, 0.30f);
                 GUI.Label(new Rect(x - 100f, y - 34f, slotSize + 200f, 28f), status, _itemStatusStyle);
             }
 
@@ -395,6 +429,7 @@ namespace TickKart.Game
             _bgTex.Apply();
             _dialTex = BuildDialTexture((int)DialSize);
             _needleTex = BuildNeedleTexture();
+            _vignetteTex = BuildVignetteTexture(128);
 
             _hudText = MakeStyle(22, FontStyle.Bold, TextAnchor.UpperLeft);
             _timerStyle = MakeStyle(24, FontStyle.Bold, TextAnchor.MiddleCenter);
@@ -516,6 +551,33 @@ namespace TickKart.Game
             return tex;
         }
 
+        /// <summary>生成 128×128 径向边缘遮罩（RGB 白、Alpha 中心 0 → 四边 1），拉伸全屏后由 GUI.color 染色（黑边/红边）。</summary>
+        private static Texture2D BuildVignetteTexture(int size)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            var px = new Color32[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float nx = (x + 0.5f) / size * 2f - 1f;
+                    float ny = (y + 0.5f) / size * 2f - 1f;
+                    // 取球面/方框混合距离：四边中点与四角均达到最强暗角，向中心平滑淡出
+                    float edge = Mathf.Max(Mathf.Abs(nx), Mathf.Abs(ny));
+                    float radial = Mathf.Sqrt(nx * nx + ny * ny) / 1.41421356f;
+                    float d = Mathf.Max(edge, radial);
+                    float a = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.52f, 1f, d));
+                    a *= a;
+                    px[y * size + x] = new Color32(255, 255, 255, (byte)Mathf.RoundToInt(Mathf.Clamp01(a) * 255f));
+                }
+            }
+            tex.SetPixels32(px);
+            tex.Apply();
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            return tex;
+        }
+
         private void OnDestroy()
         {
             if (_itemPreview != null)
@@ -526,6 +588,7 @@ namespace TickKart.Game
             if (_bgTex != null) Destroy(_bgTex);
             if (_dialTex != null) Destroy(_dialTex);
             if (_needleTex != null) Destroy(_needleTex);
+            if (_vignetteTex != null) Destroy(_vignetteTex);
             if (_font != null) Destroy(_font);
         }
     }

@@ -62,8 +62,11 @@ namespace TickKart.Game
         public byte ItemHeld;          // 道具槽 0=空 1=加速 2=追踪导弹 3=香蕉（本机或观战目标）
         public string ItemToast = "";  // 道具事件提示（ItemToastRemaining>0 时在道具槽上方显示）
         public float ItemToastRemaining; // 秒，>0 显示
-        public bool Spinning;          // 快照 flags bit4：被打转（失控！）
+        public bool Spinning;          // 快照 flags bit4：香蕉失控中（车模顺时针旋转）
         public bool Slowed;            // 快照 flags bit5：减速中
+        public bool Stunned;           // 快照 flags bit6：导弹原地晕眩中
+        public bool HitFlash;          // 本机（非观战）受击窗口内：屏幕半透明黑色径向暗角（黑边）
+        public bool IncomingMissile;   // 本机（非观战）被导弹锁定：屏幕红色边缘闪烁（导弹从快照消失即清除）
     }
 
     /// <summary>小地图上一辆参赛车的位置/朝向（NetworkRunner 从插值快照填充）。</summary>
