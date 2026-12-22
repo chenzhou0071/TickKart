@@ -20,7 +20,7 @@ skynet.start(function()
         and core.ITEM_BANANA_SIZE == 16, "ITEM_*_SIZE")
     assert(core.ITEMS_CONFIG_SIZE == 64, "ITEMS_CONFIG_SIZE")
     assert(core.MISSILE_WORLD_SIZE == 160 and core.BANANA_WORLD_SIZE == 128, "WORLD_SIZE")
-    assert(core.FLAG_SPIN == 0x10 and core.FLAG_SLOW == 0x20, "FLAG_*")
+    assert(core.FLAG_SPIN == 0x10 and core.FLAG_SLOW == 0x20 and core.FLAG_STUN == 0x40, "FLAG_*")
 
     -- Tuning 表必须覆盖 sim.h 的全部 27 个字段且顺序固定
     local fields = {
@@ -194,12 +194,10 @@ skynet.start(function()
     assert(hcnt == 1 and #hits == 1 + 4, "one hit blob")
     assert(hsrc == core.ITEM_MISSILE and hatt == 0 and htgt == 1 and heid == 7, "missile hit fields")
     local k1 = unpack_state(nk2, 1 + core.STATE_SIZE)
-    assert(math.abs(k1.speed - 10 * items.MISSILE_SLOW_FACTOR) < 1e-3, "missile hit slow speed")
-    assert(math.abs(k1.spin_t - items.MISSILE_SPIN_S) < 1e-4, "missile hit spin_t")
-    assert(math.abs(k1.slow_t - items.MISSILE_SLOW_S) < 1e-4, "missile hit slow_t")
-    assert(math.abs(k1.slow_factor - items.MISSILE_SLOW_FACTOR) < 1e-4, "missile hit slow_factor")
-    assert(math.abs(k1.spin_rate - 2 * math.pi * items.SPIN_TURNS / items.MISSILE_SPIN_S) < 1e-3,
-        "missile hit spin_rate")
+    assert(math.abs(k1.speed) < 1e-3, "missile hit stun zeroes speed")
+    assert(math.abs(k1.spin_t + items.MISSILE_SPIN_S) < 1e-4, "missile hit stun spin_t (negative)")
+    assert(k1.spin_rate == 0, "missile hit spin_rate")
+    assert(k1.slow_t == 0 and k1.slow_factor == 1, "missile hit no slow")
     -- 香蕉在 (5,0)：车 0 是放置者（在原点不受影响），车 1 在 (5,0) 命中
     local b_slot = string.pack("<BBBBfff", 9, 0, 1, 0, 5.0, 0, 0)
     local b_world2 = b_slot .. string.rep("\0", (core.ITEM_MAX_BANANAS - 1) * core.ITEM_BANANA_SIZE)
@@ -213,6 +211,7 @@ skynet.start(function()
     local bk1 = unpack_state(nk3, 1 + core.STATE_SIZE)
     assert(math.abs(bk1.speed - 10 * items.BANANA_SLOW_FACTOR) < 1e-3, "banana hit slow speed")
     assert(math.abs(bk1.spin_t - items.BANANA_SPIN_S) < 1e-4, "banana hit spin_t")
+    assert(bk1.spin_rate == 0, "banana hit spin_rate")
     assert(math.abs(bk1.slow_t - items.BANANA_SLOW_S) < 1e-4, "banana hit slow_t")
     assert(math.abs(bk1.slow_factor - items.BANANA_SLOW_FACTOR) < 1e-4, "banana hit slow_factor")
     -- 香蕉放在放置者脚下（车 0 在原点）永久不伤放置者

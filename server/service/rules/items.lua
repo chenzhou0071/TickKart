@@ -10,17 +10,17 @@ M.BOX_RESPAWN_S = 3.0
 M.MISSILE_SPEED = 55.0
 M.MISSILE_TURN_RATE = 2.2
 M.MISSILE_HIT_RADIUS = 1.8
-M.MISSILE_SPIN_S = 1.0
-M.MISSILE_SLOW_S = 1.5
-M.MISSILE_SLOW_FACTOR = 0.4
+M.MISSILE_SPIN_S = 1.35 -- 导弹命中原地晕眩秒数（字段沿用旧名）
+M.MISSILE_SLOW_S = 1.5   -- 兼容保留字段（导弹命中不再减速）
+M.MISSILE_SLOW_FACTOR = 0.4 -- 兼容保留字段（导弹命中不再减速）
 M.MISSILE_LAUNCH_FORWARD_M = 1.5
 M.BANANA_MAX_PER_OWNER = 2.0 -- 整数 1..8，float 存储
 M.BANANA_HIT_RADIUS = 1.6
-M.BANANA_SPIN_S = 1.4
-M.BANANA_SLOW_S = 1.5
+M.BANANA_SPIN_S = 1.2    -- 香蕉命中失控秒数（逻辑朝向不变，客户端模型顺时针旋转）
+M.BANANA_SLOW_S = 1.4
 M.BANANA_SLOW_FACTOR = 0.3
 M.BANANA_DROP_BACK_M = 1.5
-M.SPIN_TURNS = 2.0
+M.SPIN_TURNS = 2.0       -- 兼容保留字段（视觉整圈数由客户端定义）
 
 -- 名次权重表（规格 4.1）：领先/中游/落后三段，每段 boost/missile/banana 权重。
 M.DRAW = {

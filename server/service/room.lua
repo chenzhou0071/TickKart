@@ -398,12 +398,12 @@ tick = function()
 			eff_inputs[i] = slot_input[i]
 		end
 	end
-	-- 道具使用阶段（sim_step 之前，按槽升序）：活跃 + 按下边沿 + 有道具 + 未打转
+	-- 道具使用阶段（sim_step 之前，按槽升序）：活跃 + 按下边沿 + 有道具 + 未受击（香蕉失控/导弹晕眩中不可用道具）
 	for i = 1, n do
 		local btn = (eff_inputs[i] and eff_inputs[i].buttons) or 0
 		local k = karts[i]
 		if (active_mask & (1 << (i - 1))) ~= 0 and prev_item_btn[i] ~= true
-			and (btn & 2) ~= 0 and (k.item or 0) ~= 0 and (k.spin_t or 0) <= 0 then
+			and (btn & 2) ~= 0 and (k.item or 0) ~= 0 and (k.spin_t or 0) == 0 then
 			local it = k.item
 			if it == items.ITEM_BOOST then
 				k.item = 0
@@ -420,7 +420,18 @@ tick = function()
 					missiles_blob = mnew
 					k.item = 0
 					next_entity_id = next_entity_id % 255 + 1
-					ev_list[#ev_list + 1] = { type = race.EVENT_ITEM_USE, slot = i - 1, a = 2, b = eid, c = 0 }
+					-- 从新导弹槽读锁定目标：c = target + 1（0 表示无目标），供客户端给被锁定者显示红边预警
+					local use_c = 0
+					for s = 0, core.ITEM_MAX_MISSILES - 1 do
+						local off = s * core.ITEM_MISSILE_SIZE
+						if #mnew >= off + core.ITEM_MISSILE_SIZE and mnew:byte(off + 1) == eid
+							and mnew:byte(off + 3) ~= 0 then
+							local tgt = string.unpack("<b", mnew, off + 17)
+							if tgt >= 0 then use_c = tgt + 1 end
+							break
+						end
+					end
+					ev_list[#ev_list + 1] = { type = race.EVENT_ITEM_USE, slot = i - 1, a = 2, b = eid, c = use_c }
 				end
 			elseif it == items.ITEM_BANANA then
 				local eid = next_entity_id
@@ -506,7 +517,8 @@ tick = function()
 		if ev.type == race.EVENT_ITEM_GET then
 			skynet.error(string.format("ROOM_EVENT item_get slot=%d box=%d item=%d", ev.slot, ev.a, ev.b))
 		elseif ev.type == race.EVENT_ITEM_USE then
-			skynet.error(string.format("ROOM_EVENT item_use slot=%d item=%d entity=%d", ev.slot, ev.a, ev.b))
+			skynet.error(string.format("ROOM_EVENT item_use slot=%d item=%d entity=%d c=%d",
+				ev.slot, ev.a, ev.b, ev.c or 0))
 		elseif ev.type == race.EVENT_HIT then
 			skynet.error(string.format("ROOM_EVENT hit slot=%d source=%d attacker=%d entity=%d",
 				ev.slot, ev.a, ev.b, ev.c))

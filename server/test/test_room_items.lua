@@ -281,7 +281,7 @@ skynet.start(function()
 	--    命中 slot1（目标=除自己外进度最大，平局小下标）
 	send_input(pids[1], 2)
 	wait_event(tokens[1], function(ev)
-		return ev.type == 2 and ev.slot == 0 and ev.a == 2 and ev.b == 1 and ev.c == 0
+		return ev.type == 2 and ev.slot == 0 and ev.a == 2 and ev.b == 1 and ev.c == 2
 	end, 300, "missile1 use")
 	local missile_snap = wait_snapshot(function(x)
 		return #x.missiles >= 1 and x.missiles[1].id == 1 and x.missiles[1].owner == 0
@@ -293,7 +293,7 @@ skynet.start(function()
 		return ev.type == 3 and ev.slot == 1 and ev.a == 2 and ev.b == 0 and ev.c == 1
 	end, 400, "missile1 hit")
 	local hit1_snap = wait_snapshot(function(x)
-		return x.tick >= hit1.tick and x.karts[1] and ((x.karts[1].flags & 0x30) == 0x30)
+		return x.tick >= hit1.tick and x.karts[1] and ((x.karts[1].flags & 0x70) == 0x40)
 	end, 300, "slot1 hit flags")
 	assert(hit1_snap.karts[1].item == 1, "slot1 still holds boost after hit")
 
@@ -330,14 +330,14 @@ skynet.start(function()
 		return ev.type == 3 and ev.slot == 2 and ev.a == 3 and ev.b == 3 and ev.c == 2
 	end, 300, "banana hit")
 	local hit2_snap = wait_snapshot(function(x)
-		return x.tick >= hit2.tick and x.karts[2] and ((x.karts[2].flags & 0x30) == 0x30)
+		return x.tick >= hit2.tick and x.karts[2] and ((x.karts[2].flags & 0x70) == 0x30)
 	end, 300, "slot2 hit flags")
 	assert(#hit2_snap.bananas == 0, "banana removed after hit")
 
 	-- 4) 等待 slot1 打转/减速恢复（flags bit4/bit5 清零）后使用 Boost：
 	--    USE a=1 b=0 -> 同 tick 拾 box2；sim 推力使 slot1 前进变名次1 -> 重拾按 lead 抽到导弹2
 	wait_snapshot(function(x)
-		return x.karts[1] and x.tick > hit1_snap.tick and ((x.karts[1].flags & 0x30) == 0)
+		return x.karts[1] and x.tick > hit1_snap.tick and ((x.karts[1].flags & 0x70) == 0)
 	end, 600, "slot1 recovered")
 	send_input(pids[2], 2)
 	wait_event(tokens[1], function(ev)
@@ -367,7 +367,7 @@ skynet.start(function()
 	-- Boost 刚起步（低速滑行）：第二枚导弹（eid=3）追上 slot1；同 tick slot0 重拾 box1，名次2 -> mid -> boost1
 	send_input(pids[1], 2)
 	wait_event(tokens[1], function(ev)
-		return ev.type == 2 and ev.slot == 0 and ev.a == 2 and ev.b == 3 and ev.c == 0
+		return ev.type == 2 and ev.slot == 0 and ev.a == 2 and ev.b == 3 and ev.c == 2
 	end, 300, "missile2 use")
 	send_input(pids[1], 0)
 	wait_event(tokens[1], function(ev)
@@ -405,11 +405,14 @@ skynet.start(function()
 		if ev.type == 1 then
 			assert(ev.a >= 1 and ev.a <= 16 and ev.b >= 1 and ev.b <= 3 and ev.c == 0, "get fields @" .. i)
 		elseif ev.type == 2 then
-			assert(ev.a >= 1 and ev.a <= 3 and ev.c == 0, "use fields @" .. i)
+			assert(ev.a >= 1 and ev.a <= 3, "use fields @" .. i)
 			if ev.a == 1 then
-				assert(ev.b == 0, "boost entity must be 0 @" .. i)
-			else
+				assert(ev.b == 0 and ev.c == 0, "boost entity/c must be 0 @" .. i)
+			elseif ev.a == 2 then
 				assert(ev.b >= 1 and ev.b <= 255, "use entity id @" .. i)
+				assert(ev.c >= 0 and ev.c <= 4 and ev.c ~= ev.slot + 1, "missile target slot @" .. i)
+			else
+				assert(ev.b >= 1 and ev.b <= 255 and ev.c == 0, "banana entity id/c @" .. i)
 			end
 		elseif ev.type == 3 then
 			assert(ev.a == 2 or ev.a == 3, "hit source @" .. i)
@@ -455,10 +458,10 @@ skynet.start(function()
 	assert(count(function(e) return e.type == 1 and e.slot == 3 and e.a == 4 and e.b == 3 end) == 2,
 		"slot3 box4 banana x2")
 	-- 使用与命中序列
-	assert(has(function(e) return e.type == 2 and e.slot == 0 and e.a == 2 and e.b == 1 end), "use missile1")
-	assert(has(function(e) return e.type == 2 and e.slot == 3 and e.a == 3 and e.b == 2 end), "use banana")
-	assert(has(function(e) return e.type == 2 and e.slot == 1 and e.a == 1 and e.b == 0 end), "use boost")
-	assert(has(function(e) return e.type == 2 and e.slot == 0 and e.a == 2 and e.b == 3 end), "use missile2")
+	assert(has(function(e) return e.type == 2 and e.slot == 0 and e.a == 2 and e.b == 1 and e.c == 2 end), "use missile1")
+	assert(has(function(e) return e.type == 2 and e.slot == 3 and e.a == 3 and e.b == 2 and e.c == 0 end), "use banana")
+	assert(has(function(e) return e.type == 2 and e.slot == 1 and e.a == 1 and e.b == 0 and e.c == 0 end), "use boost")
+	assert(has(function(e) return e.type == 2 and e.slot == 0 and e.a == 2 and e.b == 3 and e.c == 2 end), "use missile2")
 	assert(has(function(e) return e.type == 3 and e.slot == 1 and e.a == 2 and e.b == 0 and e.c == 1 end), "hit missile1")
 	assert(has(function(e) return e.type == 3 and e.slot == 2 and e.a == 3 and e.b == 3 and e.c == 2 end), "hit banana")
 	assert(has(function(e) return e.type == 3 and e.slot == 1 and e.a == 2 and e.b == 0 and e.c == 3 end), "hit missile2")

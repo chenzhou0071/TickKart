@@ -134,15 +134,18 @@ local function charge_byte(k, charge_time)
 end
 
 -- n×31B：<BfffffI4BBBBBB（不含外层 u32 tick + u8 n）；charge_time 缺省 1.2 与默认 tuning 一致
--- flags 写入前重算 bit4/bit5：spin_t>0 → 0x10，slow_t>0 → 0x20（命中当 tick 快照即时带位）
+-- flags 写入前重算 bit4/bit5/bit6：spin_t>0 → 0x10（香蕉失控），slow_t>0 → 0x20（减速），
+-- spin_t<0 → 0x40（导弹晕眩）；命中当 tick 快照即时带位
 function M.pack_snapshot_karts(karts, n, charge_time)
 	charge_time = charge_time or 1.2
 	local parts = {}
 	for i = 1, n do
 		local k = karts[i]
-		local fl = (k.flags or 0) & ~0x30
-		if (k.spin_t or 0) > 0 then fl = fl | 0x10 end
+		local fl = (k.flags or 0) & ~0x70
+		local spin_t = k.spin_t or 0
+		if spin_t > 0 then fl = fl | 0x10 end
 		if (k.slow_t or 0) > 0 then fl = fl | 0x20 end
+		if spin_t < 0 then fl = fl | 0x40 end
 		parts[i] = string.pack("<BfffffI4BBBBBB",
 			k.id or (i - 1), k.x, k.y or 0, k.z, k.yaw, k.speed or 0,
 			k.last_input_tick or 0, k.laps_done or 0, k.rank or i, k.drift_state or 0, fl,

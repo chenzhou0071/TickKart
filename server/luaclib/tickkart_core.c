@@ -303,5 +303,6 @@ int luaopen_tickkart_core(lua_State* L) {
     set_int(L, "BANANA_WORLD_SIZE", BANANA_WORLD_SIZE);
     set_int(L, "FLAG_SPIN", TC_FLAG_SPIN);
     set_int(L, "FLAG_SLOW", TC_FLAG_SLOW);
+    set_int(L, "FLAG_STUN", TC_FLAG_STUN);
     return 1;
 }

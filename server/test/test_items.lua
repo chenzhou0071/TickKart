@@ -40,6 +40,10 @@ skynet.start(function()
         assert(type(items[expect_fields[i]]) == "number", "default field " .. expect_fields[i])
     end
     assert(items.version == 1, "version")
+    assert(items.MISSILE_SPIN_S == 1.35, "default missile stun seconds")
+    assert(items.BANANA_SPIN_S == 1.2, "default banana spin seconds")
+    assert(items.BANANA_SLOW_S == 1.4, "default banana slow seconds")
+    assert(items.BANANA_SLOW_FACTOR == 0.3, "default banana slow factor")
     assert(type(items.DRAW) == "table", "DRAW table")
     -- 默认权重表（spec 4.1）
     assert(items.DRAW.lead.boost == 30 and items.DRAW.lead.missile == 30 and items.DRAW.lead.banana == 40, "DRAW.lead")
