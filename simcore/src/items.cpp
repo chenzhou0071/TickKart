@@ -219,8 +219,6 @@ int tc_items_advance(ItemMissile* missiles, int mcap, ItemBanana* bananas, int b
     const float max_turn = cfg->MISSILE_TURN_RATE * dt;
     const float m_r2 = cfg->MISSILE_HIT_RADIUS * cfg->MISSILE_HIT_RADIUS;
     const float b_r2 = cfg->BANANA_HIT_RADIUS * cfg->BANANA_HIT_RADIUS;
-    const float missile_rate = kTwoPi * cfg->SPIN_TURNS / cfg->MISSILE_SPIN_S;
-    const float banana_rate = kTwoPi * cfg->SPIN_TURNS / cfg->BANANA_SPIN_S;
 
     // 先处理全部导弹
     for (int i = 0; i < mcap; ++i) {
@@ -247,8 +245,7 @@ int tc_items_advance(ItemMissile* missiles, int mcap, ItemBanana* bananas, int b
             const float dx = karts[t].x - m.x;
             const float dz = karts[t].z - m.z;
             if (dx * dx + dz * dz <= m_r2) {
-                tc_items_apply_hit(&karts[t], cfg->MISSILE_SPIN_S, cfg->MISSILE_SLOW_S,
-                                   cfg->MISSILE_SLOW_FACTOR, missile_rate);
+                tc_items_apply_stun(&karts[t], cfg->MISSILE_SPIN_S);
                 if (*out_n < out_cap) {
                     ItemHit& hit = out[*out_n];
                     hit.source = TC_ITEM_MISSILE;
@@ -273,8 +270,8 @@ int tc_items_advance(ItemMissile* missiles, int mcap, ItemBanana* bananas, int b
             const float dx = karts[j].x - b.x;
             const float dz = karts[j].z - b.z;
             if (dx * dx + dz * dz <= b_r2) {
-                tc_items_apply_hit(&karts[j], cfg->BANANA_SPIN_S, cfg->BANANA_SLOW_S,
-                                   cfg->BANANA_SLOW_FACTOR, banana_rate);
+                tc_items_apply_banana(&karts[j], cfg->BANANA_SPIN_S, cfg->BANANA_SLOW_S,
+                                      cfg->BANANA_SLOW_FACTOR);
                 if (*out_n < out_cap) {
                     ItemHit& hit = out[*out_n];
                     hit.source = TC_ITEM_BANANA;
@@ -291,7 +288,24 @@ int tc_items_advance(ItemMissile* missiles, int mcap, ItemBanana* bananas, int b
     return 0;
 }
 
-void tc_items_apply_hit(KartState* k, float spin_s, float slow_s, float slow_factor, float spin_rate) {
+void tc_items_apply_stun(KartState* k, float stun_s) {
+    if (!k) return;
+    k->speed = 0.f;
+    k->drift_state = 0;
+    k->drift_t = 0.f;
+    k->boost_t = 0.f;
+    k->drift_dir = 0;
+    k->drift_charge = 0;
+    k->slip = 0.f;
+    // spin_t < 0 编码导弹晕眩剩余秒（绝对值）；已有晕眩取较长者，同时清掉香蕉失控与减速尾巴
+    const float old_stun = k->spin_t < 0.f ? -k->spin_t : 0.f;
+    k->spin_t = -std::fmax(old_stun, stun_s);
+    k->spin_rate = 0.f;
+    k->slow_t = 0.f;
+    k->slow_factor = 1.f;
+}
+
+void tc_items_apply_banana(KartState* k, float spin_s, float slow_s, float slow_factor) {
     if (!k) return;
     k->speed *= slow_factor;
     k->drift_state = 0;
@@ -300,8 +314,11 @@ void tc_items_apply_hit(KartState* k, float spin_s, float slow_s, float slow_fac
     k->drift_dir = 0;
     k->drift_charge = 0;
     k->slip = 0.f;
-    k->spin_t = std::fmax(k->spin_t, spin_s);
-    k->spin_rate = spin_rate;
+    // spin_t > 0 编码香蕉失控剩余秒（逻辑朝向不变，仅客户端模型旋转）；晕眩中不打断晕眩
+    if (k->spin_t >= 0.f) {
+        k->spin_t = std::fmax(k->spin_t, spin_s);
+    }
+    k->spin_rate = 0.f;
     const float old_factor = (k->slow_t > 0.f) ? k->slow_factor : 1.f;
     k->slow_factor = std::fmin(old_factor, slow_factor);
     k->slow_t = std::fmax(k->slow_t, slow_s);

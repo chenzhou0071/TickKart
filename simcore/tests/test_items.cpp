@@ -18,14 +18,14 @@ ItemConfig MakeConfig() {
     c.MISSILE_SPEED = 40.0f;
     c.MISSILE_TURN_RATE = 2.2f;
     c.MISSILE_HIT_RADIUS = 1.8f;
-    c.MISSILE_SPIN_S = 1.0f;
+    c.MISSILE_SPIN_S = 1.35f;
     c.MISSILE_SLOW_S = 1.5f;
     c.MISSILE_SLOW_FACTOR = 0.4f;
     c.MISSILE_LAUNCH_FORWARD_M = 1.5f;
     c.BANANA_MAX_PER_OWNER = 2.0f;
     c.BANANA_HIT_RADIUS = 1.6f;
-    c.BANANA_SPIN_S = 1.4f;
-    c.BANANA_SLOW_S = 1.5f;
+    c.BANANA_SPIN_S = 1.2f;
+    c.BANANA_SLOW_S = 1.4f;
     c.BANANA_SLOW_FACTOR = 0.3f;
     c.BANANA_DROP_BACK_M = 1.5f;
     c.SPIN_TURNS = 2.0f;
@@ -123,6 +123,7 @@ TEST(ItemsSize, StructSizesOffsetsAndConstants) {
     EXPECT_EQ(8, TC_ITEM_MAX_BANANAS);
     EXPECT_EQ(0x10, TC_FLAG_SPIN);
     EXPECT_EQ(0x20, TC_FLAG_SLOW);
+    EXPECT_EQ(0x40, TC_FLAG_STUN);
 }
 
 TEST(ItemsConfig, ValidAndInvalidFields) {
@@ -534,11 +535,11 @@ TEST(ItemsMissile, AdvanceStraightHitsTargetWithExactValues) {
     EXPECT_NEAR(7.f * step, m[0].z, 1e-4f);
 
     const KartState& k = karts[1];
-    EXPECT_NEAR(8.f, k.speed, 1e-5f);  // 20 * 0.4
-    EXPECT_FLOAT_EQ(1.0f, k.spin_t);
-    EXPECT_NEAR(kTwoPi * cfg.SPIN_TURNS / cfg.MISSILE_SPIN_S, k.spin_rate, 1e-4f);  // 4π
-    EXPECT_FLOAT_EQ(1.5f, k.slow_t);
-    EXPECT_FLOAT_EQ(0.4f, k.slow_factor);
+    EXPECT_FLOAT_EQ(0.f, k.speed);  // 导弹：原地晕眩，速度清零且不再减速
+    EXPECT_FLOAT_EQ(-1.35f, k.spin_t);
+    EXPECT_FLOAT_EQ(0.f, k.spin_rate);
+    EXPECT_FLOAT_EQ(0.f, k.slow_t);
+    EXPECT_FLOAT_EQ(1.f, k.slow_factor);
     EXPECT_EQ(0, (int)k.drift_state);
     EXPECT_FLOAT_EQ(0.f, k.drift_t);
     EXPECT_FLOAT_EQ(0.f, k.boost_t);
@@ -657,7 +658,8 @@ TEST(ItemsMissile, AdvanceHitsOnlyLockedTarget) {
     ASSERT_EQ(1, n);
     EXPECT_EQ(1, (int)hits[0].target);
     EXPECT_EQ(0, (int)karts[2].spin_t);
-    EXPECT_FLOAT_EQ(8.f, karts[1].speed);
+    EXPECT_FLOAT_EQ(0.f, karts[1].speed);
+    EXPECT_FLOAT_EQ(-1.35f, karts[1].spin_t);
 }
 
 TEST(ItemsMissile, AdvanceCanBeOutrunInSharpTurnButPersistsWithoutRangeLimit) {
@@ -853,9 +855,9 @@ TEST(ItemsBanana, AdvanceNeverHitsOwnerAndHitsOther) {
     EXPECT_EQ(0, (int)b[0].active);
     EXPECT_NEAR(101.f * kDt, b[0].age, 1e-3f);  // 先 age+=dt 再判定
     EXPECT_NEAR(6.f, karts[1].speed, 1e-5f);   // 20 * 0.3
-    EXPECT_FLOAT_EQ(1.4f, karts[1].spin_t);
-    EXPECT_NEAR(kTwoPi * cfg.SPIN_TURNS / cfg.BANANA_SPIN_S, karts[1].spin_rate, 1e-4f);
-    EXPECT_FLOAT_EQ(1.5f, karts[1].slow_t);
+    EXPECT_FLOAT_EQ(1.2f, karts[1].spin_t);
+    EXPECT_FLOAT_EQ(0.f, karts[1].spin_rate);
+    EXPECT_FLOAT_EQ(1.4f, karts[1].slow_t);
     EXPECT_FLOAT_EQ(0.3f, karts[1].slow_factor);
 }
 
@@ -935,11 +937,12 @@ TEST(ItemsHit, AdvanceMissileThenBananaSameTickStacking) {
     EXPECT_EQ(0, (int)m[0].active);
     EXPECT_EQ(0, (int)b[0].active);
     const KartState& k = karts[1];
-    EXPECT_NEAR(2.4f, k.speed, 1e-5f);  // 20 * 0.4 * 0.3
-    EXPECT_FLOAT_EQ(1.4f, k.spin_t);    // max(1.0, 1.4)
-    EXPECT_NEAR(kTwoPi * cfg.SPIN_TURNS / cfg.BANANA_SPIN_S, k.spin_rate, 1e-4f);
-    EXPECT_FLOAT_EQ(1.5f, k.slow_t);
-    EXPECT_FLOAT_EQ(0.3f, k.slow_factor);  // min(0.4, 0.3)
+    // 同 tick 先导弹后香蕉：导弹晕眩保留（不被香蕉打断），香蕉减速尾巴照常叠加
+    EXPECT_FLOAT_EQ(0.f, k.speed);
+    EXPECT_FLOAT_EQ(-1.35f, k.spin_t);
+    EXPECT_FLOAT_EQ(0.f, k.spin_rate);
+    EXPECT_FLOAT_EQ(1.4f, k.slow_t);
+    EXPECT_FLOAT_EQ(0.3f, k.slow_factor);
 }
 
 TEST(ItemsHit, AdvanceOutCapTruncatesRecordButStateApplies) {
@@ -955,12 +958,13 @@ TEST(ItemsHit, AdvanceOutCapTruncatesRecordButStateApplies) {
     EXPECT_EQ(5, (int)hits[0].entity_id);
     EXPECT_EQ(0, (int)m[0].active);
     EXPECT_EQ(0, (int)b[0].active);
-    EXPECT_NEAR(2.4f, karts[1].speed, 1e-5f);
-    EXPECT_FLOAT_EQ(1.4f, karts[1].spin_t);
+    EXPECT_FLOAT_EQ(0.f, karts[1].speed);
+    EXPECT_FLOAT_EQ(-1.35f, karts[1].spin_t);
+    EXPECT_FLOAT_EQ(1.4f, karts[1].slow_t);
     EXPECT_FLOAT_EQ(0.3f, karts[1].slow_factor);
 }
 
-TEST(ItemsHit, ApplyHitClearsDriftStateAndSetsTimers) {
+TEST(ItemsHit, ApplyStunClearsDriftAndResetsSpeed) {
     KartState k = MakeKart(0.f, 0.f, 0.f, 1);
     k.speed = 20.f;
     k.drift_state = 2;
@@ -970,12 +974,16 @@ TEST(ItemsHit, ApplyHitClearsDriftStateAndSetsTimers) {
     k.drift_charge = 40000;
     k.slip = 0.5f;
     k.item = 2;
-    tc_items_apply_hit(&k, 1.0f, 1.5f, 0.4f, 4.f * kPi);
-    EXPECT_FLOAT_EQ(8.f, k.speed);
-    EXPECT_FLOAT_EQ(1.0f, k.spin_t);
-    EXPECT_FLOAT_EQ(4.f * kPi, k.spin_rate);
-    EXPECT_FLOAT_EQ(1.5f, k.slow_t);
-    EXPECT_FLOAT_EQ(0.4f, k.slow_factor);
+    k.spin_t = 1.2f;  // 香蕉失控中被导弹命中：清香蕉失控
+    k.spin_rate = 7.f;
+    k.slow_t = 1.4f;
+    k.slow_factor = 0.3f;
+    tc_items_apply_stun(&k, 1.35f);
+    EXPECT_FLOAT_EQ(0.f, k.speed);
+    EXPECT_FLOAT_EQ(-1.35f, k.spin_t);
+    EXPECT_FLOAT_EQ(0.f, k.spin_rate);
+    EXPECT_FLOAT_EQ(0.f, k.slow_t);
+    EXPECT_FLOAT_EQ(1.f, k.slow_factor);
     EXPECT_EQ(0, (int)k.drift_state);
     EXPECT_FLOAT_EQ(0.f, k.drift_t);
     EXPECT_FLOAT_EQ(0.f, k.boost_t);
@@ -983,49 +991,81 @@ TEST(ItemsHit, ApplyHitClearsDriftStateAndSetsTimers) {
     EXPECT_EQ(0, (int)k.drift_charge);
     EXPECT_FLOAT_EQ(0.f, k.slip);
     EXPECT_EQ(2, (int)k.item);
-    tc_items_apply_hit(nullptr, 1.f, 1.f, 0.5f, 1.f);
+    tc_items_apply_stun(nullptr, 1.f);
+}
+
+TEST(ItemsHit, ApplyBananaSetsSpinAndSlowAndClearsDrift) {
+    KartState k = MakeKart(0.f, 0.f, 0.f, 1);
+    k.speed = 20.f;
+    k.drift_state = 1;
+    k.drift_t = 0.5f;
+    k.boost_t = 0.4f;
+    k.drift_dir = -1;
+    k.drift_charge = 1234;
+    k.slip = 0.3f;
+    k.item = 3;
+    tc_items_apply_banana(&k, 1.2f, 1.4f, 0.3f);
+    EXPECT_NEAR(6.f, k.speed, 1e-5f);
+    EXPECT_FLOAT_EQ(1.2f, k.spin_t);
+    EXPECT_FLOAT_EQ(0.f, k.spin_rate);
+    EXPECT_FLOAT_EQ(1.4f, k.slow_t);
+    EXPECT_FLOAT_EQ(0.3f, k.slow_factor);
+    EXPECT_EQ(0, (int)k.drift_state);
+    EXPECT_FLOAT_EQ(0.f, k.drift_t);
+    EXPECT_FLOAT_EQ(0.f, k.boost_t);
+    EXPECT_EQ(0, (int)k.drift_dir);
+    EXPECT_EQ(0, (int)k.drift_charge);
+    EXPECT_FLOAT_EQ(0.f, k.slip);
+    EXPECT_EQ(3, (int)k.item);
+    tc_items_apply_banana(nullptr, 1.f, 1.f, 0.5f);
 }
 
 TEST(ItemsHit, ApplyHitStackingMaxMinAndExpiredSlowIgnored) {
-    // 先香蕉后导弹：factor min(0.3,0.4)=0.3；spin_t max=1.4；rate 取新命中（导弹）
+    // 先导弹后香蕉：晕眩不被香蕉打断；减速照常叠加
     KartState k = MakeKart(0.f, 0.f, 0.f, 1);
     k.speed = 20.f;
-    tc_items_apply_hit(&k, 1.4f, 1.5f, 0.3f, kTwoPi * 2.f / 1.4f);
-    ASSERT_NEAR(6.f, k.speed, 1e-5f);
-    tc_items_apply_hit(&k, 1.0f, 1.5f, 0.4f, 4.f * kPi);
-    EXPECT_NEAR(6.f * 0.4f, k.speed, 1e-5f);  // 命中瞬间按传入新倍率再乘一次
-    EXPECT_FLOAT_EQ(1.4f, k.spin_t);
-    EXPECT_FLOAT_EQ(4.f * kPi, k.spin_rate);
-    EXPECT_FLOAT_EQ(1.5f, k.slow_t);
+    tc_items_apply_stun(&k, 1.35f);
+    ASSERT_NEAR(0.f, k.speed, 1e-5f);
+    tc_items_apply_banana(&k, 1.2f, 1.4f, 0.3f);
+    EXPECT_FLOAT_EQ(-1.35f, k.spin_t);
+    EXPECT_FLOAT_EQ(0.f, k.spin_rate);
+    EXPECT_FLOAT_EQ(1.4f, k.slow_t);
     EXPECT_FLOAT_EQ(0.3f, k.slow_factor);
 
-    // 先导弹后香蕉：rate 取新命中（香蕉），spin_t 仍 1.4
+    // 香蕉后导弹：晕眩覆盖香蕉失控并清掉减速尾巴
     KartState k2 = MakeKart(0.f, 0.f, 0.f, 1);
     k2.speed = 10.f;
-    tc_items_apply_hit(&k2, 1.0f, 1.5f, 0.4f, 4.f * kPi);
-    tc_items_apply_hit(&k2, 1.4f, 1.5f, 0.3f, kTwoPi * 2.f / 1.4f);
-    EXPECT_NEAR(10.f * 0.4f * 0.3f, k2.speed, 1e-5f);
-    EXPECT_FLOAT_EQ(1.4f, k2.spin_t);
-    EXPECT_NEAR(kTwoPi * 2.f / 1.4f, k2.spin_rate, 1e-5f);
-    EXPECT_FLOAT_EQ(1.5f, k2.slow_t);
-    EXPECT_FLOAT_EQ(0.3f, k2.slow_factor);
+    tc_items_apply_banana(&k2, 1.2f, 1.4f, 0.3f);
+    ASSERT_NEAR(3.f, k2.speed, 1e-5f);
+    tc_items_apply_stun(&k2, 1.35f);
+    EXPECT_FLOAT_EQ(0.f, k2.speed);
+    EXPECT_FLOAT_EQ(-1.35f, k2.spin_t);
+    EXPECT_FLOAT_EQ(0.f, k2.slow_t);
+    EXPECT_FLOAT_EQ(1.f, k2.slow_factor);
 
     // 旧减速已过期（slow_t==0，slow_factor 残留 0.3）→ 按 1.0 处理 → 新 0.4
     KartState k3 = MakeKart(0.f, 0.f, 0.f, 1);
     k3.slow_t = 0.f;
     k3.slow_factor = 0.3f;
-    tc_items_apply_hit(&k3, 1.0f, 1.5f, 0.4f, 4.f * kPi);
+    tc_items_apply_banana(&k3, 1.2f, 1.4f, 0.4f);
     EXPECT_FLOAT_EQ(0.4f, k3.slow_factor);
-    EXPECT_FLOAT_EQ(1.5f, k3.slow_t);
+    EXPECT_FLOAT_EQ(1.4f, k3.slow_t);
 
-    // 新命中更短不缩短已有计时；spin_rate 总是覆盖为新命中
+    // 新命中更短不缩短已有计时；slow_factor 取更小值
     KartState k4 = MakeKart(0.f, 0.f, 0.f, 1);
-    k4.spin_t = 1.0f;
+    k4.spin_t = 1.2f;
     k4.slow_t = 2.0f;
     k4.slow_factor = 0.5f;
-    tc_items_apply_hit(&k4, 0.2f, 1.5f, 0.3f, 1.f);
-    EXPECT_FLOAT_EQ(1.0f, k4.spin_t);
+    tc_items_apply_banana(&k4, 0.2f, 1.4f, 0.3f);
+    EXPECT_FLOAT_EQ(1.2f, k4.spin_t);
     EXPECT_FLOAT_EQ(2.0f, k4.slow_t);
     EXPECT_FLOAT_EQ(0.3f, k4.slow_factor);  // min(0.5, 0.3)
-    EXPECT_FLOAT_EQ(1.f, k4.spin_rate);
+
+    // 已有晕眩取较长者；更短的导弹命中不缩短晕眩
+    KartState k5 = MakeKart(0.f, 0.f, 0.f, 1);
+    k5.spin_t = -1.35f;
+    k5.speed = 12.f;
+    tc_items_apply_stun(&k5, 0.5f);
+    EXPECT_FLOAT_EQ(-1.35f, k5.spin_t);
+    EXPECT_FLOAT_EQ(0.f, k5.speed);
 }

@@ -13,6 +13,7 @@ extern "C" {
 #define TC_ITEM_MAX_BANANAS 8
 #define TC_FLAG_SPIN 0x10
 #define TC_FLAG_SLOW 0x20
+#define TC_FLAG_STUN 0x40
 
 /* pack(1)：内存布局即 blob 格式（字段顺序与 items.lua 打包一致） */
 #pragma pack(push, 1)
@@ -22,17 +23,17 @@ typedef struct {
     float MISSILE_SPEED;
     float MISSILE_TURN_RATE;
     float MISSILE_HIT_RADIUS;
-    float MISSILE_SPIN_S;
-    float MISSILE_SLOW_S;
-    float MISSILE_SLOW_FACTOR;
+    float MISSILE_SPIN_S;         /* 导弹命中原地晕眩秒数（历史字段名，语义=晕眩） */
+    float MISSILE_SLOW_S;         /* 兼容保留字段（导弹命中不再减速） */
+    float MISSILE_SLOW_FACTOR;    /* 兼容保留字段（导弹命中不再减速） */
     float MISSILE_LAUNCH_FORWARD_M;
     float BANANA_MAX_PER_OWNER;   /* 整数 1..8，float 存储 */
     float BANANA_HIT_RADIUS;
-    float BANANA_SPIN_S;
-    float BANANA_SLOW_S;
+    float BANANA_SPIN_S;          /* 香蕉命中失控（仅视觉旋转）秒数 */
+    float BANANA_SLOW_S;          /* 香蕉命中减速秒数 */
     float BANANA_SLOW_FACTOR;
     float BANANA_DROP_BACK_M;
-    float SPIN_TURNS;
+    float SPIN_TURNS;             /* 兼容保留字段（视觉整圈数由客户端定义） */
 } ItemConfig;
 
 typedef struct {
@@ -79,8 +80,10 @@ int tc_items_advance(ItemMissile* missiles, int mcap, ItemBanana* bananas, int b
                      KartState* karts, int kart_n, uint8_t active_mask,
                      const ItemConfig* cfg, float dt,
                      ItemHit* out, int out_cap, int* out_n);
-/* 命中效果：掉速/打断漂移/打转与减速计时叠加 */
-void tc_items_apply_hit(KartState* k, float spin_s, float slow_s, float slow_factor, float spin_rate);
+/* 导弹命中：原地晕眩 stun_s 秒（spin_t = -剩余秒，速度清零，清漂移/Boost/侧滑/香蕉失控/减速） */
+void tc_items_apply_stun(KartState* k, float stun_s);
+/* 香蕉命中：失控 spin_s 秒（spin_t = +剩余秒，仅视觉旋转）+ 减速至 slow_factor 持续 slow_s 秒 */
+void tc_items_apply_banana(KartState* k, float spin_s, float slow_s, float slow_factor);
 #ifdef __cplusplus
 }
 #endif

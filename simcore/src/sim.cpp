@@ -14,8 +14,9 @@ constexpr uint8_t DRIFT_NORMAL = 0;
 constexpr uint8_t DRIFT_CHARGING = 1;
 constexpr uint8_t DRIFT_BOOST = 2;
 constexpr uint8_t FLAG_HIDDEN = 8u;  // bit3：完赛隐藏（不参与车车碰撞）
-constexpr uint8_t FLAG_SPIN = 0x10u; // bit4：打转中（spin_t > 0）
+constexpr uint8_t FLAG_SPIN = 0x10u; // bit4：香蕉失控中（spin_t > 0）
 constexpr uint8_t FLAG_SLOW = 0x20u; // bit5：减速中（slow_t > 0）
+constexpr uint8_t FLAG_STUN = 0x40u; // bit6：导弹晕眩中（spin_t < 0）
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -39,10 +40,12 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     const float throttle = clampf(raw_in.throttle, 0.f, 1.f);
     const float brake = clampf(raw_in.brake, 0.f, 1.f);
     const bool drift_key = (raw_in.buttons & 1u) != 0;
-    // 打转/减速（受道具命中影响）：受影响期间左右转向输入无效
+    // 受击状态（spin_t 符号编码）：>0 香蕉失控、<0 导弹晕眩
+    // 受影响期间左右转向输入无效
     const bool spinning = k.spin_t > 0.f;
+    const bool stunned = k.spin_t < 0.f;
     const bool slowed = k.slow_t > 0.f;
-    const float steer_eff = (spinning || slowed) ? 0.f : steer;
+    const float steer_eff = (spinning || stunned || slowed) ? 0.f : steer;
 
     // 入口快照：瞬移回拉与首帧判断
     const float prev_x = k.x, prev_z = k.z;
@@ -52,8 +55,8 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     const uint8_t prev_laps = k.laps_done;
 
     // 1) 漂移/Boost 状态机（用进入该步时的 speed）
-    if (spinning) {
-        // 打转中：打断漂移/Boost，跳过漂移进入/松手喷射判定（漂移键无效果）
+    if (spinning || stunned) {
+        // 失控/晕眩中：打断漂移/Boost，跳过漂移进入/松手喷射判定（漂移键无效果）
         k.drift_state = DRIFT_NORMAL;
         k.drift_t = 0.f;
         k.boost_t = 0.f;
@@ -120,11 +123,11 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
         k.drift_dir = 0;
     }
 
-    // 2) 纵向输入分支
+    // 2) 纵向输入分支（导弹晕眩：原地静止，忽略油门/刹车，速度强制 0）
     const bool boosting = (k.drift_state == DRIFT_BOOST);
     float vmax = boosting ? (t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR) : t.MAX_SPEED;
     // 仅普通态转弯降极速上限：按 |steer_eff| 从 MAX_SPEED 线性降到 MAX_SPEED*TURN_SPEED_FACTOR；
-    // 漂移蓄力（DRIFT_CHARGING）与 Boost 不减上限；减速中 steer_eff=0 无转弯降速。
+    // 漂移蓄力（DRIFT_CHARGING）与 Boost 不减上限；失控/晕眩/减速中 steer_eff=0 无转弯降速。
     if (k.drift_state == DRIFT_NORMAL) {
         vmax *= 1.f - (1.f - t.TURN_SPEED_FACTOR) * std::fabs(steer_eff);
     }
@@ -132,39 +135,43 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     if (slowed) {
         vmax = std::fmin(vmax, t.MAX_SPEED * k.slow_factor);
     }
-    if (brake > 0.f) {
-        if (k.speed > 0.f) {
-            k.speed = std::fmax(0.f, k.speed - brake * t.BRAKE * dt);
-        } else if (throttle == 0.f) {
-            k.speed = std::fmax(-t.REVERSE_MAX_SPEED, k.speed - brake * t.REVERSE_ACCEL * dt);
+    if (stunned) {
+        k.speed = 0.f;
+    } else {
+        if (brake > 0.f) {
+            if (k.speed > 0.f) {
+                k.speed = std::fmax(0.f, k.speed - brake * t.BRAKE * dt);
+            } else if (throttle == 0.f) {
+                k.speed = std::fmax(-t.REVERSE_MAX_SPEED, k.speed - brake * t.REVERSE_ACCEL * dt);
+            }
+            // throttle > 0 且 speed <= 0：速度不变
+        } else if (throttle > 0.f) {
+            if (k.speed < vmax) {
+                k.speed += (throttle * t.ACCEL - t.DRAG) * dt;
+            }
+        } else if (k.speed > 0.f) {
+            k.speed = std::fmax(0.f, k.speed - t.DRAG * dt);
+        } else if (k.speed < 0.f) {
+            k.speed = std::fmin(0.f, k.speed + t.DRAG * dt);
         }
-        // throttle > 0 且 speed <= 0：速度不变
-    } else if (throttle > 0.f) {
-        if (k.speed < vmax) {
-            k.speed += (throttle * t.ACCEL - t.DRAG) * dt;
-        }
-    } else if (k.speed > 0.f) {
-        k.speed = std::fmax(0.f, k.speed - t.DRAG * dt);
-    } else if (k.speed < 0.f) {
-        k.speed = std::fmin(0.f, k.speed + t.DRAG * dt);
-    }
 
-    // 漂移手刹减速（用状态机步更新后的 drift_t；只减到 0）
-    if (k.drift_state == DRIFT_CHARGING) {
-        float p = clampf(k.drift_t / t.DRIFT_CHARGE_TIME, 0.f, 1.f);
-        float decel = t.DRIFT_DECEL_START + (t.DRIFT_DECEL_END - t.DRIFT_DECEL_START) * p;
-        k.speed = std::fmax(0.f, k.speed - decel * dt);
-    }
-    // Boost 推力（不依赖油门，封顶 Boost 极速）
-    if (k.drift_state == DRIFT_BOOST) {
-        k.speed = std::fmin(vmax, k.speed + t.BOOST_ACCEL * dt);
-    }
-    // 超速回落 + 倒车下限
-    if (k.speed > vmax) {
-        k.speed = std::fmax(vmax, k.speed - t.OVERSPEED_DECEL * dt);
-    }
-    if (k.speed < -t.REVERSE_MAX_SPEED) {
-        k.speed = -t.REVERSE_MAX_SPEED;
+        // 漂移手刹减速（用状态机步更新后的 drift_t；只减到 0）
+        if (k.drift_state == DRIFT_CHARGING) {
+            float p = clampf(k.drift_t / t.DRIFT_CHARGE_TIME, 0.f, 1.f);
+            float decel = t.DRIFT_DECEL_START + (t.DRIFT_DECEL_END - t.DRIFT_DECEL_START) * p;
+            k.speed = std::fmax(0.f, k.speed - decel * dt);
+        }
+        // Boost 推力（不依赖油门，封顶 Boost 极速）
+        if (k.drift_state == DRIFT_BOOST) {
+            k.speed = std::fmin(vmax, k.speed + t.BOOST_ACCEL * dt);
+        }
+        // 超速回落 + 倒车下限
+        if (k.speed > vmax) {
+            k.speed = std::fmax(vmax, k.speed - t.OVERSPEED_DECEL * dt);
+        }
+        if (k.speed < -t.REVERSE_MAX_SPEED) {
+            k.speed = -t.REVERSE_MAX_SPEED;
+        }
     }
 
     // 3) 转向与位置积分（倒车转向同向）
@@ -172,8 +179,8 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     // 车头 yaw 甩向弯内，速度方向 vel_yaw = yaw - slip 滞后，形成夸张街机侧滑姿态。
     float grip = t.GRIP_MIN + (1.f - t.GRIP_MIN) * std::fmin(std::fabs(k.speed) / t.MAX_SPEED, 1.f);
     float yaw_rate;
-    if (spinning) {
-        yaw_rate = k.spin_rate;  // 打转：按命中时写入的角速度自转（忽略 steer/grip）
+    if (spinning || stunned) {
+        yaw_rate = 0.f;          // 失控/晕眩：逻辑朝向不变（香蕉模型旋转为纯视觉表现）
     } else if (slowed) {
         yaw_rate = 0.f;          // 减速：左右移动失效，车头朝向不变（忽略 steer/grip）
     } else if (k.drift_state == DRIFT_CHARGING) {
@@ -236,9 +243,15 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
         }
     }
 
-    // 5) 打转/减速计时递减（步末）；≤1e-4 归 0，slow_t 归 0 时 slow_factor 回 1.0
-    k.spin_t -= dt;
-    if (k.spin_t <= 1e-4f) k.spin_t = 0.f;
+    // 5) 失控/晕眩/减速计时递减（步末）；≤1e-4 归 0，slow_t 归 0 时 slow_factor 回 1.0
+    //    spin_t > 0：香蕉失控倒计时；spin_t < 0：导弹晕眩倒计时（绝对值，向 0 递增）
+    if (k.spin_t > 0.f) {
+        k.spin_t -= dt;
+        if (k.spin_t <= 1e-4f) k.spin_t = 0.f;
+    } else if (k.spin_t < 0.f) {
+        k.spin_t += dt;
+        if (k.spin_t >= -1e-4f) k.spin_t = 0.f;
+    }
     k.slow_t -= dt;
     if (k.slow_t <= 1e-4f) {
         k.slow_t = 0.f;
@@ -291,8 +304,10 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
     const float bounce = 0.9f;  // 法线回弹冲量系数（接近速度的 90%）
     for (int i = 0; i < count; ++i) {
         if (karts[i].flags & FLAG_HIDDEN) continue;
+        if (karts[i].spin_t != 0.f) continue;  // 受击窗口（香蕉失控/导弹晕眩）无碰撞
         for (int j = i + 1; j < count; ++j) {
             if (karts[j].flags & FLAG_HIDDEN) continue;
+            if (karts[j].spin_t != 0.f) continue;
             float dx = karts[j].x - karts[i].x;
             float dz = karts[j].z - karts[i].z;
             float d2 = dx * dx + dz * dz;
@@ -356,6 +371,7 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
         if (k.speed < 0.f) flags |= 4u;
         if (k.spin_t > 0.f) flags |= FLAG_SPIN;
         if (k.slow_t > 0.f) flags |= FLAG_SLOW;
+        if (k.spin_t < 0.f) flags |= FLAG_STUN;
         k.flags = flags;
         k.y = 0.f;
         if (k.drift_state != DRIFT_CHARGING) k.drift_dir = 0;

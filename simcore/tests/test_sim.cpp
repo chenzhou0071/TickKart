@@ -636,7 +636,7 @@ TEST(ItemPhysics, SpinningYawRateDriftKeyInvalidAndInterrupts) {
     auto track = MakeSquareTrack(500.f);
     const float spin_rate = 4.f * 3.14159265f;
     const float dt = 1.f / 30.f;
-    // 打转中 yaw 每 tick 增量 = spin_rate*dt（忽略 steer/grip）；漂移键无效；flags bit4/bit5
+    // 香蕉失控中逻辑朝向不变（spin_rate 不再驱动 yaw），车仍按减速前进；漂移键无效；flags bit4/bit5
     {
         Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 20.f));
         s.k.spin_t = 0.5f;
@@ -647,13 +647,15 @@ TEST(ItemPhysics, SpinningYawRateDriftKeyInvalidAndInterrupts) {
         s.in.steer = 1.f;
         s.in.buttons = 1;
         s.Step();
-        EXPECT_NEAR(s.k.yaw, spin_rate * dt, 1e-4f);
+        EXPECT_FLOAT_EQ(s.k.yaw, 0.f);
         EXPECT_EQ((int)s.k.drift_state, 0);
         EXPECT_NE(s.k.flags & 0x10, 0);
         EXPECT_NE(s.k.flags & 0x20, 0);
+        EXPECT_GT(s.k.speed, 0.f);
+        EXPECT_GT(s.k.z, 0.f);
         float yaw1 = s.k.yaw;
         s.Step();
-        EXPECT_NEAR(s.k.yaw - yaw1, spin_rate * dt, 1e-4f);
+        EXPECT_FLOAT_EQ(s.k.yaw, yaw1);
         EXPECT_EQ((int)s.k.drift_state, 0);
     }
     // 漂移蓄力被打断：即使按住漂移键+转向也不进入蓄力
@@ -765,7 +767,7 @@ TEST(ItemPhysics, SpinAndSlowTimersExpireAndResetFlags) {
     auto track = MakeSquareTrack(500.f);
     const float dt = 1.f / 30.f;
     const float spin_rate = 4.f * 3.14159265f;
-    // spin_t / slow_t 到期归 0，slow_factor 回 1.0，flags bit4/bit5 清除，到期后不再自转
+    // spin_t / slow_t 到期归 0，slow_factor 回 1.0，flags bit4/bit5 清除；失控期间 yaw 不变
     {
         Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 12.f));
         s.k.spin_t = 0.1f;
@@ -787,10 +789,11 @@ TEST(ItemPhysics, SpinAndSlowTimersExpireAndResetFlags) {
         EXPECT_FLOAT_EQ(s.k.slow_factor, 1.f);
         EXPECT_EQ(s.k.flags & 0x10, 0);
         EXPECT_EQ(s.k.flags & 0x20, 0);
-        EXPECT_NEAR(s.k.yaw, spin_rate * dt * 3.f, 1e-3f);
-        float yaw_done = s.k.yaw;
+        EXPECT_FLOAT_EQ(s.k.yaw, 0.f);
+        float sp_done = s.k.speed;
         s.Step(2);
-        EXPECT_FLOAT_EQ(s.k.yaw, yaw_done);
+        EXPECT_FLOAT_EQ(s.k.yaw, 0.f);
+        EXPECT_GT(s.k.speed, sp_done);
     }
     // 到期后转向恢复：slow_t 仅覆盖前 2 tick，第 3 tick 起 steer 生效
     {
@@ -817,6 +820,86 @@ TEST(ItemPhysics, SpinAndSlowTimersExpireAndResetFlags) {
         s.in.buttons = 1;
         s.Step();
         EXPECT_EQ((int)s.k.flags, (8 | 1 | 0x10 | 0x20));
+    }
+    // 导弹晕眩（spin_t < 0）：flags bit6，不置 bit4
+    {
+        Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 10.f));
+        s.k.flags = 8;
+        s.k.spin_t = -0.5f;
+        s.k.slow_t = 0.5f;
+        s.k.slow_factor = 0.9f;
+        s.in.buttons = 1;
+        s.Step();
+        EXPECT_EQ((int)s.k.flags, (8 | 1 | 0x20 | 0x40));
+        EXPECT_EQ(s.k.flags & 0x10, 0);
+    }
+}
+
+TEST(ItemPhysics, MissileStunHoldsPositionYawAndZeroesSpeed) {
+    auto track = MakeSquareTrack(500.f);
+    const float dt = 1.f / 30.f;
+    Sim1 s(track, MakeKart(10.f, 20.f, 0.3f, 20.f));
+    s.k.spin_t = -1.35f;
+    s.k.spin_rate = 7.f;
+    s.in.throttle = 1.f;
+    s.in.steer = 1.f;
+    s.in.buttons = 1;
+    s.Step();
+    // 晕眩中：原地静止，位置/朝向不变，速度清零
+    EXPECT_FLOAT_EQ(0.f, s.k.speed);
+    EXPECT_NEAR(10.f, s.k.x, 1e-6f);
+    EXPECT_NEAR(20.f, s.k.z, 1e-6f);
+    EXPECT_FLOAT_EQ(0.3f, s.k.yaw);
+    EXPECT_EQ(0, (int)s.k.drift_state);
+    EXPECT_NE(s.k.flags & 0x40, 0);
+    EXPECT_EQ(s.k.flags & 0x10, 0);
+    // 持续按住油门也无法移动/转向
+    for (int i = 0; i < 39; ++i) {
+        s.Step();
+        EXPECT_FLOAT_EQ(0.f, s.k.speed);
+        EXPECT_NEAR(10.f, s.k.x, 1e-6f);
+        EXPECT_NEAR(20.f, s.k.z, 1e-6f);
+        EXPECT_FLOAT_EQ(0.3f, s.k.yaw);
+    }
+    // 第 40 tick 末仍差一点（spin_t≈-0.0167），第 41 tick 结束归 0（1.35s 在 30Hz 下向上取整 41 tick）
+    EXPECT_LT(s.k.spin_t, 0.f);
+    s.Step();
+    EXPECT_FLOAT_EQ(0.f, s.k.spin_t);
+    EXPECT_EQ(s.k.flags & 0x40, 0);
+    EXPECT_FLOAT_EQ(0.f, s.k.speed);
+    EXPECT_EQ(s.k.flags & 0x40, 0);
+    // 下一 tick 正常起步（晕眩当中已结束）
+    s.Step();
+    EXPECT_GT(s.k.speed, 0.f);
+    EXPECT_GT(s.k.z, 20.f);
+    EXPECT_NEAR(dt, 1.f / 30.f, 1e-7f);
+}
+
+TEST(ItemPhysics, HitKartSkipsCarCollisionDuringSpinAndStun) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
+    // 香蕉失控窗口（spin_t > 0）：重叠不推开
+    {
+        KartState k[2] = {MakeKart(0.f, 0.f, 0.f, 0.f, 0), MakeKart(0.f, 1.f, 0.f, 0.f, 1)};
+        k[0].spin_t = 0.5f;
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        EXPECT_NEAR(1.f, std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), 1e-5f);
+        EXPECT_NEAR(k[0].x, 0.f, 1e-6f);
+        EXPECT_NEAR(k[1].z, 1.f, 1e-6f);
+        // 窗口结束后恢复碰撞
+        k[0].spin_t = 0.f;
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        EXPECT_NEAR(2.4f, std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), 1e-3f);
+    }
+    // 导弹晕眩窗口（spin_t < 0）：重叠不推开
+    {
+        KartState k[2] = {MakeKart(0.f, 0.f, 0.f, 0.f, 0), MakeKart(0.f, 1.f, 0.f, 0.f, 1)};
+        k[1].spin_t = -1.35f;
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        EXPECT_NEAR(1.f, std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), 1e-5f);
+        EXPECT_NEAR(k[0].z, 0.f, 1e-6f);
+        EXPECT_NEAR(k[1].z, 1.f, 1e-6f);
     }
 }
 
