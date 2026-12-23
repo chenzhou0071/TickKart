@@ -147,7 +147,7 @@ skynet.start(function()
 	local stub_ready = {}
 	local unsub_seen = {}
 	local room_empty_key = nil
-	local input_tick = 0
+	local input_floor = 0 -- 已发送 5 帧冗余的目标区间末 tick（保证下次区间不重叠）
 	local room = nil
 
 	skynet.dispatch("lua", function(_, _, cmd, ...)
@@ -196,10 +196,20 @@ skynet.start(function()
 	local tokens = { 2001, 2002, 2003, 2004 }
 	room = skynet.newservice("room", "room_items_test")
 
+	-- 发送 5 帧冗余输入：瞄准最新解码快照 tick 之后的 5 个连续未来 tick（旧→新），
+	-- 与上次区间不重叠，保证按钮按下/复位形成边沿且不被同 tick 重发覆盖。
 	local function send_input(pid, buttons)
-		input_tick = input_tick + 1
-		local body = string.pack("<B", 1) .. string.pack("<I4bBBB", input_tick, 0, 0, 0, buttons or 0)
-		skynet.send(room, "lua", "inputs", pid, body)
+		local base = input_floor
+		if #snaps > 0 and snaps[#snaps].tick > base then
+			base = snaps[#snaps].tick
+		end
+		local target = base + 1
+		local parts = { string.pack("<B", 5) }
+		for i = 0, 4 do
+			parts[#parts + 1] = string.pack("<I4bBBB", target + i, 0, 0, 0, buttons or 0)
+		end
+		input_floor = target + 4
+		skynet.send(room, "lua", "inputs", pid, table.concat(parts))
 	end
 
 	for i = 1, 4 do

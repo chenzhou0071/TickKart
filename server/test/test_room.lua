@@ -1,5 +1,7 @@
 local skynet = require "skynet"
 local cfg = require "config"
+local race = require "rules.race"
+local tuning_default = require "rules.tuning"
 
 skynet.start(function()
 	skynet.newservice("udp_rt")
@@ -82,6 +84,13 @@ skynet.start(function()
 		and last_race_start.slot == 0 and last_race_start.track == "track01"
 		and last_race_start.timeout_s == cfg.RACE_TIMEOUT_S
 		and not last_race_start.spectator, "race_start fields")
+	-- 正常开赛 race_start 带 27 字段 tuning（与当前生效 tuning 一致）
+	assert(type(last_race_start.tuning) == "table", "race_start tuning present")
+	for _, f in ipairs(race.TUNING_FIELDS) do
+		assert(type(last_race_start.tuning[f]) == "number"
+			and math.abs(last_race_start.tuning[f] - tuning_default[f]) < 1e-6,
+			"race_start tuning " .. f)
+	end
 
 	-- Racing 中 set_animal 被拒绝（IN_RACE），animal 保持不变
 	local srace = skynet.call(room, "lua", "set_animal", me, "mimi")
@@ -104,6 +113,7 @@ skynet.start(function()
 	assert(info.state == "Racing", "spectator keeps racing")
 	assert(last_race_start.spectator == true and last_race_start.slot == 0
 		and last_race_start.timeout_s == cfg.RACE_TIMEOUT_S, "spectator race_start")
+	assert(last_race_start.tuning == nil, "spectator race_start has no tuning")
 
 	-- 观战/非成员输入被忽略（不崩溃）
 	local body = string.pack("<B", 1) .. string.pack("<I4bBBB", 5, 127, 255, 0, 0)

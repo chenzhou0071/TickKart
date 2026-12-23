@@ -40,7 +40,11 @@ local items_blob = nil -- 当前道具数值表 64B（items.pack）
 
 -- ---- 比赛数据（1 基数组，下标 i 对应 slot=i-1）----
 local karts = {} -- 1..n：KartState 同名字段表（rules.race）
-local slot_input = {} -- 1..n：{ steer, throttle, brake, buttons, tick }
+local slot_input = {} -- 1..n：{ steer, throttle, brake, buttons, tick }（生效输入浮点表）
+local input_buf = {} -- 1..n：64 槽输入环，索引 tk % 64：{ tick, steer, throttle, brake, buttons, valid }
+local slot_consumed = {} -- 1..n：最近已消费 tick
+local slot_dup = {} -- 1..n：累计「缺失重复补齐」次数
+local slot_buffered = {} -- 1..n：当前环中 valid 槽数量
 local slot_of = {} -- pid -> 槽位下标 1..n
 local spectator = {} -- pid -> true：赛中暂离/重连观战（输入忽略直到本局结束）
 local race_slots = {} -- 1..n：{ pid, name } 开赛名单快照（离场/被踢仍保留）
@@ -111,6 +115,7 @@ end
 
 local function clear_race_data()
 	karts, slot_input, slot_of, spectator = {}, {}, {}, {}
+	input_buf, slot_consumed, slot_dup, slot_buffered = {}, {}, {}, {}
 	race_slots, abandoned, finished, finished_order, finish_time_ms = {}, {}, {}, {}, {}
 	post_finish = {}
 	prev_laps, last_lap_ms = {}, {}
@@ -195,6 +200,8 @@ local function send_snapshot()
 end
 
 -- udp_rt 转发来的输入体：u8 count + count×(u32 tick, i8 steer, u8 throttle, u8 brake, u8 buttons)
+-- 逐帧按 tk 写入该槽 64 槽输入环：tk 为预计消费的服务器 tick，仅接受 consumed < tk <= consumed+64；
+-- 写入保留原始量化值，浮点换算留到 tick() 消费时做。
 local function on_inputs(pid, body)
 	local s = slot_of[pid]
 	if not s then
@@ -208,18 +215,30 @@ local function on_inputs(pid, body)
 		return -- 完赛：输入忽略（tick 内自然滑行/观战隐藏）
 	end
 	local count = body:byte(1)
-	if not count or count == 0 or #body < 1 + count * 8 then
-		return
+	if not count or count < 1 or count > 8 or #body < 1 + count * 8 then
+		return -- 非法帧数/截断包：整包忽略
 	end
-	-- 冗余携带多帧时取最后一帧（最新）生效
-	local off = 1 + (count - 1) * 8 + 1
-	local tk, steer, thr, brk, btn = string.unpack("<I4bBBB", body, off)
-	local v = slot_input[s]
-	v.steer = math.max(-1, math.min(1, steer / 127))
-	v.throttle = thr / 255
-	v.brake = brk / 255
-	v.buttons = btn
-	v.tick = tk
+	local buf = input_buf[s]
+	if not buf then
+		buf = {}
+		input_buf[s] = buf
+	end
+	local consumed = slot_consumed[s] or 0
+	local pos = 2
+	for _ = 1, count do
+		local tk, steer, thr, brk, btn
+		tk, steer, thr, brk, btn, pos = string.unpack("<I4bBBB", body, pos)
+		if tk > consumed and tk <= consumed + 64 then
+			local idx = tk % 64
+			local cur = buf[idx]
+			if not (cur and cur.valid and cur.tick > tk) then -- 旧帧不覆盖同槽更新的帧
+				if not (cur and cur.valid) then
+					slot_buffered[s] = (slot_buffered[s] or 0) + 1
+				end
+				buf[idx] = { tick = tk, steer = steer, throttle = thr, brake = brk, buttons = btn, valid = true }
+			end
+		end
+	end
 end
 
 local tick -- 前置声明（next_tick 与其互递归）
@@ -381,6 +400,28 @@ tick = function()
 	for i = 1, n do
 		if not abandoned[i] and not finished[i] then
 			active_mask = active_mask | (1 << (i - 1))
+		end
+	end
+	-- 按 tick 消费输入环（sim_step 与道具阶段之前）：命中本 tick 帧则换算生效（浮点口径与旧逻辑一致）；
+	-- 缺失/迟到则沿用上一帧内容并累计 dup；非活跃槽不消费。消费不删环项、不减 buffered。
+	local ev_idx = ev_tick % 64
+	for i = 1, n do
+		if (active_mask & (1 << (i - 1))) ~= 0 then
+			local buf_i = input_buf[i]
+			local entry = buf_i and buf_i[ev_idx]
+			if entry and entry.valid and entry.tick == ev_tick then
+				slot_input[i] = {
+					steer = math.max(-1, math.min(1, entry.steer / 127)),
+					throttle = entry.throttle / 255,
+					brake = entry.brake / 255,
+					buttons = entry.buttons,
+					tick = ev_tick,
+				}
+			else
+				slot_input[i].tick = ev_tick
+				slot_dup[i] = (slot_dup[i] or 0) + 1
+			end
+			slot_consumed[i] = ev_tick
 		end
 	end
 	-- 记录上一 tick 名次（rank_change 事件）并写入本 tick 的输入序号
@@ -566,6 +607,10 @@ local function maybe_start()
 			slot_of[m.pid] = i
 			race_slots[i] = { pid = m.pid, name = m.name }
 			slot_input[i] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 }
+			input_buf[i] = {}
+			slot_consumed[i] = 0
+			slot_dup[i] = 0
+			slot_buffered[i] = 0
 			abandoned[i] = false
 			finished[i] = false
 			prev_laps[i] = 0
@@ -579,10 +624,12 @@ local function maybe_start()
 		next_entity_id, evt_seq = 1, 0
 		state = "Racing"
 		skynet.error("ROOM_RACE_START", key, n)
-		-- 每人一条带自己槽位号的 race_start（slot = 快照里 SnapshotKart.id = 下标-1）
+		-- 每人一条带自己槽位号的 race_start（slot = 快照里 SnapshotKart.id = 下标-1）；
+		-- 正常开赛附带当前生效 tuning（27 字段全量）；观战 race_start 不带
 		for i, m in ipairs(members) do
 			skynet.send(m.pid, "lua", "push", {
 				type = "race_start", track = RACE_TRACK, slot = i - 1, timeout_s = cfg.RACE_TIMEOUT_S,
+				tuning = current_tuning,
 			})
 		end
 		next_tick() -- 启动 30Hz tick
@@ -654,6 +701,10 @@ local function on_offline(pid)
 			abandoned[s] = true
 			spectator[pid] = true
 			slot_input[s] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 }
+			input_buf[s] = {}
+			slot_consumed[s] = 0
+			slot_dup[s] = 0
+			slot_buffered[s] = 0
 		end
 	end
 	broadcast_room_state()
@@ -719,6 +770,10 @@ local function on_leave(pid)
 		end
 		if state == "Racing" or state == "Finished" or state == "Results" then
 			slot_input[s] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 } -- 车位静止保留
+			input_buf[s] = {}
+			slot_consumed[s] = 0
+			slot_dup[s] = 0
+			slot_buffered[s] = 0
 		end
 	end
 	skynet.error("ROOM_LEAVE", key, pid, #members)
@@ -816,13 +871,29 @@ skynet.start(function()
 			local pid = ...
 			on_online(pid)
 		elseif cmd == "tuning_update" then
-			-- hotfix 推送的新数值表：下一 tick 生效（不重启房间/不断线）
+			-- hotfix 推送的新数值表：下一 tick 生效（不重启房间/不断线）；并向房内成员广播
 			local t = ...
 			if type(t) == "table" then
 				current_tuning = t
 				tuning_blob = race.pack_tuning(current_tuning)
 				skynet.error("ROOM_TUNING_UPDATE", key, string.format("max_speed=%g", current_tuning.MAX_SPEED))
+				if #members > 0 then
+					broadcast({ type = "tuning_update", tuning = current_tuning })
+				end
 			end
+		elseif cmd == "input_stats" then
+			-- 诊断/测试：返回各槽输入环状态（slot 0 基，按槽 1..n 顺序）；非 Racing 时全 0
+			local active = state == "Racing"
+			local slots = {}
+			for i = 1, #race_slots do
+				slots[i] = {
+					slot = i - 1,
+					consumed = (active and slot_consumed[i]) or 0,
+					dup = (active and slot_dup[i]) or 0,
+					buffered = (active and slot_buffered[i]) or 0,
+				}
+			end
+			skynet.ret(skynet.pack({ slots = slots }))
 		elseif cmd == "items_update" then
 			-- hotfix 推送的新道具数值表：经 items.validate 校验通过才替换（下一 tick 生效）；非法值忽略
 			local t = ...
