@@ -9,7 +9,7 @@ namespace TickKart.Net
     public static class Protocol
     {
         public const ushort Magic = 0x544B;
-        public const byte Version = 3;
+        public const byte Version = 4;
 
         public const byte ChUnreliable = 0;
         public const byte ChKcp = 1;

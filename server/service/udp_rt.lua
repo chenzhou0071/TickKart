@@ -1,5 +1,5 @@
 -- UDP 实时网关：HELLO 绑定 / INPUT 收包转发 room / SNAPSHOT 下发（room → udp_rt "snapshot"）。
--- 包头 16B 小端（protocol.h）：u16 magic, u8 ver(3), u8 ch, u32 seq, u32 ack, u32 token_hash
+-- 包头 16B 小端（protocol.h）：u16 magic, u8 ver(4), u8 ch, u32 seq, u32 ack, u32 token_hash
 -- ch=0 payload 首字节：0=HELLO / 1=INPUT / 2=SNAPSHOT（SNAPSHOT 仅下行，上行忽略）
 -- ch=1 payload = KCP 包（无 type 字节）：上行 feed kcp_rt，下行 kcp_rt → "kcp_out"（Task 11）
 local skynet = require "skynet"
@@ -7,7 +7,7 @@ require "skynet.manager" -- 这版 skynet.register 在 manager 模块里
 local socket = require "skynet.socket"
 local cfg = require "config"
 
-local MAGIC, VER = 0x544B, 3
+local MAGIC, VER = 0x544B, 4
 local HDR_FMT = "<HBBI4I4I4" -- 16B
 local MAX_PKT = 512 -- 包长上限（规格 5.5）
 

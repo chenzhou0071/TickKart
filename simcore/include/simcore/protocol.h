@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 #define TC_MAGIC 0x544B
-#define TC_VERSION 3
+#define TC_VERSION 4
 #define TC_CH_UNRELIABLE 0
 #define TC_CH_KCP 1
 // 类型（ch=0 payload 首字节）

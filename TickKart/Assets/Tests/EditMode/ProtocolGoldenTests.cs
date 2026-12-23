@@ -61,7 +61,7 @@ namespace TickKart.Tests
         [Test]
         public void HeaderMatchesGolden()
         {
-            Assert.AreEqual(3, Protocol.Version);
+            Assert.AreEqual(4, Protocol.Version);
             Assert.AreEqual(31, Protocol.KartWireSize);
             var bytes = Protocol.EncodeHeader(Protocol.ChUnreliable, 1, 0, 0xDEADBEEF);
             CollectionAssert.AreEqual(GoldenHex("header"), bytes);

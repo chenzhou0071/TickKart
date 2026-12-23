@@ -503,7 +503,9 @@ simcore/
 ├── src/protocol.cpp                   # 不变（使用宏）
 └── tests/test_protocol.cpp            # 版本断言 4
 server/
+├── service/udp_rt.lua                 # VER=4（顶部注释 ver(4)）
 ├── service/room.lua                   # 输入环/按 tick 消费/input_stats/race_start.tuning/tuning_update 广播/清理
+├── test/test_stub_push.lua            # 新增：捕获 push 并转发给测试 runner 的假成员/助手
 ├── test/test_room_inputs.lua          # 新增：输入按 tick 消费与 tuning 广播测试
 ├── test/test_room.lua                 # 适配 race_start.tuning / 观战不带
 ├── test/test_room_items.lua           # 适配 send_input 瞄准未来 tick

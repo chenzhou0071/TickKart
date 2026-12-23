@@ -59,7 +59,7 @@ static void expect_bytes(const std::vector<uint8_t>& expect, const uint8_t* got,
 TEST(Protocol, HeaderGolden) {
     const std::string json = slurp(GOLDEN_JSON);
     ASSERT_FALSE(json.empty());
-    ASSERT_EQ(3, TC_VERSION);
+    ASSERT_EQ(4, TC_VERSION);
 
     uint8_t buf[64] = {};
     int n = tc_encode_header(buf, (int)sizeof buf, TC_CH_UNRELIABLE, 1, 0, 0xDEADBEEFu);
@@ -77,9 +77,9 @@ TEST(Protocol, HeaderGolden) {
     EXPECT_EQ(-1, tc_decode_header(buf, n, &ch, &seq, &ack, &tok));
     EXPECT_EQ(-1, tc_encode_header(buf, 15, 0, 0, 0, 0));  // 缓冲不足
 
-    // 旧版本包头（ver=2）应被拒绝
+    // 旧版本包头（ver=TC_VERSION-1）应被拒绝
     buf[0] ^= 0xFF;
-    buf[2] = 2;
+    buf[2] = TC_VERSION - 1;
     EXPECT_EQ(-1, tc_decode_header(buf, n, &ch, &seq, &ack, &tok));
 }
 
