@@ -1,7 +1,8 @@
 """Task 12 S3 DoD 端到端验收脚本（跑在 WSL 内，连本机 skynet 服务端）。
 
 4 个内置客户端（纯 Python 标准库）同房跑 2 圈带道具整局：
-  - 协议 v3：16B 头 + 31B 快照车体 + box_mask / 导弹 / 香蕉尾部；
+  - 协议 v4（输入 tick 为服务器 tick 语义，包内最多带最近 5 帧冗余；快照布局同 v3）：
+    16B 头 + 31B 快照车体 + box_mask / 导弹 / 香蕉尾部；
   - ch1 最小 KCP 下行接收器：只收 12B 事件（cmd=81 PUSH）并立即回 ACK（cmd=82），
     校验事件 pad==0、seq 连续、4 客户端完全一致，且与 SERVER_LOG 新增窗口内
     ROOM_EVENT item_get/item_use/hit 行数/分类型计数一致；
@@ -37,11 +38,11 @@ TRACK_PATH = os.environ.get("TRACK_PATH", "shared/tracks/track01.json")
 SERVER_LOG = os.environ.get("SERVER_LOG", "")
 ITEMS_LUA_PATH = os.environ.get("ITEMS_LUA_PATH", "server/service/rules/items.lua")
 
-MAGIC, VER = 0x544B, 3
+MAGIC, VER = 0x544B, 4
 TOTAL_LAPS = 2  # 与服务端 config.lua TOTAL_LAPS 一致
 HDR_STRUCT = struct.Struct("<HBBIII")
 HDR_SIZE = HDR_STRUCT.size  # 16
-# 快照 v3：31B 车体（id + 5×f32(x,y,z,yaw,speed) + u32(last_input_tick) + 6×u8
+# 快照 v4（布局同 v3）：31B 车体（id + 5×f32(x,y,z,yaw,speed) + u32(last_input_tick) + 6×u8
 # （laps_done, rank, drift_state, flags, drift_charge, item））
 SNAP_KART = struct.Struct("<BfffffI6B")
 assert SNAP_KART.size == 31
@@ -203,14 +204,14 @@ class Client:
 
 
 class UdpEnd:
-    """UDP v3 实时面客户端：ch0 快照解析 + ch1 最小 KCP 下行接收器。
+    """UDP v4 实时面客户端：ch0 快照解析 + ch1 最小 KCP 下行接收器。
 
     KCP 接收器只实现下行事件交付所需的最小逻辑（不实现上行 KCP 发送）：
       - 解析 IKCP 24B 头（一个 UDP 包可含多段）；
       - cmd=81 PUSH：sn==rcv_nxt 则收 12B 完整事件（frg=0）并 rcv_nxt++，立即回
         ACK 段（cmd=82, sn=收到的 sn, una=rcv_nxt, wnd=256, len=0, conv=th, ts 回显）；
       - 重复 sn 重发 ACK；sn>rcv_nxt（缺口）不 ACK 等重传。
-      - ACK 经 UDP ch1 16B 头发出（VER=3, ch=1, seq 自增, ack=最新快照 seq 或 0, th）。
+      - ACK 经 UDP ch1 16B 头发出（VER=4, ch=1, seq 自增, ack=最新快照 seq 或 0, th）。
     """
 
     def __init__(self, token):
@@ -219,7 +220,8 @@ class UdpEnd:
         self.sock.setblocking(False)
         self.dest = (UDP_HOST, UDP_PORT)
         self.seq = 0
-        self.tick = 0
+        self.est_tick = 0   # 预计服务器将消费的 tick（快照到达后对齐 max(est_tick, snap_tick+2)）
+        self.hist = []      # 最近 5 帧输入环：(tick, steer_i8, throttle_u8, brake_u8, buttons_u8)，旧→新
         self.rx = 0
         self.bad = 0
         self.prev_tick = None
@@ -250,12 +252,20 @@ class UdpEnd:
 
     def input(self, steer=0.0, throttle=0.0, brake=0.0, buttons=0):
         self.seq += 1
-        self.tick += 1
+        self.est_tick += 1
         st = max(-127, min(127, int(round(steer * 127.0))))
         th = max(0, min(255, int(round(throttle * 255.0))))
         br = max(0, min(255, int(round(brake * 255.0))))
         bt = int(buttons) & 0xFF
-        body = struct.pack("<BIbBBB", 1, self.tick, st, th, br, bt)
+        entry = (self.est_tick, st, th, br, bt)
+        if self.hist and self.hist[-1][0] == self.est_tick:
+            self.hist[-1] = entry
+        else:
+            self.hist.append(entry)
+            if len(self.hist) > 5:
+                del self.hist[:-5]
+        body = struct.pack("<B", len(self.hist)) + b"".join(
+            struct.pack("<IbBBB", *e) for e in self.hist)
         pkt = HDR_STRUCT.pack(MAGIC, VER, 0, self.seq, 0, self.th) + b"\x01" + body
         self.sock.sendto(pkt, self.dest)
 
@@ -383,6 +393,8 @@ class UdpEnd:
             if self.prev_tick is not None and tick <= self.prev_tick:
                 self.tick_nonmono += 1
             self.prev_tick = tick
+            # 快照对齐：输入 tick 领先服务器当前 tick 至少 2 帧（直连固定 lead=2）
+            self.est_tick = max(self.est_tick, tick + 2)
             t_arr = time.time()
             if self.gap_tracking and self.last_snap_arrival is not None:
                 gap = t_arr - self.last_snap_arrival
@@ -504,6 +516,7 @@ class Driver:
         self.events = {}
         self.t_start = 0.0
         self.next_hello = 0.0
+        self.next_ka = 0.0  # pump_keepalive 下次发零输入保活的时间（30Hz 节流）
         # 自动用道具（同 Task 11）：持 item!=0 && 未受击（flags 0x10/0x40 均为 0）计 15 tick 后一帧 buttons=2
         self.item_ticks = 0
         self.item_pulse = False
@@ -590,7 +603,11 @@ def drain_into(d):
 
 
 def pump_keepalive(drivers):
-    """收 TCP 进 events、pump UDP 并发零输入保活（防 5s UDP 静默被判暂离）。"""
+    """收 TCP 进 events、pump UDP 并发零输入保活（30Hz 节流，防止 est_tick 跑得比服务器 tick 快）。
+
+    防 5s UDP 静默被判暂离；30Hz 节流避免每 10ms 调 input() 让 est_tick 约 3× 增长。
+    """
+    now = time.monotonic()
     for d in drivers:
         if d.c is not None and not d.c.closed:
             d.c.pump()
@@ -603,7 +620,9 @@ def pump_keepalive(drivers):
             if d.u.last is None and time.time() >= d.next_hello:
                 d.u.hello()
                 d.next_hello = time.time() + 0.3
-            d.u.input(0.0, 0.0, 0.0, 0)
+            if now >= d.next_ka:
+                d.u.input(0.0, 0.0, 0.0, 0)
+                d.next_ka = now + 1.0 / 30.0
 
 
 def _diag(drivers):
@@ -916,11 +935,16 @@ def validate_events(evs):
             counts["item_get"] += 1
         elif et == EV_USE:
             assert 1 <= a <= 3, ("item_use item", a, eseq)
-            assert c == 0, ("item_use c", c, eseq)
             if a == 1:
                 assert b == 0, ("item_use boost entity must be 0", b, eseq)
+                assert c == 0, ("item_use boost c must be 0", c, eseq)
+            elif a == 2:
+                assert 1 <= b <= 255, ("item_use entity", b, eseq)
+                # 导弹 item_use 的 c = 锁定目标 slot + 1（0=无目标），供客户端红边预警
+                assert 0 <= c <= 4, ("item_use missile target", c, eseq)
             else:
                 assert 1 <= b <= 255, ("item_use entity", b, eseq)
+                assert c == 0, ("item_use banana c must be 0", c, eseq)
             counts["item_use"] += 1
         else:
             assert a in (2, 3), ("hit source", a, eseq)

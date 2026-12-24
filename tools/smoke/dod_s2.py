@@ -5,7 +5,7 @@
   python3 tools/smoke/dod_s2.py spectate   # 掉线暂离、重连观战（输入忽略）、赛末踢出、Results 面板与重新进房
   python3 tools/smoke/dod_s2.py all        # 全部（约 3–5 分钟）
 
-协议 v3：
+协议 v4（输入 tick 为服务器 tick 语义，包内最多带最近 5 帧冗余；快照布局同 v3）：
   TCP 9001：u32 BE 长度 + UTF-8 JSON
   UDP 9002：16B 小端头 + ch0 payload（首字节 0=HELLO / 1=INPUT / 2=SNAPSHOT）；ch1 为 KCP 事件（本脚本不消费）
              SNAPSHOT：u32 tick + u8 n + n×31B SnapshotKart（<BfffffI6B>）
@@ -26,7 +26,7 @@ UDP_HOST = os.environ.get("UDP_HOST") or TCP_HOST
 UDP_PORT = int(os.environ.get("UDP_PORT", "9002"))
 TRACK_PATH = os.environ.get("TRACK_PATH", "shared/tracks/track01.json")
 
-MAGIC, VER = 0x544B, 3
+MAGIC, VER = 0x544B, 4
 TOTAL_LAPS = 2  # 与服务端 config.lua TOTAL_LAPS 一致
 HDR_STRUCT = struct.Struct("<HBBIII")
 HDR_SIZE = HDR_STRUCT.size  # 16
@@ -129,7 +129,7 @@ class Client:
 
 
 class UdpEnd:
-    """UDP 实时面客户端 v3：HELLO / INPUT(1 帧) / 解析 31B SNAPSHOT 车体与尾部箱子/导弹/香蕉。"""
+    """UDP 实时面客户端 v4：HELLO / INPUT(最近 5 帧冗余) / 解析 31B SNAPSHOT 车体与尾部箱子/导弹/香蕉（布局同 v3）。"""
 
     def __init__(self, token):
         self.th = token & 0xFFFFFFFF
@@ -137,13 +137,14 @@ class UdpEnd:
         self.sock.setblocking(False)
         self.dest = (UDP_HOST, UDP_PORT)
         self.seq = 0
-        self.tick = 0
+        self.est_tick = 0   # 预计服务器将消费的 tick（快照到达后对齐 max(est_tick, snap_tick+2)）
+        self.hist = []      # 最近 5 帧输入环：(tick, steer_i8, throttle_u8, brake_u8, buttons_u8)，旧→新
         self.rx = 0
         self.bad = 0
         self.last = None
 
     def _bad_snap(self, what):
-        """v3 快照长度不足：丢弃该帧并限频告警（stderr，不污染验收输出）。"""
+        """v4 快照（布局同 v3）长度不足：丢弃该帧并限频告警（stderr，不污染验收输出）。"""
         self.bad += 1
         if self.bad <= 3 or self.bad % 100 == 0:
             print(f"dod_s2: bad snapshot ({what}) count={self.bad}", file=sys.stderr)
@@ -154,12 +155,20 @@ class UdpEnd:
 
     def input(self, steer=0.0, throttle=0.0, brake=0.0, buttons=0):
         self.seq += 1
-        self.tick += 1
+        self.est_tick += 1
         st = max(-127, min(127, int(round(steer * 127.0))))
         th = max(0, min(255, int(round(throttle * 255.0))))
         br = max(0, min(255, int(round(brake * 255.0))))
         bt = int(buttons) & 0xFF
-        body = struct.pack("<BIbBBB", 1, self.tick, st, th, br, bt)
+        entry = (self.est_tick, st, th, br, bt)
+        if self.hist and self.hist[-1][0] == self.est_tick:
+            self.hist[-1] = entry
+        else:
+            self.hist.append(entry)
+            if len(self.hist) > 5:
+                del self.hist[:-5]
+        body = struct.pack("<B", len(self.hist)) + b"".join(
+            struct.pack("<IbBBB", *e) for e in self.hist)
         pkt = HDR_STRUCT.pack(MAGIC, VER, 0, self.seq, 0, self.th) + b"\x01" + body
         self.sock.sendto(pkt, self.dest)
 
@@ -213,6 +222,8 @@ class UdpEnd:
                 bid, owner, bx, bz = SNAP_BANANA.unpack_from(data, off)
                 off += SNAP_BANANA.size
                 bananas.append({"id": bid, "owner": owner, "x": bx, "z": bz})
+            # 快照对齐：输入 tick 领先服务器当前 tick 至少 2 帧（直连固定 lead=2）
+            self.est_tick = max(self.est_tick, tick + 2)
             snap = {"tick": tick, "seq": seq, "ack": ack, "karts": karts,
                     "box_mask": box_mask, "missiles": missiles, "bananas": bananas,
                     "t": time.time()}
@@ -330,6 +341,7 @@ class Driver:
         self.probe_drive = False
         self.events = {}
         self.t_start = 0.0
+        self.next_ka = 0.0  # pump_keepalive 下次发零输入保活的时间（30Hz 节流）
 
 
 def kart_of(snap, slot):
@@ -414,11 +426,12 @@ def drain_into(d, pump_udp=True):
 
 
 def pump_keepalive(drivers):
-    """收 TCP 进 events、pump UDP 并发零输入保活。
+    """收 TCP 进 events、pump UDP 并发零输入保活（30Hz 节流，防止 est_tick 跑得比服务器 tick 快）。
 
     服务端 udp_rt 对在房玩家 UDP 静默 >= UDP_AWAY_S(5s) 即标暂离（不分房间状态），
     因此赛后 Results→Ready→再准备 Countdown 期间也不能停发 UDP。
     """
+    now = time.monotonic()
     for d in drivers:
         if d.c is not None and not d.c.closed:
             d.c.pump()
@@ -428,8 +441,9 @@ def pump_keepalive(drivers):
                 d.c.msgs = []
         if d.u is not None and d.udp_pump:
             d.u.pump()
-            if d.udp_send:
+            if d.udp_send and now >= d.next_ka:
                 d.u.input(0.0, 0.0, 0.0, 0)
+                d.next_ka = now + 1.0 / 30.0
 
 
 def _diag(drivers):
