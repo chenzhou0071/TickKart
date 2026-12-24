@@ -48,6 +48,57 @@ namespace TickKart.Game
             public float X, Z, S;
         }
 
+        /// <summary>
+        /// 生成服务端/simcore 共用的 TKT1 赛道 blob（与 server/service/rules/track.lua 逐字节一致）：
+        /// 24B 头 &lt;I4 I2 I2 I4 I4 f f&gt;（magic 0x31544B54、version 1、reserved 0、#points、
+        /// checkpoint_count、length、road_width）+ 每点 12B &lt;f f f&gt;（X, Z, S，顺序同 Points）。
+        /// 总长 24 + 12×Points.Count（track01 = 38508 B）。
+        /// </summary>
+        public byte[] BuildBlob()
+        {
+            int n = Points.Count;
+            var blob = new byte[24 + 12 * n];
+            PutU32(blob, 0, 0x31544B54u); // 'TKT1'
+            PutU16(blob, 4, 1);           // version
+            PutU16(blob, 6, 0);           // reserved
+            PutU32(blob, 8, (uint)n);
+            PutU32(blob, 12, (uint)CheckpointCount);
+            PutF32(blob, 16, Length);
+            PutF32(blob, 20, RoadWidth);
+            for (int i = 0; i < n; i++)
+            {
+                int off = 24 + i * 12;
+                TrackPoint p = Points[i];
+                PutF32(blob, off, p.X);
+                PutF32(blob, off + 4, p.Z);
+                PutF32(blob, off + 8, p.S);
+            }
+            return blob;
+        }
+
+        private static void PutU16(byte[] buf, int offset, ushort v)
+        {
+            buf[offset] = (byte)(v & 0xFF);
+            buf[offset + 1] = (byte)((v >> 8) & 0xFF);
+        }
+
+        private static void PutU32(byte[] buf, int offset, uint v)
+        {
+            buf[offset] = (byte)(v & 0xFF);
+            buf[offset + 1] = (byte)((v >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((v >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((v >> 24) & 0xFF);
+        }
+
+        private static void PutF32(byte[] buf, int offset, float v)
+        {
+            byte[] b = BitConverter.GetBytes(v); // 目标平台均为小端
+            buf[offset] = b[0];
+            buf[offset + 1] = b[1];
+            buf[offset + 2] = b[2];
+            buf[offset + 3] = b[3];
+        }
+
         public static TrackData Load(string path)
         {
             return Parse(File.ReadAllText(path, Encoding.UTF8));

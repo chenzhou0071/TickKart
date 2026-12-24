@@ -159,5 +159,127 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(77, sampled[0].DriftCharge);
             Assert.AreEqual(3, sampled[0].Item);
         }
+
+        // ---------- Task 4：SampleServerTime（按绝对服务器时间采样，不改状态） ----------
+
+        private static Protocol.KartState FullKart(byte id, float x, float z, float yaw, float speed,
+            uint lastInputTick, byte laps, byte rank, byte driftState, byte flags, byte driftCharge, byte item)
+        {
+            return new Protocol.KartState
+            {
+                Id = id, X = x, Y = 0f, Z = z, Yaw = yaw, Speed = speed, LastInputTick = lastInputTick,
+                LapsDone = laps, Rank = rank, DriftState = driftState, Flags = flags, DriftCharge = driftCharge,
+                Item = item,
+            };
+        }
+
+        [Test]
+        public void SampleServerTimeInterpolatesMidpointAndUsesEarlierDiscreteFields()
+        {
+            var buf = new SnapshotBuffer();
+            const float rtt = 0.04f;
+            // tick 1 serverTime = 1/30；tick 4 serverTime = 4/30
+            buf.Push(1, new[]
+            {
+                FullKart(0, 0f, 0f, 0f, 30f, 11, 1, 2, 1, 5, 96, 2),
+            }, 1.0, rtt);
+            buf.Push(4, new[]
+            {
+                FullKart(0, 3f, 0f, 350f * UnityEngine.Mathf.Deg2Rad, 30f, 14, 2, 1, 2, 6, 200, 0),
+            }, 1.1, rtt);
+
+            var sampled = new SnapshotBuffer.SampledKart[4];
+            int n = buf.SampleServerTime(2.5 / 30.0, sampled); // 两帧中点，t = 0.5
+            Assert.AreEqual(1, n);
+            Assert.AreEqual(1.5f, sampled[0].X, 1e-4f);
+            Assert.AreEqual(0f, sampled[0].Z, 1e-4f);
+            Assert.AreEqual(-5f, sampled[0].Yaw * UnityEngine.Mathf.Rad2Deg, 1e-2f); // 0°→350° 最短弧 -10° 的一半
+            Assert.IsFalse(sampled[0].Extrapolated);
+            Assert.AreEqual(11u, sampled[0].LastInputTick);
+            Assert.AreEqual(1, sampled[0].LapsDone);
+            Assert.AreEqual(2, sampled[0].Rank);
+            Assert.AreEqual(1, sampled[0].DriftState);
+            Assert.AreEqual(5, sampled[0].Flags);
+            Assert.AreEqual(96, sampled[0].DriftCharge);
+            Assert.AreEqual(2, sampled[0].Item);
+        }
+
+        [Test]
+        public void SampleServerTimeClampsBeforeEarliest()
+        {
+            var buf = new SnapshotBuffer();
+            buf.Push(5, new[]
+            {
+                FullKart(0, 1f, 2f, 0.5f, 10f, 7, 0, 1, 0, 0, 0, 7),
+            }, 1.0, 0.04f);
+
+            var sampled = new SnapshotBuffer.SampledKart[4];
+            int n = buf.SampleServerTime(0.0, sampled); // 早于 5/30
+            Assert.AreEqual(1, n);
+            Assert.AreEqual(1f, sampled[0].X, 1e-4f);
+            Assert.AreEqual(2f, sampled[0].Z, 1e-4f);
+            Assert.AreEqual(0.5f, sampled[0].Yaw, 1e-6f);
+            Assert.AreEqual(10f, sampled[0].Speed, 1e-6f);
+            Assert.AreEqual(7, sampled[0].Item);
+            Assert.IsFalse(sampled[0].Extrapolated);
+        }
+
+        [Test]
+        public void SampleServerTimeExtrapolatesWithin100msThenFreezes()
+        {
+            var buf = new SnapshotBuffer();
+            buf.Push(10, new[] { Kart(0, 5f, 7f, 0f, 30f) }, 1.0, 0.04f);
+            double latest = 10.0 / 30.0;
+            var sampled = new SnapshotBuffer.SampledKart[4];
+
+            int n = buf.SampleServerTime(latest + 0.02, sampled); // ≤0.1s 外推
+            Assert.AreEqual(1, n);
+            Assert.AreEqual(5f, sampled[0].X, 1e-4f);
+            Assert.AreEqual(7f + 30f * 0.02f, sampled[0].Z, 1e-3f);
+            Assert.IsTrue(sampled[0].Extrapolated);
+            Assert.IsFalse(buf.NetworkWarning);
+            Assert.AreEqual(0.0, buf.LastRenderTime);
+
+            n = buf.SampleServerTime(latest + 0.17, sampled); // >0.1s 定格最新（不置 warning）
+            Assert.AreEqual(1, n);
+            Assert.AreEqual(5f, sampled[0].X, 1e-4f);
+            Assert.AreEqual(7f, sampled[0].Z, 1e-4f);
+            Assert.IsTrue(sampled[0].Extrapolated);
+            Assert.IsFalse(buf.NetworkWarning);
+            Assert.AreEqual(0.0, buf.LastRenderTime);
+        }
+
+        [Test]
+        public void SampleServerTimeLeavesStateUntouchedWhenEmptyOrSampling()
+        {
+            var sampled = new SnapshotBuffer.SampledKart[4];
+
+            // 空缓冲：返回 0，不置 warning、不改 LastRenderTime
+            var empty = new SnapshotBuffer();
+            Assert.AreEqual(0, empty.SampleServerTime(1.0, sampled));
+            Assert.IsFalse(empty.NetworkWarning);
+            Assert.AreEqual(0.0, empty.LastRenderTime);
+
+            // 空缓冲已带 warning：SampleServerTime 不清除也不改动
+            empty.Sample(1.0, sampled);
+            Assert.IsTrue(empty.NetworkWarning);
+            Assert.AreEqual(0.0, empty.LastRenderTime);
+            Assert.AreEqual(0, empty.SampleServerTime(1.0, sampled));
+            Assert.IsTrue(empty.NetworkWarning);
+            Assert.AreEqual(0.0, empty.LastRenderTime);
+
+            // 有数据：Sample 写入 LastRenderTime/NetworkWarning 后，SampleServerTime 不改它们
+            var buf = new SnapshotBuffer();
+            buf.Push(10, new[] { Kart(0, 0f, 0f, 0f, 30f) }, 1.0, 0.04f);
+            buf.Sample(1.2, sampled); // renderTime 超出最新帧 >0.1s → NetworkWarning=true
+            double lastRender = buf.LastRenderTime;
+            bool warning = buf.NetworkWarning;
+            Assert.IsTrue(warning);
+            Assert.Greater(lastRender, 0.0);
+
+            Assert.AreEqual(1, buf.SampleServerTime(10.0 / 30.0 + 0.5, sampled));
+            Assert.AreEqual(warning, buf.NetworkWarning);
+            Assert.AreEqual(lastRender, buf.LastRenderTime);
+        }
     }
 }

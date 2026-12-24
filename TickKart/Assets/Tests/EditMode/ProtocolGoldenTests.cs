@@ -516,5 +516,49 @@ namespace TickKart.Tests
             Assert.Throws<ArgumentException>(() => SimNative.SimStep(state, input, 1, new byte[8], tuning));
             Assert.Throws<InvalidOperationException>(() => SimNative.SimStep(state, input, 1, track, tuning, 0f));
         }
+
+        // ---------- S4 Task 4：race_start tuning JSON 解析（MiniJson → TuningConfig） ----------
+
+        [Test]
+        public void RaceStartTuningJsonBuildsBlob()
+        {
+            const string raceStart = @"{
+                ""type"": ""race_start"",
+                ""track"": ""track01"",
+                ""slot"": 0,
+                ""timeout_s"": 240,
+                ""tuning"": {
+                    ""MAX_SPEED"": 30, ""ACCEL"": 12, ""BRAKE"": 20, ""DRAG"": 1.5,
+                    ""REVERSE_MAX_SPEED"": 6, ""REVERSE_ACCEL"": 6, ""OVERSPEED_DECEL"": 12,
+                    ""TURN_RATE"": 2.3, ""GRIP_MIN"": 0.4, ""DRIFT_CHARGE_TIME"": 1.2,
+                    ""DRIFT_MIN_SPEED"": 5, ""DRIFT_MIN_STEER"": 0.2,
+                    ""DRIFT_DECEL_START"": 5, ""DRIFT_DECEL_END"": 10, ""DRIFT_TURN_GAIN"": 1.2,
+                    ""BOOST_TIME"": 1.5, ""BOOST_MAX_SPEED_FACTOR"": 1.3, ""BOOST_ACCEL"": 15,
+                    ""WALL_LOSS"": 0.75, ""WALL_COOLDOWN"": 0.25, ""CAR_RADIUS"": 1.2, ""CAR_LOSS"": 0.85,
+                    ""TURN_SPEED_FACTOR"": 0.7333333, ""DRIFT_SLIP_MAX"": 0.7,
+                    ""DRIFT_SLIP_BUILD"": 6, ""DRIFT_SLIP_RECOVER"": 18, ""DRIFT_COUNTER_GAIN"": 0.4
+                }
+            }";
+            Dictionary<string, object> msg = MiniJson.AsObject(MiniJson.Parse(raceStart));
+            Assert.IsNotNull(msg);
+            Assert.AreEqual("race_start", MiniJson.Str(msg, "type"));
+            Dictionary<string, object> tuning = MiniJson.AsObject(msg["tuning"]);
+            Assert.IsNotNull(tuning);
+
+            byte[] blob;
+            string error;
+            Assert.IsTrue(TuningConfig.TryBuildBlob(tuning, out blob, out error), error);
+            Assert.IsNull(error);
+            Assert.AreEqual(108, blob.Length);
+            Assert.AreEqual(TuningConfig.BlobSize, 108);
+            for (int i = 0; i < TuningConfig.FieldCount; i++)
+            {
+                string name = TuningConfig.FieldNames[i];
+                Assert.IsTrue(tuning.ContainsKey(name), "missing " + name);
+                float expected = (float)(double)tuning[name];
+                float actual = BitConverter.ToSingle(blob, i * 4);
+                Assert.AreEqual(expected, actual, 1e-5f, name);
+            }
+        }
     }
 }

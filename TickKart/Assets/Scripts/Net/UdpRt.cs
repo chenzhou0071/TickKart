@@ -23,6 +23,10 @@ namespace TickKart.Net
 
         public string LastError { get; private set; }
         public bool IsOpen => _sock != null;
+        /// <summary>上行包序号（最近一次发送的包 seq：HELLO=0，之后 INPUT/KCP 包自增；统计用）。</summary>
+        public uint TxSeq => _seqOut;
+        /// <summary>服务器最近在快照包头 ack 中确认收到的上行 seq（0=尚未确认；Open 复位）。</summary>
+        public uint LastAckedSeq { get; private set; }
         /// <summary>最近收到的快照包 seq（用于回填到 INPUT/KCP 包的 ack 字段）。</summary>
         public uint LastServerSeq { get; private set; }
         /// <summary>RTT 估计（秒），由服务器快照包头 ack 匹配本地发送时刻得到。</summary>
@@ -67,6 +71,7 @@ namespace TickKart.Net
             Close();
             _tokenHash = tokenHash;
             _seqOut = 0;
+            LastAckedSeq = 0;
             LastServerSeq = 0;
             RttSec = 0f;
             Array.Clear(_sentSeq, 0, _sentSeq.Length);
@@ -112,7 +117,8 @@ namespace TickKart.Net
 
         /// <summary>
         /// 发送一包 INPUT：body 为最近 ≤5 帧（旧→新，最后一帧为最新），seq 自增。
-        /// 服务器只收 seq 不回退的包，并按最后一帧更新该 slot 的输入。
+        /// 服务器只收 seq 不回退的包，并按每帧 tick 调度写入每槽 64 帧输入环、逐帧消费
+        /// （不是仅按最后一帧直接覆盖）。
         /// </summary>
         public void SendInput(double nowSec, uint[] ticks, sbyte[] steer, byte[] throttle, byte[] brake, byte[] buttons)
         {
@@ -252,6 +258,7 @@ namespace TickKart.Net
             // 只用最新帧的 ack 估 RTT（服务器回包包头的 ack = 最近一次收到的上行 seq）
             if (newestAck != 0)
             {
+                LastAckedSeq = newestAck;
                 int slot = (int)(newestAck % SentRing);
                 if (_sentSeq[slot] == newestAck && _sentAt[slot] > 0.0)
                 {

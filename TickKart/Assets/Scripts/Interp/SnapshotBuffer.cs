@@ -117,23 +117,45 @@ namespace TickKart.Interp
             }
             double renderTime = localNow - _serverOffset - RenderDelaySec;
             LastRenderTime = renderTime;
-            NetworkWarning = false;
+            bool freezeBeyond;
+            int n = SampleAt(renderTime, outKarts, cap, out freezeBeyond);
+            NetworkWarning = freezeBeyond;
+            return n;
+        }
 
+        /// <summary>
+        /// 按绝对服务器时间采样所有车（delay 0，供 Follow 模式与交接使用）；
+        /// 与 Sample 共用插值/≤100ms 外推/>100ms 定格逻辑，但不依赖 offset，
+        /// 且不修改 NetworkWarning 与 LastRenderTime。空缓冲返回 0 且不改任何状态。
+        /// </summary>
+        public int SampleServerTime(double serverTime, SampledKart[] outKarts)
+        {
+            if (outKarts == null) throw new ArgumentNullException(nameof(outKarts));
+            int cap = Math.Min(outKarts.Length, MaxKarts);
+            if (_count == 0) return 0;
+            bool freezeBeyond;
+            return SampleAt(serverTime, outKarts, cap, out freezeBeyond);
+        }
+
+        // 按帧 ServerTime 采样核心：早于最早定格最早；晚于最新 ≤0.1s 外推、>0.1s 定格最新并置 freezeBeyond。
+        private int SampleAt(double sampleTime, SampledKart[] outKarts, int cap, out bool freezeBeyond)
+        {
+            freezeBeyond = false;
             Entry first = _ring[_head];
             Entry last = _ring[(_head + _count - 1) % Capacity];
 
-            if (renderTime <= first.ServerTime)
+            if (sampleTime <= first.ServerTime)
             {
-                // 缓冲尚未覆盖渲染时刻（刚开赛）：用最早帧定格
+                // 缓冲尚未覆盖采样时刻（刚开赛）：用最早帧定格
                 FillSingle(first, outKarts, cap, false);
                 return Math.Min(first.Karts.Length, cap);
             }
-            if (renderTime >= last.ServerTime)
+            if (sampleTime >= last.ServerTime)
             {
-                double gap = renderTime - last.ServerTime;
+                double gap = sampleTime - last.ServerTime;
                 if (gap > MaxExtrapolateSec)
                 {
-                    NetworkWarning = true;
+                    freezeBeyond = true;
                     FillSingle(last, outKarts, cap, true);
                 }
                 else
@@ -148,7 +170,7 @@ namespace TickKart.Interp
             {
                 Entry cur = _ring[(_head + i) % Capacity];
                 Entry nxt = _ring[(_head + i + 1) % Capacity];
-                if (cur.ServerTime <= renderTime && renderTime < nxt.ServerTime)
+                if (cur.ServerTime <= sampleTime && sampleTime < nxt.ServerTime)
                 {
                     a = cur;
                     b = nxt;
@@ -156,7 +178,7 @@ namespace TickKart.Interp
                 }
             }
             double span = b.ServerTime - a.ServerTime;
-            float t = span > 1e-9 ? (float)((renderTime - a.ServerTime) / span) : 1f;
+            float t = span > 1e-9 ? (float)((sampleTime - a.ServerTime) / span) : 1f;
             FillInterpolated(a, b, t, outKarts, cap);
             return Math.Min(a.Karts.Length, cap);
         }

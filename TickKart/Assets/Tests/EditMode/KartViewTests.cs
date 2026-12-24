@@ -7,6 +7,7 @@ namespace TickKart.EditModeTests
     /// <summary>
     /// S2 车辆视图（BlueFlash 卡丁车模型）EditMode 测试：
     /// 4 个 slot 均加载对应配色模型且含 4 个独立车轮；车轮按 speed / 滚动半径绕本地 X 轴旋转。
+    /// 车轮/特效节点挂在 Visual 子节点下（KartView.CreateVisualNode 于 S3 引入）。
     /// </summary>
     public class KartViewTests
     {
@@ -19,13 +20,13 @@ namespace TickKart.EditModeTests
                 try
                 {
                     Assert.IsTrue(v.UsingModel, "slot " + slot + " should load BlueFlash model");
-                    Assert.IsNotNull(v.transform.Find("Wheel_FL"), "slot " + slot + " Wheel_FL");
-                    Assert.IsNotNull(v.transform.Find("Wheel_FR"), "slot " + slot + " Wheel_FR");
-                    Assert.IsNotNull(v.transform.Find("Wheel_RL"), "slot " + slot + " Wheel_RL");
-                    Assert.IsNotNull(v.transform.Find("Wheel_RR"), "slot " + slot + " Wheel_RR");
+                    Assert.IsNotNull(v.transform.Find("Visual/Wheel_FL"), "slot " + slot + " Wheel_FL");
+                    Assert.IsNotNull(v.transform.Find("Visual/Wheel_FR"), "slot " + slot + " Wheel_FR");
+                    Assert.IsNotNull(v.transform.Find("Visual/Wheel_RL"), "slot " + slot + " Wheel_RL");
+                    Assert.IsNotNull(v.transform.Find("Visual/Wheel_RR"), "slot " + slot + " Wheel_RR");
                     // Unity 左手系导入后左前轮在 -X、前轮在 +Z（车头朝 +Z）
-                    Assert.Less(v.transform.Find("Wheel_FL").localPosition.x, 0f, "Wheel_FL at -X");
-                    Assert.Greater(v.transform.Find("Wheel_FL").localPosition.z, 0f, "front wheel at +Z");
+                    Assert.Less(v.transform.Find("Visual/Wheel_FL").localPosition.x, 0f, "Wheel_FL at -X");
+                    Assert.Greater(v.transform.Find("Visual/Wheel_FL").localPosition.z, 0f, "front wheel at +Z");
                     Assert.AreEqual(0, v.GetComponentsInChildren<Collider>(true).Length, "model must have no colliders");
                 }
                 finally
@@ -47,8 +48,8 @@ namespace TickKart.EditModeTests
             try
             {
                 Assert.IsTrue(v.UsingModel, "slot 0 should load BlueFlash model");
-                Transform fl = v.transform.Find("Wheel_FL");
-                Transform rl = v.transform.Find("Wheel_RL");
+                Transform fl = v.transform.Find("Visual/Wheel_FL");
+                Transform rl = v.transform.Find("Visual/Wheel_RL");
 
                 // 前进：绕本地 +X 正转（轮顶向 +Z 车头方向滚动）
                 v.AdvanceWheels(10f, 0.01f);
@@ -82,8 +83,8 @@ namespace TickKart.EditModeTests
             try
             {
                 Assert.IsTrue(v.UsingModel, "slot 0 should load BlueFlash model");
-                GameObject sparkL = v.transform.Find("DriftSpark_L").gameObject;
-                GameObject flameL = v.transform.Find("BoostFlame_L").gameObject;
+                GameObject sparkL = v.transform.Find("Visual/DriftSpark_L").gameObject;
+                GameObject flameL = v.transform.Find("Visual/BoostFlame_L").gameObject;
                 Assert.IsNotNull(sparkL, "DriftSpark_L exists");
                 Assert.IsNotNull(flameL, "BoostFlame_L exists");
                 Assert.IsFalse(sparkL.activeSelf, "sparks hidden when normal");
@@ -100,7 +101,7 @@ namespace TickKart.EditModeTests
                 // 漂移时前轮反打（EditMode yawRate=0 → 反打 −18°）；
                 // 批处理模式下 Time.deltaTime 可能非零，多帧让打角收敛，并从车轮本地 X 轴读取
                 // （localRotation = Ry(steer)·Rx(spin)，车轮滚动自转不影响本地 X 轴方向，避免欧拉角分解回绕）
-                Transform fl = v.transform.Find("Wheel_FL");
+                Transform fl = v.transform.Find("Visual/Wheel_FL");
                 for (int i = 0; i < 60; i++) v.Apply(0f, 0f, 0f, 0f, 15f, false, 1, 1, 128);
                 Vector3 wheelRight = fl.localRotation * Vector3.right;
                 float steerDeg = Mathf.Atan2(-wheelRight.z, wheelRight.x) * Mathf.Rad2Deg;
