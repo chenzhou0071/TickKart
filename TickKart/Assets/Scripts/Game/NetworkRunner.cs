@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using TickKart.Dev;
 using TickKart.Interp;
 using TickKart.Net;
 using TickKart.Sim;
@@ -182,6 +183,30 @@ namespace TickKart.Game
         private float _lastSelfDisplayZ;
         private readonly List<double> _hardCorrTimes = new List<double>(8);
 
+        // S4：本机统一视图 + 网络统计面板（NetStatsModel 每帧填充，F1 开关）
+        private struct SelfView
+        {
+            public bool Valid;
+            public bool FromPredict;
+            public float X, Y, Z, Yaw, Speed;
+            public byte DriftState, Flags, DriftCharge;
+        }
+        private SelfView _selfView;
+        private NetStatsModel _netStatsModel;
+        private NetStatsPanel _netStatsPanel;
+        private float _raceSeconds;
+        private float _statWindowSec;
+        private double _lastStatsNow;
+        private uint _statLastTxSeq;
+        private uint _statLastAckSeq;
+        private long _statLastReplays;
+        private int _dlPrevTick;
+        private int _dlWindowMissing;
+        private int _dlWindowReceived;
+        private float _uplinkLossEma;
+        private float _downlinkGapPct;
+        private float _replaysPerSec;
+
         // 采样/渲染/平滑度统计
         private readonly SnapshotBuffer.SampledKart[] _sampled = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
         private readonly Vector3[] _prevPos = new Vector3[SnapshotBuffer.MaxKarts];
@@ -272,6 +297,11 @@ namespace TickKart.Game
             _lobby.OnReady = OnLobbyReady;
             _lobby.OnAnimalChanged = OnLobbyAnimalChanged;
 
+            _netStatsModel = new NetStatsModel();
+            _netStatsPanel = gameObject.AddComponent<NetStatsPanel>();
+            _netStatsPanel.Model = _netStatsModel;
+            _lastStatsNow = Now;
+
             _wantRoom = autoJoin;
             Log($"[TK] start name={playerName} room={roomKey} tcp={tcpHost}:{tcpPort} udp={EffectiveUdpHost} delay={simDelayMs} loss={simLossPct}% autopilot={autopilot} autoJoin={autoJoin} autoReady={autoReady}");
             ConnectAndLogin();
@@ -280,6 +310,11 @@ namespace TickKart.Game
         private void Update()
         {
             double now = Now;
+            // S4：F1 开关网络统计面板（仅新 Input System）
+            if (_netStatsModel != null && Keyboard.current != null && Keyboard.current.f1Key.wasPressedThisFrame)
+            {
+                _netStatsModel.Visible = !_netStatsModel.Visible;
+            }
             PumpTcp(now);
             _udp.Poll(now);
             if (_kcp != null) _kcp.Update(now);
@@ -318,11 +353,13 @@ namespace TickKart.Game
             {
                 if (_spectating && !_raceOver) HandleSpectateMouse();
                 UpdateInput(now);
+                RefreshSelfView(now);
                 UpdateRacers(now);
                 LogStatus(now);
             }
             else
             {
+                RefreshSelfView(now);
                 UpdateLobbyKeepalive(now);
             }
             // 最后完赛者：成绩弹窗（「继续」）展示期到 → 自动跳战绩面板
@@ -341,6 +378,7 @@ namespace TickKart.Game
                 }
             }
             SyncModels(now);
+            UpdateNetStats(now);
 
             if (runSeconds > 0f && now - _startedAt >= runSeconds)
             {
@@ -1072,7 +1110,6 @@ namespace TickKart.Game
                 _predictor.MarkOff();
                 _netClock.Reset();
                 _predAbandoned = false;
-                _hardCorrTimes.Clear();
             }
             else
             {
@@ -1100,8 +1137,21 @@ namespace TickKart.Game
                 _inputTick = 0;
                 _nextInputAt = 0;
                 _predictor.Init(_trackBlob, _tuningBlob, _track.Spawns[slot], _track.Length, slot);
-                _hardCorrTimes.Clear();
+                _lastSelfDisplayX = _track.Spawns[slot].X;
+                _lastSelfDisplayZ = _track.Spawns[slot].Z;
             }
+            // S4 统计窗口重置：_raceSeconds 与 _hardCorrTimes 跨局累计不清（仅 ClearRaceState 归零）
+            _statWindowSec = 0f;
+            _lastStatsNow = now;
+            _statLastTxSeq = _udp.TxSeq;
+            _statLastAckSeq = _udp.LastAckedSeq;
+            _statLastReplays = _predictor.ReplayCount;
+            _dlPrevTick = 0;
+            _dlWindowMissing = 0;
+            _dlWindowReceived = 0;
+            _uplinkLossEma = 0f;
+            _downlinkGapPct = 0f;
+            _replaysPerSec = 0f;
             Log($"[TK] race_start slot={slot} track={track} timeout_s={_timeoutSeconds} spectator={spectator} pid={_playerId} delay={simDelayMs} loss={simLossPct}%");
             if (!_udp.IsOpen)
             {
@@ -1253,19 +1303,43 @@ namespace TickKart.Game
             _nextInputAt = now + InputPeriod;
         }
 
-        /// <summary>采样一次当前操控输入到 _input（本地键盘轮询 / autopilot 控车；道具 gate 按 spec §6.5：失控 0x10 或晕眩 0x40 不可用，减速 0x20 可用）。</summary>
+        /// <summary>采样一次当前操控输入到 _input（本地键盘轮询 / autopilot 控车；控车位置优先本机统一视图 _selfView，道具 gate 按 spec §6.5：失控 0x10 或晕眩 0x40 不可用，减速 0x20 可用）。</summary>
         private void SampleDriveInput()
         {
             if (autopilot && _track != null && _pilot != null)
             {
-                Protocol.KartState own;
-                if (_slot >= 0 && TryGetLatestKart((byte)_slot, out own))
+                Protocol.KartState own = default;
+                bool haveOwn = _slot >= 0 && TryGetLatestKart((byte)_slot, out own);
+                float px, pz, pyaw;
+                bool havePos;
+                if (_selfView.Valid)
+                {
+                    px = _selfView.X;
+                    pz = _selfView.Z;
+                    pyaw = _selfView.Yaw;
+                    havePos = true;
+                }
+                else if (haveOwn)
+                {
+                    px = own.X;
+                    pz = own.Z;
+                    pyaw = own.Yaw;
+                    havePos = true;
+                }
+                else
+                {
+                    px = 0f;
+                    pz = 0f;
+                    pyaw = 0f;
+                    havePos = false;
+                }
+                if (havePos)
                 {
                     float steer, throttle, brake;
-                    _pilot.ControlForSlot(_track, _slot, own.X, own.Z, own.Yaw, out steer, out throttle, out brake);
+                    _pilot.ControlForSlot(_track, _slot, px, pz, pyaw, out steer, out throttle, out brake);
                     // 自动驾驶用道具：持有时累计约 0.5s（15 tick）发一帧 Z 脉冲，下一帧恢复 0 形成按下边沿
                     byte buttons = 0;
-                    if (own.Item != 0 && (own.Flags & 0x50) == 0)
+                    if (haveOwn && own.Item != 0 && (own.Flags & 0x50) == 0)
                     {
                         _autoItemTicks++;
                         if (_autoItemTicks >= 15)
@@ -1336,6 +1410,13 @@ namespace TickKart.Game
             if (!_raceActive) return;
             if (_buf.Push(tick, karts, localNow, _udp.RttSec))
             {
+                // 下行缺口统计（spec §7.2：所有被接受的快照；首帧仅设基准不计缺口）
+                if (_dlPrevTick != 0)
+                {
+                    if (tick > (uint)_dlPrevTick + 1) _dlWindowMissing += (int)tick - _dlPrevTick - 1;
+                    _dlWindowReceived += 1;
+                }
+                _dlPrevTick = (int)tick;
                 // S4：时钟同步 + 本机快照对账（sample 已包含本帧快照）
                 if (_predictorEnabled && !_spectating)
                 {
@@ -1500,6 +1581,74 @@ namespace TickKart.Game
 
         // ---------------- 插值渲染 / 观战 ----------------
 
+        /// <summary>S4：本机统一显示视图（Predict 读预测器+VisOff；Follow 读 delay-0 采样+FollowOff；否则无效回退采样）。</summary>
+        private void RefreshSelfView(double now)
+        {
+            bool predActive = _predictorEnabled && !_spectating && !_selfFinished && !_raceOver;
+            if (predActive && _predictor.Synced && _predictor.Mode == PredictorMode.Predict)
+            {
+                _selfView.Valid = true;
+                _selfView.FromPredict = true;
+                _selfView.X = _predictor.X + _predictor.VisOffX;
+                _selfView.Y = 0f;
+                _selfView.Z = _predictor.Z + _predictor.VisOffZ;
+                _selfView.Yaw = _predictor.Yaw;
+                _selfView.Speed = _predictor.Speed;
+                _selfView.DriftState = _predictor.DriftState;
+                _selfView.Flags = _predictor.Flags;
+                _selfView.DriftCharge = _predictor.DriftCharge;
+            }
+            else if (predActive && _predictor.Synced && _predictor.Mode == PredictorMode.Follow)
+            {
+                SnapshotBuffer.SampledKart k = default;
+                bool found = false;
+                int n = _buf.SampleServerTime(_netClock.EstimatedServerTime(now), _followSample);
+                for (int i = 0; i < n && i < _followSample.Length; i++)
+                {
+                    if (_followSample[i].Id == (byte)_slot)
+                    {
+                        k = _followSample[i];
+                        found = true;
+                        break;
+                    }
+                }
+                _selfView.Valid = true;
+                _selfView.FromPredict = false;
+                if (found)
+                {
+                    _selfView.X = k.X + _predictor.FollowOffX;
+                    _selfView.Y = k.Y;
+                    _selfView.Z = k.Z + _predictor.FollowOffZ;
+                    _selfView.Yaw = k.Yaw;
+                    _selfView.Speed = k.Speed;
+                    _selfView.DriftState = k.DriftState;
+                    _selfView.Flags = k.Flags;
+                    _selfView.DriftCharge = k.DriftCharge;
+                }
+                // 找不到本机采样：沿用上一帧 _selfView 显示值（不置 0 不跳变）
+            }
+            else
+            {
+                _selfView.Valid = false;
+                _selfView.FromPredict = false;
+            }
+            // 记录本机实际显示坐标（EnterFollow/ExitFollow 手递手用）
+            if (_selfView.Valid)
+            {
+                _lastSelfDisplayX = _selfView.X;
+                _lastSelfDisplayZ = _selfView.Z;
+            }
+            else
+            {
+                int viewSlot = _spectating ? _spectateSlot : _slot;
+                if (viewSlot >= 0 && viewSlot < _sampledCount)
+                {
+                    _lastSelfDisplayX = _sampled[viewSlot].X;
+                    _lastSelfDisplayZ = _sampled[viewSlot].Z;
+                }
+            }
+        }
+
         private void UpdateRacers(double now)
         {
             if (_buf.Count == 0)
@@ -1520,6 +1669,28 @@ namespace TickKart.Game
             for (int id = 0; id < n; id++)
             {
                 SnapshotBuffer.SampledKart k = _sampled[id];
+                // S4：本机统一视图（预测/Follow）驱动 KartView，其他车走原插值路径
+                if (!_spectating && id == _slot && _selfView.Valid)
+                {
+                    EnsureRacer((byte)id);
+                    KartView lr = _racers[id];
+                    if (lr == null) continue;
+                    if (!lr.gameObject.activeSelf) lr.gameObject.SetActive(true);
+                    lr.Apply(_selfView.X, _selfView.Y, _selfView.Z, _selfView.Yaw, _selfView.Speed, false,
+                        _selfView.DriftState, _selfView.Flags, _selfView.DriftCharge);
+                    var lpos = new Vector3(_selfView.X, _selfView.Y, _selfView.Z);
+                    if (_prevValid[id])
+                    {
+                        float lstep = Vector3.Distance(_prevPos[id], lpos);
+                        if (lstep > _maxStep) _maxStep = lstep;
+                        float ldyaw = Mathf.Abs(Mathf.DeltaAngle(_prevYaw[id] * Mathf.Rad2Deg, _selfView.Yaw * Mathf.Rad2Deg));
+                        if (ldyaw > _maxYawStepDeg) _maxYawStepDeg = ldyaw;
+                    }
+                    _prevPos[id] = lpos;
+                    _prevYaw[id] = _selfView.Yaw;
+                    _prevValid[id] = true;
+                    continue;
+                }
                 // 完赛点击「观战」后车辆隐藏（服务端 flags bit3）：禁用建模并跳过插值/统计/小地图，不挡赛道其他车
                 if (IsKartHidden(id, k))
                 {
@@ -1635,6 +1806,8 @@ namespace TickKart.Game
             _predictorEnabled = false;
             _predAbandoned = false;
             _histCount = 0;
+            _selfView.Valid = false;
+            _selfView.FromPredict = false;
         }
 
         private void ClearRaceState()
@@ -1670,6 +1843,7 @@ namespace TickKart.Game
             _pilot?.Reset();
             ResetPredictionState();
             _hardCorrTimes.Clear();
+            _raceSeconds = 0f;
             if (_racers != null)
             {
                 for (int i = 0; i < _racers.Length; i++)
@@ -1800,10 +1974,13 @@ namespace TickKart.Game
                     hm.LapDisplay = HudMath.LapDisplay(k.LapsDone, 2);
                     hm.Rank = k.Rank > 0 ? k.Rank : 1;
                     hm.KartCount = _sampledCount;
-                    hm.SpeedMps = k.Speed;
-                    hm.Drifting = k.DriftState == 1;
-                    hm.Boosting = k.DriftState == 2;
-                    hm.DriftCharge = HudMath.ChargeRatio(k.DriftCharge);
+                    // S4：本机即时量读统一 SelfView（观战/未同步/完赛时 Valid=false 回退采样）
+                    bool useSelf = !_spectating && _selfView.Valid;
+                    hm.SpeedMps = useSelf ? _selfView.Speed : k.Speed;
+                    byte viewDrift = useSelf ? _selfView.DriftState : k.DriftState;
+                    hm.Drifting = viewDrift == 1;
+                    hm.Boosting = viewDrift == 2;
+                    hm.DriftCharge = HudMath.ChargeRatio(useSelf ? _selfView.DriftCharge : k.DriftCharge);
                     hm.ItemHeld = k.Item;
                     hm.Spinning = (k.Flags & 0x10) != 0;
                     hm.Slowed = (k.Flags & 0x20) != 0;
@@ -1870,7 +2047,15 @@ namespace TickKart.Game
             {
                 SnapshotBuffer.SampledKart k = _sampled[i];
                 if (IsKartHidden(i, k)) continue;
-                mm.Karts.Add(new MinimapKart { Slot = i, X = k.X, Z = k.Z, Yaw = k.Yaw });
+                // S4：本机小地图用统一 SelfView 坐标（预测/Follow），其余车走采样
+                if (!_spectating && i == _slot && _selfView.Valid)
+                {
+                    mm.Karts.Add(new MinimapKart { Slot = i, X = _selfView.X, Z = _selfView.Z, Yaw = _selfView.Yaw });
+                }
+                else
+                {
+                    mm.Karts.Add(new MinimapKart { Slot = i, X = k.X, Z = k.Z, Yaw = k.Yaw });
+                }
             }
 
             LobbyModel lm = _lobbyModel;
@@ -1892,6 +2077,93 @@ namespace TickKart.Game
             lm.LocalReady = _inRoom && localReady;
             lm.CanToggleReady = _inRoom && (_roomState == "Ready" || _roomState == "Countdown");
             lm.StatusText = BuildStatusText();
+        }
+
+        /// <summary>S4：HardPerMin = 60s 滑窗硬校正次数 / 累计 raceSeconds（不足 60s 按分钟折算；顺带淘汰窗口外样本）。</summary>
+        private float ComputeHardPerMin(double now)
+        {
+            for (int i = _hardCorrTimes.Count - 1; i >= 0; i--)
+            {
+                if (now - _hardCorrTimes[i] > 60.0) _hardCorrTimes.RemoveAt(i);
+            }
+            float hc = _hardCorrTimes.Count;
+            return _raceSeconds < 60f ? hc * 60f / Mathf.Max(_raceSeconds, 1f) : hc;
+        }
+
+        /// <summary>S4：每帧填充 NetStatsModel（§7.2：1s 窗口结算上行丢包 EMA/下行缺口/重放速率，其余直接采预测器与时钟）。</summary>
+        private void UpdateNetStats(double now)
+        {
+            if (_netStatsModel == null || _udp == null) return;
+            if (_raceActive && !_raceOver) _raceSeconds += Time.deltaTime;
+
+            double dt = now - _lastStatsNow;
+            if (dt < 0.0) dt = 0.0;
+            _lastStatsNow = now;
+            _statWindowSec += (float)dt;
+            if (_statWindowSec >= 1.0f)
+            {
+                // 上行丢包：1s 窗口内已发/已确认序号增量 → 丢包率 → 0.25 EMA；本窗口无发送则保持原值（不更新基准）
+                uint dTx = unchecked(_udp.TxSeq - _statLastTxSeq);
+                uint dAck = unchecked(_udp.LastAckedSeq - _statLastAckSeq);
+                if (dTx > 0)
+                {
+                    float ratio = Mathf.Clamp((float)dAck / (float)dTx, 0f, 1f);
+                    float loss = (1f - ratio) * 100f;
+                    _uplinkLossEma += 0.25f * (loss - _uplinkLossEma);
+                    _statLastTxSeq = _udp.TxSeq;
+                    _statLastAckSeq = _udp.LastAckedSeq;
+                }
+                // 下行缺口：1s 窗口内缺失/(收到+缺失)比例；无快照保持上次值
+                if (_dlWindowReceived + _dlWindowMissing > 0)
+                {
+                    _downlinkGapPct = (float)_dlWindowMissing / (float)(_dlWindowReceived + _dlWindowMissing) * 100f;
+                    _dlWindowMissing = 0;
+                    _dlWindowReceived = 0;
+                }
+                // 重放速率：窗口内 ReplayCount 增量 / 窗口秒数
+                long dRep = _predictor.ReplayCount - _statLastReplays;
+                _replaysPerSec = (float)(dRep / Math.Max((double)_statWindowSec, 0.001));
+                _statLastReplays = _predictor.ReplayCount;
+                _statWindowSec = 0f;
+            }
+
+            _netStatsModel.InjectDelayMs = _sim != null ? _sim.DelayMs : simDelayMs;
+            _netStatsModel.InjectLossPct = _sim != null ? _sim.LossPct : simLossPct;
+            _netStatsModel.RttMs = _udp.RttSec * 1000f;
+            _netStatsModel.UplinkLossPct = _uplinkLossEma;
+            _netStatsModel.DownlinkGapPct = _downlinkGapPct;
+            _netStatsModel.ClockSynced = _netClock.Synced;
+            _netStatsModel.EstServerTick = _netClock.EstimatedServerTick(now);
+            _netStatsModel.TargetPredTick = _netClock.TargetPredTick(now);
+            _netStatsModel.LeadTicks = _netClock.LeadTicks;
+            _netStatsModel.DriftTicksPerMin = _netClock.DriftTicksPerMin;
+            _netStatsModel.SnapshotLagTicks = (_netClock.Synced && _latestTick > 0 && _predictorEnabled && !_spectating)
+                ? (int)((long)_netClock.EstimatedServerTick(now) - (long)_latestTick) : 0;
+            _netStatsModel.UnconfirmedTicks = _selfView.Valid ? (int)((long)_predictor.CurTick - (long)_latestTick) : 0;
+
+            if (!_predictorEnabled || _spectating || _selfFinished || _raceOver || _predictor.Mode == PredictorMode.Off)
+                _netStatsModel.Mode = "OFF";
+            else if (!_netClock.Synced)
+                _netStatsModel.Mode = "WAIT";
+            else if (_predictor.Mode == PredictorMode.Predict)
+                _netStatsModel.Mode = "PRED";
+            else
+                _netStatsModel.Mode = "FOLLOW";
+
+            _netStatsModel.CurPredTick = _predictor.CurTick;
+            _netStatsModel.Replays = _predictor.ReplayCount;
+            _netStatsModel.ReplaysPerSec = _replaysPerSec;
+            _netStatsModel.LastReplayFrames = _predictor.LastReplayFrames;
+            _netStatsModel.AvgReplayFrames = _predictor.ReplayCount > 0
+                ? (float)((double)_predictor.ReplayFramesTotal / (double)_predictor.ReplayCount) : 0f;
+            _netStatsModel.SmallCorr = _predictor.SmallCorrections;
+            _netStatsModel.HardCorr = _predictor.HardCorrections;
+            _netStatsModel.LastCorrM = _predictor.LastCorrectionMeters;
+            _netStatsModel.MaxCorrM = _predictor.MaxCorrectionMeters;
+            _netStatsModel.HardPerMin = ComputeHardPerMin(now);
+            _netStatsModel.VisOffM = _predictor.Mode == PredictorMode.Follow
+                ? Mathf.Sqrt(_predictor.FollowOffX * _predictor.FollowOffX + _predictor.FollowOffZ * _predictor.FollowOffZ)
+                : Mathf.Sqrt(_predictor.VisOffX * _predictor.VisOffX + _predictor.VisOffZ * _predictor.VisOffZ);
         }
 
         private string ComputeCountdownText(double now)
@@ -2084,7 +2356,8 @@ namespace TickKart.Game
             Transform t = target.transform;
             // 漂移/Boost 时略拉广 FOV 并拉远追尾距离，强化速度感（街机风格）
             byte driftState = 0;
-            if (viewSlot < _sampledCount) driftState = _sampled[viewSlot].DriftState;
+            if (!_spectating && _selfView.Valid) driftState = _selfView.DriftState;
+            else if (viewSlot < _sampledCount) driftState = _sampled[viewSlot].DriftState;
             float wantFov = _baseFov + (driftState == 1 ? 8f : (driftState == 2 ? 14f : 0f));
             _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, wantFov, 1f - Mathf.Exp(-5f * Time.deltaTime));
             _camDist = Mathf.Lerp(_camDist, driftState == 2 ? 11.5f : 10f, 1f - Mathf.Exp(-5f * Time.deltaTime));
@@ -2125,13 +2398,35 @@ namespace TickKart.Game
                 sb.Append($" pos=({lp.x:0.0},{lp.z:0.0})");
             }
             sb.Append($" maxStep={_maxStep:0.00}m maxYaw={_maxYawStepDeg:0.0} simDrop={_sim.Dropped} simQ={_sim.QueuedCount}");
+            // S4：追加预测/校正/漂移字段（§7.4；OFF/WAIT 数值输出 0）
+            string statsMode = _netStatsModel != null ? _netStatsModel.Mode : "OFF";
+            bool statsActive = statsMode == "PRED" || statsMode == "FOLLOW";
+            uint predTick = statsActive ? _predictor.CurTick : 0u;
+            int leadTicks = statsActive && _netStatsModel != null ? _netStatsModel.LeadTicks : 0;
+            long replays = statsActive ? _predictor.ReplayCount : 0L;
+            long replayFrames = statsActive ? _predictor.ReplayFramesTotal : 0L;
+            long smallCorr = statsActive ? _predictor.SmallCorrections : 0L;
+            long hardCorr = statsActive ? _predictor.HardCorrections : 0L;
+            float hardPerMin = statsActive && _netStatsModel != null ? _netStatsModel.HardPerMin : 0f;
+            float lastCorr = statsActive ? _predictor.LastCorrectionMeters : 0f;
+            float maxCorr = statsActive ? _predictor.MaxCorrectionMeters : 0f;
+            float driftPerMin = statsActive ? _netClock.DriftTicksPerMin : 0f;
+            sb.Append(string.Format(CultureInfo.InvariantCulture,
+                " mode={0} predTick={1} lead={2} replays={3} replayFrames={4} small={5} hard={6} hardPerMin={7:0.00} lastCorr={8:0.000}m maxCorr={9:0.000}m drift={10:0.00}/min",
+                statsMode, predTick, leadTicks, replays, replayFrames, smallCorr, hardCorr, hardPerMin, lastCorr, maxCorr, driftPerMin));
             Log(sb.ToString());
         }
 
         private void FinishAndQuit()
         {
             runSeconds = 0f;
-            Log($"[TK_DONE] snaps={_udp.RxSnapshots} rendered={_renderedFrames} extrapFrames={_extrapFrames} warnFrames={_warnFrames} maxStep={_maxStep:0.000}m maxYawStep={_maxYawStepDeg:0.000} simDropped={_sim.Dropped} reconnects={_reconnectOkCount} pings={_pingsRx}");
+            float hardPerMin = ComputeHardPerMin(Now);
+            Log(string.Format(CultureInfo.InvariantCulture,
+                "[TK_DONE] snaps={0} rendered={1} extrapFrames={2} warnFrames={3} maxStep={4:0.000}m maxYawStep={5:0.000} simDropped={6} reconnects={7} pings={8} replays={9} replayFrames={10} smallCorr={11} hardCorr={12} lastCorr={13:0.00}m maxCorr={14:0.00}m hardPerMin={15:0.00} raceSeconds={16:0.0} driftTicksPerMin={17:0.00}",
+                _udp.RxSnapshots, _renderedFrames, _extrapFrames, _warnFrames, _maxStep, _maxYawStepDeg,
+                _sim.Dropped, _reconnectOkCount, _pingsRx,
+                _predictor.ReplayCount, _predictor.ReplayFramesTotal, _predictor.SmallCorrections, _predictor.HardCorrections,
+                _predictor.LastCorrectionMeters, _predictor.MaxCorrectionMeters, hardPerMin, _raceSeconds, _netClock.DriftTicksPerMin));
             CloseAll();
             Application.Quit();
         }
