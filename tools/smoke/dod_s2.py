@@ -628,13 +628,23 @@ def test_full():
     coast_s = re_by["full1"]["coast_s"]
     ticks_end = {d.name: (d.u.last["tick"] if d.u.last else None) for d in drivers}
     coast_ticks_ok = False
+    results_show_at = {}
     results_ws = {}
     ready_ws = {}
     dt_ready = None
     deadline = time.time() + 8.0 + coast_s
     while time.time() < deadline:
         pump_keepalive(drivers)
-        if not coast_ticks_ok and time.time() - t_end >= 1.0:
+        now_s = time.time() - t_end
+        for d in drivers:
+            if d.events.get("results_show") and d.name not in results_show_at:
+                results_show_at[d.name] = now_s
+        if now_s < coast_s - 0.5:
+            # 无人点击「继续」：滑行展示期结束前不得广播 results_show（提前出成绩面板）
+            for d in drivers:
+                assert not d.events.get("results_show"), \
+                    ("results_show broadcast before coast end", d.name, round(now_s, 3))
+        if not coast_ticks_ok and now_s >= 1.0:
             # 滑行展示期：race_end 后 1s 内所有客户端快照 tick 必须继续推进
             coast_ticks_ok = True
             for d in drivers:
@@ -653,6 +663,13 @@ def test_full():
         time.sleep(0.01)
     assert dt_ready is not None, f"no Ready after race_end; diag={_diag(drivers)}"
     assert coast_ticks_ok, "coast snapshot check never ran"
+    # 滑行展示期结束：全员各收恰好 1 条 results_show，且时机在 coast_s 附近（同时出成绩面板）
+    assert len(results_show_at) == len(drivers), (sorted(results_show_at), _diag(drivers))
+    for d in drivers:
+        rshows = d.events.get("results_show", [])
+        assert len(rshows) == 1, (d.name, len(rshows), rshows)
+        assert coast_s - 0.8 <= results_show_at[d.name] <= coast_s + 1.2, \
+            (d.name, "results_show timing", round(results_show_at[d.name], 3), coast_s)
     assert 4.0 + coast_s <= dt_ready <= 7.5 + coast_s, \
         f"Results duration unexpected: {dt_ready:.2f}s (coast_s={coast_s})"
     assert len(results_ws) == len(drivers), (sorted(results_ws), _diag(drivers))
@@ -695,6 +712,7 @@ def test_full():
         "finish_events": 4,
         "rank_changes": len(changes),
         "results_to_ready_s": round(dt_ready, 2),
+        "results_show_s": {k: round(v, 2) for k, v in sorted(results_show_at.items())},
         "next_slots": new_slots,
     })
     for d in drivers:

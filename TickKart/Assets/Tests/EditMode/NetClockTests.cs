@@ -74,7 +74,7 @@ namespace TickKart.Tests
             c.OnSnapshot(101, 10.0 + 1.5, 0.1f);
             Assert.AreEqual(offset0, c.OffsetSec, 1e-12);
             Assert.AreEqual(0.1f, c.RttSec, 1e-7f);
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
         }
 
         [Test]
@@ -123,9 +123,18 @@ namespace TickKart.Tests
         }
 
         [TestCase(0f, 2)]
-        [TestCase(0.05f, 3)]
-        [TestCase(0.1f, 4)]
+        [TestCase(0.022f, 2)]
+        [TestCase(0.043f, 2)]
+        [TestCase(0.05f, 2)]
+        [TestCase(0.0666f, 2)]
+        [TestCase(0.0667f, 3)]
+        [TestCase(0.08f, 3)]
+        [TestCase(0.1f, 3)]
+        [TestCase(0.15f, 4)]
         [TestCase(0.2f, 5)]
+        [TestCase(0.25f, 5)]
+        [TestCase(0.3f, 6)]
+        [TestCase(0.35f, 7)]
         [TestCase(0.4f, 8)]
         [TestCase(1.0f, 8)]
         public void LeadMatchesRttBands(float rtt, int expectedLead)
@@ -144,14 +153,14 @@ namespace TickKart.Tests
             Assert.AreEqual(2, c.LeadTicks);
 
             c.OnSnapshot(101, 10.0 + TickDt, 0.1f);
-            Assert.AreEqual(4, c.LeadTicks, "rise immediately");
+            Assert.AreEqual(3, c.LeadTicks, "rise immediately");
 
-            c.OnSnapshot(102, 10.5, 0f);   // target 2 < 4，开始计时
-            Assert.AreEqual(4, c.LeadTicks);
+            c.OnSnapshot(102, 10.5, 0f);   // target 2 < 3，开始计时
+            Assert.AreEqual(3, c.LeadTicks);
             c.OnSnapshot(103, 10.9, 0f);   // 0.4s
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
             c.OnSnapshot(104, 11.49, 0f);  // 0.99s
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
             c.OnSnapshot(105, 11.5, 0f);   // 满 1.0s → 降到当前 target
             Assert.AreEqual(2, c.LeadTicks);
         }
@@ -161,17 +170,17 @@ namespace TickKart.Tests
         {
             var c = new NetClock();
             c.OnSnapshot(100, 10.0, 0.1f);
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
 
             c.OnSnapshot(101, 10.5, 0f);   // 开始下降计时
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
             c.OnSnapshot(102, 11.0, 0.1f); // target 回到当前 lead → 清计时
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
 
             c.OnSnapshot(103, 11.6, 0f);   // 重新计时
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
             c.OnSnapshot(104, 12.5, 0f);   // 0.9s
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
             c.OnSnapshot(105, 12.65, 0f);  // 1.05s → 降
             Assert.AreEqual(2, c.LeadTicks);
         }
@@ -183,10 +192,10 @@ namespace TickKart.Tests
             c.OnSnapshot(100, 10.0, 1.0f);
             Assert.AreEqual(8, c.LeadTicks);
 
-            c.OnSnapshot(101, 10.5, 0.1f); // target 变为 4，仍 < 8
+            c.OnSnapshot(101, 10.5, 0.1f); // target 变为 3，仍 < 8
             Assert.AreEqual(8, c.LeadTicks);
-            c.OnSnapshot(102, 11.6, 0.1f); // 满 1.0s → 生效的是当前 target 4（不是最早目标的 2）
-            Assert.AreEqual(4, c.LeadTicks);
+            c.OnSnapshot(102, 11.6, 0.1f); // 满 1.0s → 生效的是当前 target 3（不是最早目标的 2）
+            Assert.AreEqual(3, c.LeadTicks);
         }
 
         [Test]
@@ -197,7 +206,7 @@ namespace TickKart.Tests
             c.OnSnapshot(101, 10.0 + TickDt + 0.006, 0.1f);
             Assert.IsTrue(c.Synced);
             Assert.AreNotEqual(0.0, c.OffsetSec);
-            Assert.AreEqual(4, c.LeadTicks);
+            Assert.AreEqual(3, c.LeadTicks);
 
             c.Reset();
             Assert.IsFalse(c.Synced);

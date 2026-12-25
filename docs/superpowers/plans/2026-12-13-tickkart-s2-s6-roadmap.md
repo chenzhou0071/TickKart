@@ -83,16 +83,18 @@
 
 **依赖**：S1 的冗余输入、历史输入缓冲、快照 last_input_tick；sim_core 双端同源。
 
+> **进度（2026-12-25）**：S4 正式 spec 与实施计划已入库（`docs/superpowers/specs/2026-12-22-tickkart-s4-prediction-design.md`、`docs/superpowers/plans/2026-12-22-tickkart-s4-prediction.md`），Task 1–10 全部实施完成并分任务提交：协议 v4（字节布局同 v3，INPUT `tick` 语义改为服务器 tick 调度键）；服务端每槽 64 帧输入环（只接受 `consumed < tick <= consumed+64`、缺失沿用上一帧并 `dup++`、活跃车 `last_input_tick == 快照 tick`）、`input_stats` 诊断、正常开赛 `race_start.tuning`（27 字段）与 hotfix `tuning_update` 广播；客户端 `NetClock`/`Predictor`/`TuningConfig`/`TrackData.BuildBlob`/`SnapshotBuffer.SampleServerTime`/`UdpRt` 统计、`NetworkRunner` 接线与 `SelfView` 统一本机显示、`NetStatsPanel`（F1）与每秒/`[TK_DONE]` 日志字段；bot 与 `dod_s2.py`/`dod_s3.py` tick 化 5 帧冗余输入，bot 新增 `--rounds` 多局。实现方本地检查全绿（gtest 67/67、Unity EditMode 95/95、luaclib 与 WIN-DLL 重编且两处 DLL 哈希一致、bot 构建通过、`py_compile` 通过、`tuning.lua`/`items.lua`/`track01.json` 未被测试污染）；协议 v4 为破坏性升级需客户端与服务端同版本部署；`tools/bot/loadtest.cpp` 尚未适配 v4 输入 tick 对齐（已知缺口，见报告 §4/§6）。运行期验收（标准 Lua 测试 8 个、bot 单局/多局、`dod_s2.py`/`dod_s3.py`、Unity 实机冒烟、10 分钟场景 A/B）待用户补验，详见 `docs/superpowers/reports/2026-12-22-s4-acceptance.md`。
+
 ### 任务清单
 
 | # | 任务 | 关键文件/接口 | 验收 |
 |---|---|---|---|
-| S4-1 | 客户端 tick 时钟对齐（估计服务器 tick，输入帧号=预计 tick） | `TickKart/Assets/Scripts/Net/NetClock.cs` | tick 漂移 <1 tick/分钟 |
-| S4-2 | 本地预测：输入立即 sim_step，维护未确认输入队列 | `TickKart/Assets/Scripts/Sim/Predictor.cs` | 本机零感知延迟 |
-| S4-3 | 服务器校正：快照 `last_processed_seq` → 回滚到该帧 + 重放未确认输入 | 同上 | chaos 下位置收敛 |
-| S4-4 | 平滑校正（误差 <0.5m 时视觉插值吸收，超阈值瞬移） | 同上 | 无橡皮筋观感 |
-| S4-5 | 网络调试面板（延迟/丢包/预测重放次数/校正位移，F1 开关） | `TickKart/Assets/Scripts/Dev/NetStatsPanel.cs` | 面板数据与 NetSimulator 注入值一致 |
-| S4-6 | 端到端验收：NetSimulator 100ms+3% 各跑 10 分钟；校正位移>0.5m 次数/分钟 <5 | — | 验收报告 |
+| S4-1 | ✅ 已完成 — 客户端 tick 时钟对齐：协议 v4 头条语义 + `NetClock`（30Hz 快照 EMA 估计服务器 tick offset、RTT lead `clamp(floor(0.5*RTT/TickDt+1e-6)+2,2,8)` 最低 2/升立即/降需 1s 防抖、60s 漂移窗口 `DriftTicksPerMin`；输入帧号=预计 tick）；服务端每槽 64 帧输入环按 tick 消费/缺失沿用并 `dup++` | `TickKart/Assets/Scripts/Net/NetClock.cs`、`server/service/room.lua`、`TickKart/Assets/Scripts/Game/NetworkRunner.cs` | tick 漂移 <1 tick/分钟（`NetClockTests` 等 EditMode 95 例全绿；10 分钟运行期 `abs(drift)<1/min` 待用户补验，见报告 §6） |
+| S4-2 | ✅ 已完成 — 本地预测：`Predictor` 64 帧状态环 + 输入环，每渲染帧按 `TargetPredTick=EstServerTick+lead` 追赶（每帧最多 4 步），输入立即经 `simcore.dll` `SimStep` 推进（量化口径与 sim_core 一致），5 帧冗余发送环；`NetworkRunner` 接入 `TuningConfig` 108B/`TrackData` TKT1，`SelfView` 统一驱动本机渲染/HUD/小地图/相机/autopilot | `TickKart/Assets/Scripts/Sim/Predictor.cs`、`TuningConfig.cs`、`TickKart/Assets/Scripts/Game/NetworkRunner.cs` | 本机零感知延迟（`PredictorTests`/`TuningConfigTests`/`TrackBlobTests` 通过；实机冒烟与 10 分钟验收待用户补验） |
+| S4-3 | ✅ 已完成 — 服务器校正：快照 `tick` 为锚点回滚到同号帧 + 重放输入环未确认输入（`OnSnapshotSelf`）；误差 ≥0.5m 瞬移并计 `PRED_HARD`/`hardCorr`，状态环缺失/间隔 ≥64 帧/tuning 变更触发 `PRED_RESYNC`；受击 `Flags & 0x70` 进入 Follow（`PRED_FOLLOW enter=1`/`exit=1` 重放接回），完赛 `Flags & 0x08`/finish 停止预测 | 同上（`OnSnapshotSelf`/`Resync`/Follow） | chaos 下位置收敛（`PredictorTests` 回滚重放/Follow/Resync 覆盖；10 分钟场景 A/B 待用户补验） |
+| S4-4 | ✅ 已完成 — 平滑校正：误差 <0.001m 无校正、0.001m≤误差<0.5m 转视觉偏移 `VisOff`（`SmoothTau` 衰减、计入 `SmallCorrections`）、≥0.5m 瞬移；`SelfView` 在 Predict 取预测+VisOff、Follow 取 delay-0 快照采样+`FollowOff` | 同上 | 无橡皮筋观感（`PredictorTests` 平滑/阈值断言通过；实机手感与 10 分钟 `hardPerMin<5` 待用户补验） |
+| S4-5 | ✅ 已完成 — 网络调试面板 `NetStatsPanel`/`NetStatsModel`（F1 开关）：注入 delay/loss、rtt/upLoss（1s 窗口 0.25 EMA）/downGap、est/pred/lead/snapLag/drift、mode/predTick/unconf/replays/avgReplay/small/hard/hardPerMin/last/max/visOff；每秒 `LogStatus` 追加预测字段、`[TK_DONE]` 追加汇总字段；`UdpRt.TxSeq/LastAckedSeq` 统计 | `TickKart/Assets/Scripts/Dev/NetStatsPanel.cs`、`TickKart/Assets/Scripts/Game/NetworkRunner.cs`、`TickKart/Assets/Scripts/Net/UdpRt.cs` | 面板数据与 NetSimulator 注入值一致（本地 EditMode 全绿；实机 `--tk-delay 100 --tk-loss 3` 下 rtt≈100ms/upLoss≈3%/downGap≈0% 待用户补验） |
+| S4-6 | ✅ 已完成 — 端到端验收与文档：协议 v4 全链路（`protocol.h`/`Protocol.cs`/`udp_rt.lua`/golden header 04）、bot tick 化 5 帧冗余输入 + `--rounds` 多局（`BOT_ROUND_END`/`BOT_DONE rounds=`/跨局 KCP 累计）、`dod_s2.py`/`dod_s3.py` 适配 v4、三处 README 与验收报告；实现方本地检查全绿（gtest 67/67、EditMode 95/95、luaclib 与 WIN-DLL 重编、bot 构建、`py_compile`） | `tools/bot/main.cpp`、`tools/smoke/dod_s2.py`、`tools/smoke/dod_s3.py`、`README.md`、`server/README.md`、`tools/bot/README.md`、`docs/superpowers/reports/2026-12-22-s4-acceptance.md` | 10 分钟场景 A（`--tk-delay 100 --tk-loss 0`）/B（`--tk-delay 0 --tk-loss 3`）待用户补验；验收报告见 `docs/superpowers/reports/2026-12-22-s4-acceptance.md` |
 
 ### spec 展开时需敲定
 

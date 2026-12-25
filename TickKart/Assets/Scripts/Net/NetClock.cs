@@ -6,7 +6,7 @@ namespace TickKart.Net
     /// S4：客户端时钟/lead/漂移估计（纯 C#，无 Unity 依赖，主线程单线程调用）。
     /// 每收到一帧服务端快照调用 OnSnapshot(tick, localNow, rttSec)：
     ///   - offset = localNow - 0.5*rttSec - tick*TickDt（首帧直接吸收，之后 |Δ|≤1s 用 EMA 0.1 平滑，>1s 不吸收）；
-    ///   - lead = clamp(ceil(0.5*rttSec/TickDt)+2, 2, 8)（升立即生效，降需连续 1s 低于当前值）；
+    ///   - lead = clamp(floor(0.5*rttSec/TickDt)+2, 2, 8)（升立即生效，降需连续 1s 低于当前值；RTT<66.7ms 时保持最低 2）；
     ///   - 约 60s 采样环估计时钟漂移（ticks/min）。
     /// </summary>
     public sealed class NetClock
@@ -124,10 +124,11 @@ namespace TickKart.Net
 
         private void UpdateLeadTarget(double localNow)
         {
-            // 减去 1e-6 抵消 float RTT 的表示误差（如 0.2f → 3.0000000447 帧），
-            // 避免恰好落在整数帧边界时被 Ceiling 误抬高一帧。
+            // 加 1e-6 抵消 float RTT 的表示误差（如 0.2f → 3.0000000447 帧），
+            // 恰好落在整数帧边界（半 RTT 为整 tick）时仍按更高一档计 lead，保证余量 ≥ 1 tick。
+            // 余量 = target - 半 RTT 帧数 ∈ (0, 2]（floor 后加 2）：低 RTT（如 22/43ms）取最低 2。
             double halfRttTicks = 0.5 * _rttSec / TickDt;
-            int target = (int)Math.Ceiling(halfRttTicks - 1e-6) + 2;
+            int target = (int)Math.Floor(halfRttTicks + 1e-6) + 2;
             if (target < LeadMin) target = LeadMin;
             else if (target > LeadMax) target = LeadMax;
 

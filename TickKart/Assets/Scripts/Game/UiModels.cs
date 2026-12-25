@@ -54,11 +54,13 @@ namespace TickKart.Game
         public bool Spectating;
         public string SpectateName = "";
         public long LocalPid = -1;
-        public bool FinishPopupVisible; // 本机跑完全 2 圈等待选择（观战未完赛者 / 最后完赛者继续查看战绩）
+        public bool FinishPopupVisible; // 本机跑完全 2 圈等待选择（观战未完赛者 / 最后完赛者继续查看战绩 / 等待结算）
         public int FinishRank;
         public int FinishTimeMs;
         public bool FinishPopupContinue;   // true=最后完赛者：弹窗按钮为「继续」（点击立刻显示战绩面板，倒计时结束自动显示）
         public int FinishCountdownSeconds; // 「继续」模式剩余秒数（0=不显示/已到期）
+        public bool FinishWaitResults;     // true=提前完赛者等待结算（all_finished 滑行展示期，等服务端 results_show）：弹窗提示「比赛结束，等待结算…」且无按钮
+        public bool SpectateWaitResults;   // true=观战者等待结算（all_finished 滑行展示期，含提前完赛点击观战/赛中观战，等服务端 results_show）：中央弹窗提示「等待结算中…」且无按钮
         public byte ItemHeld;          // 道具槽 0=空 1=加速 2=追踪导弹 3=香蕉（本机或观战目标）
         public string ItemToast = "";  // 道具事件提示（ItemToastRemaining>0 时在道具槽上方显示）
         public float ItemToastRemaining; // 秒，>0 显示

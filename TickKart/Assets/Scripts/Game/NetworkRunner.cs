@@ -15,14 +15,16 @@ namespace TickKart.Game
     /// <summary>
     /// S2 客户端主控（挂在 SampleScene 的 NetworkRunner 节点）：
     /// TCP：login（token 断线重连/改名 resume）→ join_room → ready → race_start / lap / finish / rank_change /
-    ///      race_end / room_kicked / error；
+    ///      race_end / results_show / room_kicked / error；
     /// UDP：HELLO（token_hash）→ 30Hz INPUT（最近 5 帧冗余，含心跳式重发 HELLO 直到首个快照）
     ///      → SNAPSHOT 入 SnapshotBuffer → 100ms 延迟插值驱动 KartView（BlueFlash 卡丁车模型 + 本车轮子旋转）；
     /// 赛道：TrackData 加载 shared/tracks/track01.json + TrackVisual 占位渲染（加载失败回退 S1 场地）；
     /// 角色：按槽位配色 + 成员 animal 实例化 Resources/Characters/<Animal>_<Color>.prefab 挂到 KartView 根下（缺失/非法回退占位）；
     /// 表现：HUD（圈数/名次/倒计时/剩余时间/圆形速度表/结算面板）、基础小地图（右上剩余时间下方）与迷你大厅面板（IMGUI），自动驾驶（TrackPilot 赛道纯追踪）；
     /// 完赛交互：跑完 2 圈后服务端忽略输入让车自然滑行，本地镜头拉近环绕车辆特写，中央弹窗显示成绩（第 N 名/用时）与唯一按钮；
-    ///   还有未完赛者时按钮为「观战」；最后完赛者（all_finished）按钮为「继续」，弹窗展示期（race_end.coast_s 秒）内点击立刻显示战绩面板，时间到自动显示战绩面板（超时结束仍直接出面板）；
+    ///   还有未完赛者时按钮为「观战」；全员完赛后滑行展示期（race_end.coast_s 秒）内最后完赛者按钮为「继续」（点击立刻、或展示期到自动显示战绩面板），
+    ///   其余提前完赛者弹窗提示「比赛结束，等待结算…」（已点击观战或赛中观战的观战者弹窗提示「等待结算中…」）；
+    ///   服务端广播 results_show（滑行结束或最后完赛者点「继续」）时全员同时显示战绩面板；超时结束仍直接出面板；
     /// 观战：赛中重连/赛中 ready/完赛点击观战进入观战（race_start.spectator=true），优先观战未完赛者，鼠标左键上一人/右键下一人；
     /// S3 道具：v3 快照驱动 ItemVisual（道具箱/导弹/香蕉）与 HUD 道具槽；KCP ch1 12B 事件日志与本机 toast；autopilot 自动用道具；
     /// 断线检测 + 自动重连（凭上次 session token 恢复座位；服务端 60s 宽限过期则新会话重新 join）；
@@ -134,7 +136,8 @@ namespace TickKart.Game
         private double _incomingMissileAt;   // 收到导弹锁定事件的本地时刻（调试/S6 音效预留）
 
         // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者；
-        // 最后完赛者（all_finished）：弹窗按钮为「继续」，点击立刻显示战绩面板，展示期（coast_s 秒）到自动显示战绩面板
+        // 最后完赛者（all_finished）：「继续」弹窗 + 倒计时，点击/到点发 finish_action continue；
+        // 全员完赛滑行展示期（coast_s）内所有客户端暂存 race_end，收到服务端 results_show 后同时显示战绩面板
         private const byte KartFlagHidden = 8; // KartState.flags bit3：完赛隐藏（服务端不参与碰撞；他人不可见，本人滑行期间仍可见自身，点击观战后自身隐藏）
         private const float FinishCoastFallbackSeconds = 5f; // race_end 未带 coast_s 时最后完赛者的成绩弹窗展示期
         private bool _selfFinished;
@@ -145,8 +148,10 @@ namespace TickKart.Game
         private string _finishChoice = ""; // "" 等待选择 | "spectate" 观战 | "continue" 最后完赛者查看战绩
         private string _finishChoiceAuto = ""; // 自动选择（--tk-finish / client.json finish_action：spectate/continue；空=弹窗手动选择）
         private bool _finishFinalWait;         // 最后完赛者：race_end(all_finished) 已到，滑行 + 成绩弹窗（「继续」）展示中
-        private RaceEndView _finishPendingView; // 暂存的 race_end 视图（点击「继续」/展示期到后显示战绩面板）
+        private RaceEndView _finishPendingView; // 暂存的 race_end 视图（点击「继续」/展示期到/收到 results_show 后显示战绩面板）
         private double _finishFinalDeadline;    // 成绩弹窗自动跳战绩面板的时刻
+        private bool _resultsWaitCoast;         // 提前完赛者/观战者：race_end(all_finished, coast_s>0) 已到，等待服务端 results_show 同时出战绩面板
+        private double _resultsWaitDeadline;    // 等待 results_show 的兜底期限（Now + coast_s + 0.5，超时自行显示战绩面板）
 
         // 30Hz 输入 + 最近 5 帧冗余（环形）
         private const int HistLen = UdpRt.RedundantFrames;
@@ -181,6 +186,13 @@ namespace TickKart.Game
         private readonly SnapshotBuffer.SampledKart[] _followSample = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
         private float _lastSelfDisplayX;
         private float _lastSelfDisplayZ;
+        // 连续有效 lead：预测推进目标与显示 tick 共用同一连续值，指数平滑追踪 NetClock.LeadTicks；
+        // 升/降、单档/多档跳变都只表现为速率受限的速度变化（不越过预测前沿、不阶梯跳）
+        private const double EffLeadTauSec = 0.5;
+        private const double EffLeadMaxRatePerSec = 2.0; // 1/tau：显示速度偏差峰值 ±2 ticks/s ≈ ±6.7%
+        private double _effLead;
+        private bool _effLeadInit;
+        private double _effLeadLastNow;
         private readonly List<double> _hardCorrTimes = new List<double>(8);
 
         // S4：本机统一视图 + 网络统计面板（NetStatsModel 每帧填充，F1 开关）
@@ -214,6 +226,10 @@ namespace TickKart.Game
         private readonly bool[] _prevValid = new bool[SnapshotBuffer.MaxKarts];
         private double _maxStep;
         private float _maxYawStepDeg;
+        // 1s 日志窗口内的最大单帧位移/转角（定位偶发抖动用；TK_DONE 仍用全程累计 _maxStep/_maxYawStepDeg）
+        private double _winMaxStep;
+        private double _winMaxSelfStep;
+        private float _winMaxYawStepDeg;
         private int _lastKartCount;
         private long _renderedFrames;
         private long _extrapFrames;
@@ -362,10 +378,16 @@ namespace TickKart.Game
                 RefreshSelfView(now);
                 UpdateLobbyKeepalive(now);
             }
-            // 最后完赛者：成绩弹窗（「继续」）展示期到 → 自动跳战绩面板
+            // 最后完赛者：成绩弹窗（「继续」）展示期到 → 自动跳战绩面板并通知服务端广播 results_show
             if (_finishFinalWait && now >= _finishFinalDeadline)
             {
                 FinishContinue("timer");
+                SendFinishContinue();
+            }
+            // 提前完赛者等待结算兜底：results_show 未在 coast_s + 0.5s 内到达时自行显示战绩面板
+            if (_resultsWaitCoast && _finishPendingView != null && now >= _resultsWaitDeadline)
+            {
+                FinishContinue("fallback");
             }
             if (_itemVisual != null) _itemVisual.Tick((float)now, Time.deltaTime);
             if (_itemToastRemaining > 0f)
@@ -589,6 +611,7 @@ namespace TickKart.Game
                 case "finish": OnFinishMsg(msg); break;
                 case "rank_change": LogRankChange(msg); break;
                 case "race_end": OnRaceEnd(msg); break;
+                case "results_show": OnResultsShow(); break;
                 case "room_kicked": OnRoomKicked(msg, now); break;
                 case "error": OnServerError(msg, now); break;
                 case "ping": OnServerPing(msg); break;
@@ -907,23 +930,50 @@ namespace TickKart.Game
                 }
             }
             view.Results.Sort((a, b) => a.Rank.CompareTo(b.Rank));
-            // 最后完赛者（all_finished 且本机刚跑完）：不立刻出战绩面板，先保持滑行特写 + 成绩弹窗（按钮「继续」），
-            // 服务端此期间继续 tick 广播快照让车自然滑行；点击「继续」立刻或展示期（coast_s）到自动切到战绩面板
-            bool finalCoaster = reason == "all_finished" && _raceActive && !_raceOver && _selfFinished && !_spectating
-                && _finishChoice != "spectate" && _finishTimeMs == raceTimeMs;
-            if (finalCoaster)
+            // 全员完赛且带滑行展示期（coast_s > 0）：服务端继续 tick 让车自然滑行，战绩面板暂不显示，
+            // 等 results_show（滑行结束或最后完赛者点「继续」/倒计时到由服务端广播）时全员同时显示。
+            // 最后完赛者：保持滑行特写 + 成绩弹窗（按钮「继续」）；提前完赛者：弹窗提示「比赛结束，等待结算…」；
+            // 观战中（提前完赛已点击观战/赛中观战）：中央弹窗提示「等待结算中…」（无按钮，不显示完赛/观战弹窗）。
+            int coastS = (int)MiniJson.Long(msg, "coast_s", (long)FinishCoastFallbackSeconds);
+            if (coastS < 0) coastS = (int)FinishCoastFallbackSeconds;
+            if (reason == "all_finished" && coastS > 0 && _raceActive && !_raceOver)
             {
-                int coastS = (int)MiniJson.Long(msg, "coast_s", (long)FinishCoastFallbackSeconds);
-                if (coastS < 0) coastS = (int)FinishCoastFallbackSeconds;
-                _finishPendingView = view;
-                _finishFinalWait = true;
-                _finishPopup = true;
-                _finishFinalDeadline = Now + coastS;
-                _roomState = "Results";
-                Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} final_coaster=1 coast_s={coastS} (results deferred)");
-                if (coastS == 0 || _finishChoiceAuto == "continue")
+                // 最后完赛者 = results 中名次最大的已完赛者（同 tick 并列完赛时按固化名次区分）
+                long lastFinishedId = -1;
+                int lastFinishedRank = -1;
+                for (int i = 0; i < view.Results.Count; i++)
                 {
-                    FinishContinue(coastS == 0 ? "coast0" : "auto");
+                    ResultRow r = view.Results[i];
+                    if (r.Finished && r.Rank > lastFinishedRank)
+                    {
+                        lastFinishedRank = r.Rank;
+                        lastFinishedId = r.Id;
+                    }
+                }
+                bool finalCoaster = _selfFinished && !_spectating && _finishChoice != "spectate" && _playerId == lastFinishedId;
+                _finishPendingView = view;
+                _roomState = "Results";
+                if (finalCoaster)
+                {
+                    _finishFinalWait = true;
+                    _finishFinalDeadline = Now + coastS;
+                    _finishPopup = true;
+                    _resultsWaitCoast = false;
+                    _resultsWaitDeadline = 0;
+                    Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} final_coaster=1 coast_s={coastS} (results deferred)");
+                    if (_finishChoiceAuto == "continue")
+                    {
+                        FinishContinue("auto");
+                        SendFinishContinue();
+                    }
+                }
+                else
+                {
+                    _finishFinalWait = false;
+                    _finishFinalDeadline = 0;
+                    _resultsWaitCoast = true;
+                    _resultsWaitDeadline = Now + coastS + 0.5;
+                    Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} coast_s={coastS} (results wait)");
                 }
                 return;
             }
@@ -933,6 +983,8 @@ namespace TickKart.Game
             _finishFinalWait = false;
             _finishPendingView = null;
             _finishFinalDeadline = 0;
+            _resultsWaitCoast = false;
+            _resultsWaitDeadline = 0;
             _roomState = "Results";
             var sb = new StringBuilder();
             for (int i = 0; i < view.Results.Count; i++)
@@ -953,7 +1005,10 @@ namespace TickKart.Game
             if (id == _playerId && _raceActive && !_raceOver)
             {
                 // 本机跑完 2 圈：服务端忽略输入自然滑行，镜头特写 + 弹出成绩（观战）
+                // 冲线后不再受导弹锁定/受击影响：立即清除红边（黑边/红边另由 localView 排除 _selfFinished）
                 _selfFinished = true;
+                _incomingMissileId = -1;
+                _incomingMissileAt = 0;
                 _finishRank = rank;
                 _finishTimeMs = timeMs;
                 _finishChoice = "";
@@ -975,14 +1030,17 @@ namespace TickKart.Game
             {
                 if (!_raceActive || _raceOver || !_selfFinished || !_finishFinalWait) return;
                 FinishContinue("click");
+                SendFinishContinue();
                 return;
             }
             if (action != "spectate") return;
             if (!_raceActive || _raceOver || !_selfFinished || _finishChoice == action) return;
+            if (_resultsWaitCoast) return; // 比赛已结束等待结算：无人可再观战，忽略
             if (_finishFinalWait)
             {
-                // 最后完赛者已无未完赛者可观战：直接切到战绩面板
+                // 最后完赛者已无未完赛者可观战：直接切到战绩面板并通知服务端广播 results_show
                 FinishContinue("spectate");
+                SendFinishContinue();
                 return;
             }
             _finishPopup = false;
@@ -993,19 +1051,36 @@ namespace TickKart.Game
             Log($"[TK] finish_action sent action={action}");
         }
 
-        /// <summary>最后完赛者结束滑行/成绩弹窗展示：立刻显示暂存的 race_end 战绩面板。</summary>
+        /// <summary>结束滑行/成绩弹窗展示：立刻显示暂存的 race_end 战绩面板（最后完赛者点击/倒计时/自动，或收到 results_show/兜底）。</summary>
         private void FinishContinue(string how)
         {
-            if (!_finishFinalWait || _finishPendingView == null) return;
+            if (_finishPendingView == null || _raceEndView != null) return;
             RaceEndView view = _finishPendingView;
             _finishPendingView = null;
             _finishFinalWait = false;
             _finishFinalDeadline = 0;
+            _resultsWaitCoast = false;
+            _resultsWaitDeadline = 0;
             _finishPopup = false;
             _finishChoice = "continue";
             _raceEndView = view;
             _raceOver = true;
             Log($"[TK] finish_continue how={how} -> results");
+        }
+
+        /// <summary>服务端广播 results_show：滑行展示期结束或最后完赛者点「继续」，全员同时显示战绩面板。</summary>
+        private void OnResultsShow()
+        {
+            if (_finishPendingView == null || _raceEndView != null) return;
+            Log($"[TK] results_show final_wait={(_finishFinalWait ? 1 : 0)}");
+            FinishContinue("server");
+        }
+
+        /// <summary>通知服务端结束滑行展示期（广播 results_show，让提前完赛者同时显示战绩面板）。</summary>
+        private void SendFinishContinue()
+        {
+            SendTcp("{\"type\":\"finish_action\",\"action\":\"continue\"}");
+            Log("[TK] finish_action sent action=continue");
         }
 
         private void OnRaceStartMsg(Dictionary<string, object> msg, double now)
@@ -1085,6 +1160,9 @@ namespace TickKart.Game
             _snapRate = 0f;
             _maxStep = 0;
             _maxYawStepDeg = 0f;
+            _winMaxStep = 0;
+            _winMaxSelfStep = 0;
+            _winMaxYawStepDeg = 0f;
             _renderedFrames = 0;
             _extrapFrames = 0;
             _warnFrames = 0;
@@ -1101,6 +1179,8 @@ namespace TickKart.Game
             _finishFinalWait = false;
             _finishPendingView = null;
             _finishFinalDeadline = 0;
+            _resultsWaitCoast = false;
+            _resultsWaitDeadline = 0;
             _lastSelfDisplayX = 0f;
             _lastSelfDisplayZ = 0f;
             if (spectator || slot < 0 || _track == null || slot >= _track.Spawns.Count)
@@ -1215,6 +1295,39 @@ namespace TickKart.Game
             if (now - _nextKeepaliveAt > 0.1) _nextKeepaliveAt = now + InputPeriod;
         }
 
+        /// <summary>
+        /// 连续有效 lead：每帧把 _effLead 拉向 NetClock.LeadTicks。指数趋近（tau=EffLeadTauSec）叠加速率上限
+        /// EffLeadMaxRatePerSec：单档翻转即纯指数（初始 ±2 ticks/s），多档突变先匀速再指数；任意档位/方向下
+        /// 显示速度偏差都不超过约 ±6.7%，且预测目标与显示共用同一值，显示始终落在预测状态环内不越过前沿。
+        /// </summary>
+        private void UpdateEffectiveLead(double now)
+        {
+            int lead = _netClock.LeadTicks;
+            if (!_effLeadInit)
+            {
+                _effLeadInit = true;
+                _effLead = lead;
+                _effLeadLastNow = now;
+                return;
+            }
+            double dt = now - _effLeadLastNow;
+            if (!(dt > 0.0)) return;
+            if (dt > 0.1) dt = 0.1;
+            _effLeadLastNow = now;
+            double diff = lead - _effLead;
+            if (Math.Abs(diff) <= 1e-9)
+            {
+                _effLead = lead;
+                return;
+            }
+            double step = diff * (1.0 - Math.Exp(-dt / EffLeadTauSec));
+            double maxStep = EffLeadMaxRatePerSec * dt;
+            if (step > maxStep) step = maxStep;
+            else if (step < -maxStep) step = -maxStep;
+            _effLead += step;
+            if (Math.Abs(lead - _effLead) < 1e-6) _effLead = lead;
+        }
+
         private void UpdateInput(double now)
         {
             if (!_udp.IsOpen) return;
@@ -1235,13 +1348,16 @@ namespace TickKart.Game
                 SendKeepaliveInput(now);
                 return;
             }
+            UpdateEffectiveLead(now);
             if (_predAbandoned)
             {
                 _predictor.TickVisualOffset(Time.deltaTime);
                 return;
             }
 
-            uint target = _netClock.TargetPredTick(now);
+            // 预测推进目标与显示共用连续有效 lead：floor(est/TickDt + _effLead)
+            double targetTickD = _netClock.EstimatedServerTime(now) / NetClock.TickDt + _effLead;
+            uint target = targetTickD <= 0.0 ? 0u : (uint)Math.Floor(targetTickD);
             long lag = (long)target - (long)_predictor.CurTick;
             if (lag > 16)
             {
@@ -1472,13 +1588,23 @@ namespace TickKart.Game
                                         }
                                     }
                                     _predictor.OnEnterFollowHandoff(_lastSelfDisplayX, _lastSelfDisplayZ, newX, newZ);
-                                    Log($"[TK] PRED_FOLLOW enter=1 tick={tick}");
+                                    float hx = _lastSelfDisplayX - newX;
+                                    float hz = _lastSelfDisplayZ - newZ;
+                                    Log(string.Format(CultureInfo.InvariantCulture,
+                                        "[TK] PRED_FOLLOW enter=1 tick={0} snap={1:0.00}m",
+                                        tick, Math.Sqrt((double)hx * hx + (double)hz * hz)));
                                     break;
                                 }
                                 case Predictor.SnapshotResult.ExitFollow:
+                                {
                                     _predictor.OnExitFollowHandoff(_lastSelfDisplayX, _lastSelfDisplayZ);
-                                    Log($"[TK] PRED_FOLLOW exit=1 tick={tick}");
+                                    float gx = _lastSelfDisplayX - _predictor.X;
+                                    float gz = _lastSelfDisplayZ - _predictor.Z;
+                                    Log(string.Format(CultureInfo.InvariantCulture,
+                                        "[TK] PRED_FOLLOW exit=1 tick={0} snap={1:0.00}m",
+                                        tick, Math.Sqrt((double)gx * gx + (double)gz * gz)));
                                     break;
+                                }
                                 case Predictor.SnapshotResult.Finished:
                                     Log($"[TK] PRED_FINISH tick={tick}");
                                     break;
@@ -1585,14 +1711,34 @@ namespace TickKart.Game
         private void RefreshSelfView(double now)
         {
             bool predActive = _predictorEnabled && !_spectating && !_selfFinished && !_raceOver;
-            if (predActive && _predictor.Synced && _predictor.Mode == PredictorMode.Predict)
+            bool predDisplay = predActive && _predictor.Synced && _predictor.Mode == PredictorMode.Predict;
+            if (!predDisplay)
             {
+                _effLeadInit = false; // 退出 Predict（Follow/Off/完赛/断线）：回 Predict 时以当前 lead 重新起步
+            }
+            if (predDisplay)
+            {
+                // 显示插值：displayTick = 估算服务器连续 tick + _effLead − 1；与 UpdateInput 的预测目标
+                // floor(est/TickDt + _effLead) 共用同一连续有效 lead，显示始终落在预测状态环 [CurTick−1, CurTick)
+                // 内按小数相位插值，消除 30Hz 离散步进抖动；lead 升降只经 _effLead 平滑过渡，不越过前沿、不阶梯跳。
+                double displayTick = 0.0;
+                if (_netClock.Synced)
+                {
+                    if (!_effLeadInit)
+                    {
+                        _effLeadInit = true;
+                        _effLead = _netClock.LeadTicks;
+                        _effLeadLastNow = now;
+                    }
+                    displayTick = _netClock.EstimatedServerTime(now) / NetClock.TickDt + _effLead - 1.0;
+                }
+                _predictor.SampleDisplayAt(displayTick, out float dispX, out float dispZ, out float dispYaw);
                 _selfView.Valid = true;
                 _selfView.FromPredict = true;
-                _selfView.X = _predictor.X + _predictor.VisOffX;
+                _selfView.X = dispX + _predictor.VisOffX;
                 _selfView.Y = 0f;
-                _selfView.Z = _predictor.Z + _predictor.VisOffZ;
-                _selfView.Yaw = _predictor.Yaw;
+                _selfView.Z = dispZ + _predictor.VisOffZ;
+                _selfView.Yaw = dispYaw;
                 _selfView.Speed = _predictor.Speed;
                 _selfView.DriftState = _predictor.DriftState;
                 _selfView.Flags = _predictor.Flags;
@@ -1683,8 +1829,11 @@ namespace TickKart.Game
                     {
                         float lstep = Vector3.Distance(_prevPos[id], lpos);
                         if (lstep > _maxStep) _maxStep = lstep;
+                        if (lstep > _winMaxStep) _winMaxStep = lstep;
+                        if (lstep > _winMaxSelfStep) _winMaxSelfStep = lstep;
                         float ldyaw = Mathf.Abs(Mathf.DeltaAngle(_prevYaw[id] * Mathf.Rad2Deg, _selfView.Yaw * Mathf.Rad2Deg));
                         if (ldyaw > _maxYawStepDeg) _maxYawStepDeg = ldyaw;
+                        if (ldyaw > _winMaxYawStepDeg) _winMaxYawStepDeg = ldyaw;
                     }
                     _prevPos[id] = lpos;
                     _prevYaw[id] = _selfView.Yaw;
@@ -1709,8 +1858,10 @@ namespace TickKart.Game
                 {
                     float step = Vector3.Distance(_prevPos[id], pos);
                     if (step > _maxStep) _maxStep = step;
+                    if (step > _winMaxStep) _winMaxStep = step;
                     float dyaw = Mathf.Abs(Mathf.DeltaAngle(_prevYaw[id] * Mathf.Rad2Deg, k.Yaw * Mathf.Rad2Deg));
                     if (dyaw > _maxYawStepDeg) _maxYawStepDeg = dyaw;
+                    if (dyaw > _winMaxYawStepDeg) _winMaxYawStepDeg = dyaw;
                 }
                 _prevPos[id] = pos;
                 _prevYaw[id] = k.Yaw;
@@ -1808,6 +1959,9 @@ namespace TickKart.Game
             _histCount = 0;
             _selfView.Valid = false;
             _selfView.FromPredict = false;
+            _effLead = 0.0;
+            _effLeadInit = false;
+            _effLeadLastNow = 0.0;
         }
 
         private void ClearRaceState()
@@ -1838,6 +1992,8 @@ namespace TickKart.Game
             _finishFinalWait = false;
             _finishPendingView = null;
             _finishFinalDeadline = 0;
+            _resultsWaitCoast = false;
+            _resultsWaitDeadline = 0;
             _buf?.Clear();
             _input?.Reset();
             _pilot?.Reset();
@@ -1961,6 +2117,8 @@ namespace TickKart.Game
             hm.FinishTimeMs = _finishTimeMs;
             hm.FinishPopupContinue = _finishFinalWait;
             hm.FinishCountdownSeconds = _finishFinalWait ? Mathf.Max(0, Mathf.CeilToInt((float)(_finishFinalDeadline - now))) : 0;
+            hm.FinishWaitResults = _resultsWaitCoast;
+            hm.SpectateWaitResults = _raceActive && !_raceOver && _resultsWaitCoast && _spectating;
             if (_raceActive)
             {
                 bool warn = _sampledCount > 0 && _buf.NetworkWarning && !_raceOver;
@@ -1985,8 +2143,8 @@ namespace TickKart.Game
                     hm.Spinning = (k.Flags & 0x10) != 0;
                     hm.Slowed = (k.Flags & 0x20) != 0;
                     hm.Stunned = (k.Flags & 0x40) != 0;
-                    // 黑边/红边只给本人（被命中者/被锁定者），观战/他人不显示
-                    bool localView = !_spectating && !_raceOver && _slot >= 0 && viewSlot == _slot;
+                    // 黑边/红边只给本人（被命中者/被锁定者），观战/他人/已冲线完赛不显示
+                    bool localView = !_spectating && !_raceOver && !_selfFinished && _slot >= 0 && viewSlot == _slot;
                     hm.HitFlash = localView && (k.Flags & (0x10 | 0x40)) != 0;
                     hm.IncomingMissile = localView && _incomingMissileId >= 0;
                     hm.ItemToast = _itemToast;
@@ -2397,7 +2555,7 @@ namespace TickKart.Game
                 Vector3 lp = _racers[viewSlot].transform.position;
                 sb.Append($" pos=({lp.x:0.0},{lp.z:0.0})");
             }
-            sb.Append($" maxStep={_maxStep:0.00}m maxYaw={_maxYawStepDeg:0.0} simDrop={_sim.Dropped} simQ={_sim.QueuedCount}");
+            sb.Append($" maxStep={_maxStep:0.00}m maxYaw={_maxYawStepDeg:0.0} winStep={_winMaxStep:0.00}m winSelf={_winMaxSelfStep:0.00}m winYaw={_winMaxYawStepDeg:0.0} simDrop={_sim.Dropped} simQ={_sim.QueuedCount}");
             // S4：追加预测/校正/漂移字段（§7.4；OFF/WAIT 数值输出 0）
             string statsMode = _netStatsModel != null ? _netStatsModel.Mode : "OFF";
             bool statsActive = statsMode == "PRED" || statsMode == "FOLLOW";
@@ -2415,6 +2573,9 @@ namespace TickKart.Game
                 " mode={0} predTick={1} lead={2} replays={3} replayFrames={4} small={5} hard={6} hardPerMin={7:0.00} lastCorr={8:0.000}m maxCorr={9:0.000}m drift={10:0.00}/min",
                 statsMode, predTick, leadTicks, replays, replayFrames, smallCorr, hardCorr, hardPerMin, lastCorr, maxCorr, driftPerMin));
             Log(sb.ToString());
+            _winMaxStep = 0;
+            _winMaxSelfStep = 0;
+            _winMaxYawStepDeg = 0f;
         }
 
         private void FinishAndQuit()

@@ -1123,6 +1123,14 @@ def test_full(items_path, orig, log):
         for d in drivers:
             d.u.collect_events = False
 
+        # 4.5) 最后完赛者提前发送 finish_action continue：服务端立即广播 results_show，
+        # 全员应各收恰好 1 条且远早于 coast 展示期结束（提前同时出成绩面板）
+        last_row = max(base_results, key=lambda r: r["rank"])
+        last_d = next(d for d in drivers if d.pid == last_row["id"])
+        t_continue = time.time()
+        last_d.c.send({"type": "finish_action", "action": "continue"})
+        results_show_at = {}
+
         # 5) Results 约 5s 后回 Ready（含 coast_s 滑行展示期）
         coast_s = re_by[drivers[0].name]["coast_s"]
         results_ws = {}
@@ -1132,6 +1140,8 @@ def test_full(items_path, orig, log):
         while time.time() < deadline:
             pump_keepalive(drivers)
             for d in drivers:
+                if d.events.get("results_show") and d.name not in results_show_at:
+                    results_show_at[d.name] = time.time() - t_continue
                 for m in d.events.get("room_state", []):
                     if m.get("state") == "Results":
                         results_ws.setdefault(d.name, m)
@@ -1142,6 +1152,14 @@ def test_full(items_path, orig, log):
                 break
             time.sleep(0.01)
         assert dt_ready is not None, f"no Ready after race_end; diag={_diag(drivers)}"
+        assert len(results_show_at) == len(drivers), (sorted(results_show_at), _diag(drivers))
+        for d in drivers:
+            rshows = d.events.get("results_show", [])
+            assert len(rshows) == 1, (d.name, len(rshows), rshows)
+            assert results_show_at[d.name] <= 1.5, \
+                (d.name, "results_show after continue too slow", round(results_show_at[d.name], 3))
+            assert results_show_at[d.name] < coast_s - 1.0, \
+                (d.name, "results_show not early vs coast end", round(results_show_at[d.name], 3), coast_s)
         assert 4.0 + coast_s <= dt_ready <= 7.5 + coast_s, \
             f"Results duration unexpected: {dt_ready:.2f}s (coast_s={coast_s})"
         assert len(results_ws) == len(drivers), (sorted(results_ws), _diag(drivers))
@@ -1190,6 +1208,7 @@ def test_full(items_path, orig, log):
             "snapshots": total_snaps,
             "kcp_clients": len(drivers),
             "results_to_ready_s": round(dt_ready, 2),
+            "results_show_early_s": round(max(results_show_at.values()), 3),
             "next_slots": new_slots_list,
         }
     finally:

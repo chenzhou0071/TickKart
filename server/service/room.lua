@@ -68,6 +68,7 @@ local tick_idx = 1
 local coasting = false -- 全员完赛滑行展示期：state 已是 Results，但继续 tick 广播快照让最后完赛者自然滑行
 local coast_ticks_left = 0 -- 滑行展示期剩余 tick 数
 local coast_done = nil -- 滑行展示期结束后的回调（启动 Results 停留计时）
+local results_shown = false -- 本局 results_show 是否已广播（滑行期结束或最后完赛者点「继续」时广播一次，全员同时出成绩面板）
 
 local function member_view()
 	local arr = {}
@@ -91,6 +92,16 @@ local function broadcast_room_state()
 		state = state,
 		members = member_view(),
 	})
+end
+
+-- 全员同时显示成绩面板：滑行展示期（coast）结束或最后完赛者提前点「继续」时广播一次
+local function broadcast_results_show()
+	if results_shown then
+		return
+	end
+	results_shown = true
+	broadcast({ type = "results_show" })
+	skynet.error("ROOM_RESULTS_SHOW", key)
 end
 
 local function all_ready()
@@ -121,6 +132,7 @@ local function clear_race_data()
 	prev_laps, last_lap_ms = {}, {}
 	tick_count, tick_idx, last_now_ms = 0, 1, 0
 	coasting, coast_ticks_left, coast_done = false, 0, nil
+	results_shown = false
 	boxes_blob, missiles_blob, bananas_blob = nil, nil, nil
 	prev_item_btn = {}
 	next_entity_id, evt_seq = 1, 0
@@ -253,11 +265,14 @@ local function next_tick()
 end
 
 -- 结束流程（§7.4）：踢 offline → 结果/race_end → Results → 5s 后 Ready
--- coast_s > 0（全员完赛）：Results 状态下继续 tick 滑行展示 coast_s 秒（持续广播快照让最后完赛者自然滑行 + 看成绩弹窗），结束后再停留 RESULTS_DURATION_S；
+-- coast_s > 0（全员完赛）：Results 状态下继续 tick 滑行展示 coast_s 秒（持续广播快照让最后完赛者自然滑行 + 看成绩弹窗），
+-- 滑行结束广播 results_show（所有客户端同时出成绩面板），之后才开始停留 RESULTS_DURATION_S；
+-- 最后完赛者提前点「继续」时 on_finish_action("continue") 立即广播 results_show（幂等）。
 -- coast_s 缺省/0（超时等）：立即停 tick，停留 RESULTS_DURATION_S 后 Ready（与原先一致）。
 local function finish_race(reason, race_time_ms, coast_s)
 	state = "Finished"
 	countdown_gen = countdown_gen + 1
+	results_shown = false
 	-- 清空道具世界与车辆道具状态：之后 coasting 快照自然为空世界（box_mask=0、无实体），不再产生道具事件
 	boxes_blob = string.rep("\0", #track_boxes * core.ITEM_BOX_SIZE)
 	missiles_blob = string.rep("\0", core.MISSILE_WORLD_SIZE)
@@ -382,6 +397,7 @@ tick = function()
 			local done = coast_done
 			coast_done = nil
 			skynet.error("ROOM_COAST_DONE", key, "ms=" .. tostring(ms))
+			broadcast_results_show()
 			if done then
 				done()
 			end
@@ -789,12 +805,31 @@ local function on_leave(pid)
 	maybe_start()
 end
 
--- 完赛选择（全 2 圈后）：仅支持 spectate=隐藏自身建模并观战未完赛者。
--- 仅 Racing 且已完赛槽位可调用；同一选择重复下发幂等。
+-- 完赛选择（全 2 圈后）：
+--   spectate=隐藏自身建模并观战未完赛者（仅 Racing 且已完赛槽位可调用，重复下发幂等）；
+--   continue=最后完赛者确认结束滑行立即查看战绩（Results 状态下已完赛成员可调用）：
+--     滑行展示期内立即广播 results_show 让全员同时出成绩面板；滑行结束后下发幂等返回 ok。
 local function on_finish_action(pid, action)
 	local m = index[pid]
 	if not m then
 		return { ok = false, code = "NOT_IN_ROOM" }
+	end
+	if action == "continue" then
+		if state ~= "Results" then
+			return { ok = false, code = "NOT_RACING" }
+		end
+		local s = slot_of[pid]
+		if not s then
+			return { ok = false, code = "NOT_IN_ROOM" }
+		end
+		if not finished[s] then
+			return { ok = false, code = "NOT_FINISHED" }
+		end
+		if coasting then
+			broadcast_results_show()
+			skynet.error("ROOM_FINISH_ACTION", key, pid, action)
+		end
+		return { ok = true, action = action }
 	end
 	if state ~= "Racing" then
 		return { ok = false, code = "NOT_RACING" }

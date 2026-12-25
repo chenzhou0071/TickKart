@@ -617,7 +617,7 @@ int main(int argc, char** argv) {
             return;
         snap_tick = tick;
         // 快照对齐：输入 tick 领先服务器当前 tick 至少 lead 帧；
-        // 无 RTT 估算时 rtt_ms=0 → lead=2（公式 clamp(ceil(0.5*rtt_ms/(1000/30))+2, 2, 8)）
+        // 无 RTT 估算时 rtt_ms=0 → lead=2（公式 clamp(floor(0.5*rtt_ms/(1000/30)+1e-6)+2, 2, 8)）
         const uint32_t lead = 2;
         if (est_tick < tick + lead) est_tick = tick + lead;
         ack = sseq;  // 回执最新快照的包序号

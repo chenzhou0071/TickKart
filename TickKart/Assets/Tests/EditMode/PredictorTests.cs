@@ -1008,5 +1008,145 @@ namespace TickKart.Tests
             Assert.AreEqual(1L, p2.SimErrors);
             Assert.AreEqual(PredictorMode.Off, p2.Mode);
         }
+
+        // ---------- 显示插值（渲染帧间平滑） ----------
+
+        [Test]
+        public void SampleDisplayInterpolatesPrevToCurTick()
+        {
+            var p = NewPredictor();
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+
+            // 刚 Resync：没有上一 tick 状态 → 任意 alpha 都退化为当前输出
+            p.SampleDisplay(0.5f, out float rx, out float rz, out float ry);
+            Assert.AreEqual(p.X, rx, 1e-6f);
+            Assert.AreEqual(p.Z, rz, 1e-6f);
+            Assert.AreEqual(p.Yaw, ry, 1e-6f);
+
+            var q = In(steer: 40, throttle: 255);
+            float x0 = p.X, z0 = p.Z, y0 = p.Yaw;
+            Assert.IsTrue(p.Advance(q)); // 101
+            float x1 = p.X, z1 = p.Z, y1 = p.Yaw;
+            Assert.Greater(Math.Abs(x1 - x0) + Math.Abs(z1 - z0), 1e-4f);
+
+            // alpha=0 → 上一 tick；0.5 → 中点；1 → 当前
+            p.SampleDisplay(0f, out rx, out rz, out ry);
+            Assert.AreEqual(x0, rx, 1e-5f);
+            Assert.AreEqual(z0, rz, 1e-5f);
+            Assert.AreEqual(y0, ry, 1e-5f);
+
+            p.SampleDisplay(0.5f, out rx, out rz, out ry);
+            Assert.AreEqual((x0 + x1) * 0.5f, rx, 1e-5f);
+            Assert.AreEqual((z0 + z1) * 0.5f, rz, 1e-5f);
+            Assert.AreEqual(y0 + Predictor.YawDelta(y0, y1) * 0.5f, ry, 1e-5f);
+
+            p.SampleDisplay(1f, out rx, out rz, out ry);
+            Assert.AreEqual(x1, rx, 1e-5f);
+            Assert.AreEqual(z1, rz, 1e-5f);
+            Assert.AreEqual(y1, ry, 1e-5f);
+
+            // 越界/负数/NaN 退化：>1 clamp 到当前；<0 或 NaN 返回当前输出
+            p.SampleDisplay(3f, out rx, out rz, out ry);
+            Assert.AreEqual(x1, rx, 1e-5f);
+            p.SampleDisplay(-0.5f, out rx, out rz, out ry);
+            Assert.AreEqual(x1, rx, 1e-5f);
+            p.SampleDisplay(float.NaN, out rx, out rz, out ry);
+            Assert.AreEqual(x1, rx, 1e-5f);
+
+            // 连续推进多 tick 后仍取紧邻上一 tick（状态环最新两项），且 0→1 采样沿段单调前进
+            float prevX = p.X, prevZ = p.Z;
+            for (int i = 0; i < 5; i++)
+            {
+                Assert.IsTrue(p.Advance(q));
+                p.SampleDisplay(0f, out rx, out rz, out _);
+                Assert.AreEqual(prevX, rx, 1e-5f);
+                Assert.AreEqual(prevZ, rz, 1e-5f);
+                float curX = p.X, curZ = p.Z;
+                float lastAlong = float.NegativeInfinity;
+                for (int k = 0; k <= 4; k++)
+                {
+                    p.SampleDisplay(k * 0.25f, out rx, out rz, out _);
+                    float along = (rx - prevX) * (curX - prevX) + (rz - prevZ) * (curZ - prevZ);
+                    Assert.GreaterOrEqual(along, lastAlong);
+                    lastAlong = along;
+                }
+                prevX = curX;
+                prevZ = curZ;
+            }
+        }
+
+        [Test]
+        public void YawDeltaTakesShortestPathAcrossPi()
+        {
+            float d = Predictor.YawDelta(3.1f, -3.1f);
+            Assert.AreEqual(0.0831853f, d, 1e-4f);
+            Assert.AreEqual(-d, Predictor.YawDelta(-3.1f, 3.1f), 1e-5f);
+            Assert.AreEqual(0f, Predictor.YawDelta(0.5f, 0.5f), 1e-6f);
+        }
+
+        [Test]
+        public void SampleDisplayAtInterpolatesArbitraryTicksAndHandlesEdges()
+        {
+            var p = NewPredictor();
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+
+            const int N = 4;
+            var px = new float[N + 1];
+            var pz = new float[N + 1];
+            var py = new float[N + 1];
+            px[0] = p.X;
+            pz[0] = p.Z;
+            py[0] = p.Yaw;
+            var q = In(steer: 40, throttle: 255);
+            for (int i = 1; i <= N; i++)
+            {
+                Assert.IsTrue(p.Advance(q)); // 101..104
+                px[i] = p.X;
+                pz[i] = p.Z;
+                py[i] = p.Yaw;
+            }
+            Assert.AreEqual(104u, p.CurTick);
+
+            float x, z, y;
+
+            // 任意连续 tick：102.25 = lerp(状态 102, 状态 103, 0.25)，yaw 最短角差
+            p.SampleDisplayAt(102.25, out x, out z, out y);
+            Assert.AreEqual(px[2] + (px[3] - px[2]) * 0.25f, x, 1e-5f);
+            Assert.AreEqual(pz[2] + (pz[3] - pz[2]) * 0.25f, z, 1e-5f);
+            Assert.AreEqual(py[2] + Predictor.YawDelta(py[2], py[3]) * 0.25f, y, 1e-5f);
+
+            // 更早区间（lead 翻转偏置过渡时的显示位置）与贴近当前 tick 的区间
+            p.SampleDisplayAt(102.5, out x, out z, out y);
+            Assert.AreEqual((px[2] + px[3]) * 0.5f, x, 1e-5f);
+            Assert.AreEqual((pz[2] + pz[3]) * 0.5f, z, 1e-5f);
+            p.SampleDisplayAt(103.75, out x, out z, out y);
+            Assert.AreEqual(px[3] + (px[4] - px[3]) * 0.75f, x, 1e-5f);
+            Assert.AreEqual(pz[3] + (pz[4] - pz[3]) * 0.75f, z, 1e-5f);
+
+            // >= CurTick、NaN、负值、超出状态环覆盖范围 → 退化为当前输出
+            foreach (double bad in new[] { 104.0, 104.5, 120.0, double.NaN, -0.5, -100.0, 104.0 - Predictor.Capacity - 5.0 })
+            {
+                p.SampleDisplayAt(bad, out x, out z, out y);
+                Assert.AreEqual(p.X, x, 1e-6f);
+                Assert.AreEqual(p.Z, z, 1e-6f);
+                Assert.AreEqual(p.Yaw, y, 1e-6f);
+            }
+
+            // 仅 t1 帧有效（更早 tick 不在状态环）：取该有效帧（上一 tick）而非当前
+            p.SampleDisplayAt(99.25, out x, out z, out y);
+            Assert.AreEqual(px[0], x, 1e-5f);
+            Assert.AreEqual(pz[0], z, 1e-5f);
+
+            // SampleDisplay(alpha) 与 SampleDisplayAt(CurTick - 1 + alpha) 等价
+            for (int k = 0; k <= 4; k++)
+            {
+                float a = k * 0.25f;
+                p.SampleDisplay(a, out float ax, out float az, out float ay);
+                p.SampleDisplayAt((double)(p.CurTick - 1) + a, out float bx, out float bz, out float by);
+                Assert.AreEqual(bx, ax, 1e-5f);
+                Assert.AreEqual(bz, az, 1e-5f);
+                Assert.AreEqual(by, ay, 1e-5f);
+            }
+        }
     }
 }

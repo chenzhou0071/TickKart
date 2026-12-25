@@ -27,7 +27,7 @@
 | 校正算法 | **方案 A**：回滚重放到快照同号帧 + 重放未确认输入；`|e| = |新状态位置 − 旧状态位置|`；`|e| < CorrectionEpsilon(0.001 m)` 视为无误差；`0.001 m ≤ |e| < 0.5 m` 累加视觉偏移（`SmoothTau=0.08 s` 指数衰减，画面不跳）；`|e| ≥ 0.5 m` 清零偏移瞬移；`Resync` 只在历史缺失/服务端超前/换 tuning/首帧/受击退出时使用 |
 | 预测状态存储 | 只预测本机：72 B `KartState` × 64 帧状态环（零 GC）+ 4 B 量化输入 × 64 帧输入环 + live 72 B 状态；**不存两套全量快照、不重复序列化** |
 | 输入量化 | 预测与服务端使用完全相同的量化值：`steer = clamp(i8/127, -1, 1)`、`throttle = u8/255`、`brake = u8/255`、`buttons = u8`；客户端只传量化后的 4 字节给 Predictor |
-| lead 公式 | `lead = clamp(ceil(0.5 × RTT / TickDt) + 2, 2, 8)`；上升立即生效、下降需持续 1 s（防抖）。余量 +2 帧用于覆盖非对称/抖动延迟与 RTT 估计偏差 |
+| lead 公式 | `lead = clamp(floor(0.5 × RTT / TickDt + 1e-6) + 2, 2, 8)`；上升立即生效、下降需持续 1 s（防抖）。最低 2 帧（RTT < 66.7 ms 时恒为 2），+2 余量用于覆盖非对称/抖动延迟与 RTT 估计偏差 |
 | 协议版本 | `TC_VERSION 3 → 4`（三端同步：`protocol.h`/`Protocol.cs`/bot/smoke/测试断言）；快照与输入**字节格式不变**，变化的是输入 tick 语义（旧端连新服会全部走“重复上一帧”，车不动） |
 | 首帧同步 | `race_start` 后不立即预测，收到首帧快照后 `Resync` 建立基线并从该 tick 追赶至 `TargetPredTick`（每渲染帧最多 4 tick） |
 | 调试面板 | 新增 `NetStatsPanel`（IMGUI，`OnGUI`），F1 开关，默认隐藏；`NetStatsModel` 纯数据；同时扩展每秒日志与 `[TK_DONE]` 汇总供验收取数 |
@@ -168,7 +168,7 @@
   - `sample = localNow − 0.5 × rttSec − tick × TickDt`；
   - 首次直接 `_serverOffset = sample`；之后若 `|sample − _serverOffset| ≤ 1.0` 则 `_serverOffset += 0.1 × (sample − _serverOffset)`；>1.0 s 本帧不吸收；
   - `_rttSec = max(0, rttSec)`；
-  - lead 目标 `target = clamp(ceil(0.5 × _rttSec / TickDt) + 2, 2, 8)`：`target > _leadTicks` 立即提升；`target < _leadTicks` 时仅当连续保持低于当前 lead 达 1.0 s 才降到 target。
+  - lead 目标 `target = clamp(floor(0.5 × _rttSec / TickDt + 1e-6) + 2, 2, 8)`（RTT < 66.7 ms 时为最低值 2）：`target > _leadTicks` 立即提升；`target < _leadTicks` 时仅当连续保持低于当前 lead 达 1.0 s 才降到 target。
 - 输出：
   - `bool Synced => _hasOffset`
   - `double OffsetSec`
@@ -431,7 +431,7 @@
 ### 8.1 `tools/bot/main.cpp`
 
 - 输入 tick 改为服务器 tick 语义：
-  - 维护 `est_tick`；每个输入周期（30 Hz）`est_tick++`；收到快照（解析到 `snap_tick`）后：`est_tick = max(est_tick, snap_tick + lead)`，`lead = clamp(ceil(0.5 × rtt_ms / (1000/30)) + 2, 2, 8)`（RTT 用 bot 现有估算值，无则 0 → lead=2）；
+  - 维护 `est_tick`；每个输入周期（30 Hz）`est_tick++`；收到快照（解析到 `snap_tick`）后：`est_tick = max(est_tick, snap_tick + lead)`，`lead = clamp(floor(0.5 × rtt_ms / (1000/30) + 1e-6) + 2, 2, 8)`（RTT 用 bot 现有估算值，无则 0 → lead=2）；
   - 保存最近 5 帧输入（tick + 量化 4 字节）环，`tc_encode_input(..., count=5)` 发送；最后一帧最新。
 - 新增 `--rounds N` 参数：默认 `1`（行为不变，收到 `race_end` 退出）；`N > 1` 或 `0`（无限直到 `--seconds`）时：收到 `race_end` 后不退出 → 处理 `room_state` 回 `Ready` 后自动发 `ready:true` → 等待新 `race_start` → 重置本局状态（est_tick 重新对齐、KCP 事件 `last_seq=0`、本局统计清零）继续跑；达到 N 局或 `--seconds` 到打印汇总并退出。
 - `--autopilot track` 用道具 gate 同步为 `(flags & 0x50) == 0`（若 bot 尚用 0x10）；协议版本 4 断言/编码。
@@ -460,7 +460,7 @@
 
 - `simcore/tests/test_protocol.cpp`：`TC_VERSION == 4`；黄金样本若含版本字节同步更新（`simcore/src/protocol.cpp` 用宏编码，布局不变）。
 - Unity EditMode 新增：
-  - `NetClockTests`：首样本同步；EMA 收敛；>1 s 偏移不吸收；`EstimatedServerTick` 随时间线性推进 1 分钟漂移 <1 tick（合成 30 Hz 快照序列）；`DriftTicksPerMin` 60 s 满窗与不足 60 s 折算公式；lead 公式 `clamp(ceil(15 × RTT秒) + 2, 2, 8)` 边界（`RTT=0→2`、`50ms→3`、`100ms→4`、`200ms→5`、`400ms→8`、`1s→8`）、升立即降防抖 1 s；`Reset` 后 `Synced=false`。
+  - `NetClockTests`：首样本同步；EMA 收敛；>1 s 偏移不吸收；`EstimatedServerTick` 随时间线性推进 1 分钟漂移 <1 tick（合成 30 Hz 快照序列）；`DriftTicksPerMin` 60 s 满窗与不足 60 s 折算公式；lead 公式 `clamp(floor(15 × RTT秒 + 1e-6) + 2, 2, 8)` 边界（`RTT=0→2`、`22ms→2`、`43ms→2`、`66.6ms→2`、`66.7ms→3`、`100ms→3`、`200ms→5`、`400ms→8`、`1s→8`）、升立即降防抖 1 s；`Reset` 后 `Synced=false`。
   - `PredictorTests`：`Init`/`Resync` 基线字段与默认值（`Resync` 清空状态环但**保留输入环**；`Resync` 后 `VisOff/FollowOff` 归零、`_pendingTuningResync` 清零；`Resync` 按 flags 置 `Off/Follow/Predict`）；`Advance` 量化与确定性（相同初始/输入序列与直接 `SimNative.SimStep` 逐字节一致）；无误差对账：`|e| < CorrectionEpsilon(0.001 m)` → `None` 且不加 `SmallCorrections`、`ReplayCount` 仍 +1；`0.001 ≤ |e| < 0.5` → `SmallCorrection`、`VisOff = 旧VisOff − e`（显示坐标不跳）、`SmallCorrections++`、按 `SmoothTau` 衰减；`|e| ≥ 0.5` → `VisOff=0`、`HardCorrections++`、`MaxCorrectionMeters`；`LastReplayFrames = CurTick − snapTick`；`ReplayFramesTotal` 累计；输入/状态环回绕；`L != snapTick` / 状态环缺失 / `snapTick > CurTick` / 重放区间输入缺失 / `CurTick − snapTick ≥ 64` 触发 `Resync`；`SetTuning` 下次快照先 `Resync` 并返回 `Resync`；`Resync` 覆盖表分支：`drift_state=1` 回滚一致保留 `drift_t/slip/drift_dir`、不一致或基线按 `DriftCharge/255×charge_time` 重建；`drift_state=2`（Boost）基线/不一致 `boost_t = BOOST_TIME` 且 `drift_charge = 0`；Flags 0x70 进 `Follow`（`EnterFollow`）、`AdvanceIdle` 只记录输入/推进 `CurTick` 不写状态环、清标志退出 `ExitFollow` 并用 Follow 期间输入环重放到 `oldCurTick`（输入缺失停在最后连续 tick）、`OnEnterFollowHandoff`/`OnExitFollowHandoff` 的 0.5 m 阈值分支；Flags 0x08 → `Finished` 且 `Mode=Off`；`SimErrors` 路径（非法 tuning 时 `Advance` 返回 false、`Mode=Off`、`SimErrors++`）。
   - `TuningConfigTests`：默认 27 值打包 108 B 与 `test_race`/服务端默认一致（黄金字节）；字段名顺序与 `TUNING_FIELDS` 一致；JSON 解析成功/缺字段/非有限数（NaN/Inf）/非法（0、负、顺序）回退 `Default`；`DRIFT_MIN_STEER = 0` 合法、其余字段 0 非法；`DRIFT_DECEL_END < DRIFT_DECEL_START` 拒绝。
   - `TrackBlobTests`：`TrackData.BuildBlob()` 对固定小赛道逐字节等于手工 TKT1 格式；真实 `track01.json` 能生成且长度 `24 + 12×points`（38508 B，与 `TRACK_TEST_OK blob=38508` 一致）。

@@ -465,6 +465,92 @@ namespace TickKart.Sim
             FollowOffZ = 0f;
         }
 
+        // ---------- 显示插值（渲染帧间平滑，不改模拟状态） ----------
+
+        /// <summary>
+        /// 两个 yaw 间的最短角差（弧度，结果落在 (-π, π]）。
+        /// </summary>
+        public static float YawDelta(float fromYaw, float toYaw)
+        {
+            double d = (double)toYaw - fromYaw;
+            d -= Math.Round(d / (2.0 * Math.PI)) * (2.0 * Math.PI);
+            return (float)d;
+        }
+
+        /// <summary>
+        /// Predict 模式显示采样：按任意连续显示 tick（可落在 CurTick 之前若干 tick，供 lead 阶跃时
+        /// 偏置平滑过渡）在状态环相邻两个 tick 状态之间插值 X/Z/Yaw，消除 30Hz 离散步进与 lead 翻转抖动。
+        /// displayTick ≥ CurTick、NaN、负值或超出状态环覆盖范围时退化为当前输出；两帧有效线性插值
+        /// （yaw 用最短角差），仅一帧有效取该帧，都无效退化为当前输出；零分配、只读。
+        /// </summary>
+        public void SampleDisplayAt(double displayTick, out float x, out float z, out float yaw)
+        {
+            x = X;
+            z = Z;
+            yaw = Yaw;
+            if (double.IsNaN(displayTick) || displayTick < 0.0 || displayTick >= CurTick) return;
+            long minTick = (long)CurTick - (Capacity - 1);
+            if (minTick < 0) minTick = 0;
+            double floorD = Math.Floor(displayTick);
+            if (floorD < minTick) return;
+            uint t0 = (uint)(long)floorD;
+            uint t1 = t0 + 1;
+            float frac = (float)(displayTick - floorD);
+            bool v0 = TryReadRingPose(t0, out float x0, out float z0, out float yaw0);
+            bool v1 = TryReadRingPose(t1, out float x1, out float z1, out float yaw1);
+            if (v0 && v1)
+            {
+                x = x0 + (x1 - x0) * frac;
+                z = z0 + (z1 - z0) * frac;
+                yaw = yaw0 + YawDelta(yaw0, yaw1) * frac;
+            }
+            else if (v0)
+            {
+                x = x0;
+                z = z0;
+                yaw = yaw0;
+            }
+            else if (v1)
+            {
+                x = x1;
+                z = z1;
+                yaw = yaw1;
+            }
+        }
+
+        /// <summary>
+        /// Predict 模式显示采样：按连续 tick 相位 alpha∈[0,1]（= 估算连续预测 tick − CurTick）在上一 tick 状态
+        /// （状态环 CurTick-1）与当前 tick 状态（X/Z/Yaw）之间插值，等价于 SampleDisplayAt(CurTick - 1 + alpha)。
+        /// alpha=0 取上一 tick、∈(0,1) 线性插值、≥1 取当前 tick（clamp）；alpha&lt;0（预测器领先估算时刻）或 NaN、
+        /// 上一 tick 状态无效（刚 Resync/Follow 退出无重放）时退化为当前输出；零分配、只读。
+        /// </summary>
+        public void SampleDisplay(float alpha, out float x, out float z, out float yaw)
+        {
+            if (float.IsNaN(alpha) || alpha < 0f)
+            {
+                x = X;
+                z = Z;
+                yaw = Yaw;
+                return;
+            }
+            if (alpha > 1f) alpha = 1f;
+            SampleDisplayAt((double)unchecked(CurTick - 1) + alpha, out x, out z, out yaw);
+        }
+
+        private bool TryReadRingPose(uint tick, out float x, out float z, out float yaw)
+        {
+            x = 0f;
+            z = 0f;
+            yaw = 0f;
+            int idx = (int)(tick % Capacity);
+            if (!_stateValid[idx] || _stateTick[idx] != tick) return false;
+            int off = idx * StateSize;
+            x = GetF32(_stateRing, off + OffX);
+            z = GetF32(_stateRing, off + OffZ);
+            yaw = GetF32(_stateRing, off + OffYaw);
+            return true;
+        }
+
         // ---------- 内部实现 ----------
 
         private SnapshotResult DoResync(Protocol.KartState snap, uint snapTick)

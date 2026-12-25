@@ -250,7 +250,7 @@ docs/
   - `tools/bot/main.cpp`:
     - `Args` 新增 `long rounds = 1;`；`parse_args` 识别 `--rounds N`（`N < 0` 报错并 `exit 2`；`0` = 无限直到 `--seconds`）。
     - 输入 tick 状态：`uint32_t est_tick = 0;` + 最近 5 帧输入环 `hist[5]`（字段 `tick, steer, throttle, brake, buttons`，旧→新，长度 `hist_len`）；30 Hz 发送周期：`est_tick++`、写入/追加环（保留最近 5 帧，同 tick 覆盖）、`tc_encode_input(out, cap, ticks, steers, throttles, brakes, buttons, hist_len)` 发送（最后一帧最新）。
-    - 快照对齐：`handle_packet` 解析到快照 `snap_tick` 后：`uint32_t lead = clamp(ceil(0.5 * rtt_ms / (1000.0/30.0)) + 2, 2, 8)`（无 RTT 估计时 `rtt_ms = 0` → `lead = 2`；本实现可固定用 `lead = 2` 并保留公式注释/常量），`est_tick = max(est_tick, snap_tick + lead)`。
+    - 快照对齐：`handle_packet` 解析到快照 `snap_tick` 后：`uint32_t lead = clamp(floor(0.5 * rtt_ms / (1000.0/30.0) + 1e-6) + 2, 2, 8)`（无 RTT 估计时 `rtt_ms = 0` → `lead = 2`；本实现可固定用 `lead = 2` 并保留公式注释/常量），`est_tick = max(est_tick, snap_tick + lead)`。
     - `RaceEvents` 新增 `bool room_ready = false;` 与 `bool has_race_start = false;`（或 `race_start_body` 保存/解析 `slot/spectator/timeout_s`）；`tcp_poll` 新增处理：
       - `room_state`：若 body 含 `"state":"Ready"`（`json_str(body, "state") == "Ready"`）→ `ev.room_ready = true`；
       - `race_start`：解析 `slot`（`json_int`）、`spectator`（布尔）、`timeout_s`，保存供多局重开使用（不覆盖原有首局启动流程；首局仍可用 `tcp_wait_type("race_start")` 或统一走 `tcp_poll` 捕获，实现保持行为一致）。
@@ -364,7 +364,7 @@ docs/
   - `double sample = localNow - 0.5 * rttSec - tick * TickDt;`（`tick * TickDt` 用 double 计算）。
   - 若 `!_hasOffset`：`_serverOffset = sample; _hasOffset = true;`（首样本直接吸收，不走 EMA/±1 s 限制）；否则若 `Math.Abs(sample - _serverOffset) <= OffsetMaxJumpSec (1.0)`：`_serverOffset += OffsetEmaAlpha * (sample - _serverOffset)`；否则本帧不吸收（offset 不变）。
   - 无论是否吸收偏移：`_rttSec = Math.Max(0f, rttSec);` 并按新 RTT 更新 lead 目标。
-  - lead 目标：`int target = (int)Math.Ceiling(0.5 * _rttSec / TickDt) + 2;` 再 `clamp(target, LeadMin=2, LeadMax=8)`（即 `clamp(ceil(15 * RTT秒) + 2, 2, 8)`；验证点：RTT 0→2、50ms→3、100ms→4、200ms→5、400ms→8、1s→8）。
+  - lead 目标：`int target = (int)Math.Floor(0.5 * _rttSec / TickDt + 1e-6) + 2;` 再 `clamp(target, LeadMin=2, LeadMax=8)`（即 `clamp(floor(15 * RTT秒 + 1e-6) + 2, 2, 8)`，最低 2；验证点：RTT 0→2、22ms→2、43ms→2、66.6ms→2、66.7ms→3、100ms→3、200ms→5、400ms→8、1s→8）。
     - `target > _leadTicks`：立即 `_leadTicks = target`，清除降 lead pending。
     - `target < _leadTicks`：升/降防抖——若之前未处于 pending（当前 target 连续低于 lead 的起点），记 `_pendingLower = true; _pendingSince = localNow;`；若已在 pending：当 `localNow - _pendingSince >= LeadDropHoldSec (1.0)` 时 `_leadTicks = target; _pendingLower = false;`（若期间 target 又变回 `>= _leadTicks` 或又升高，则清 pending/按上升立即处理；连续低于期间 target 变化时仍以当前 target 在满 1.0 s 时生效）。防抖计时完全基于 `localNow`（不依赖 Unity Time，便于测试）。
   - 采样环（漂移用）：当本次 `_serverOffset` 被更新（首次或吸收 EMA）后，若 `!_hasSample` 或 `localNow - newest.time >= 1.0`：追加样本 `{ time = localNow, offset = _serverOffset }`（容量最多 61，满则丢最旧或按窗口裁剪）；裁剪所有 `time < newest.time - DriftWindowSec (60)` 的样本（保留约 60 s 窗口：初始 + 60 个 1 s 间隔样本可凑满 `dt = 60`）。
@@ -381,7 +381,7 @@ docs/
 - EMA 收敛：首次 sample 偏移 `x0`（如 `OnSnapshot(100, 10.0, 0)`），之后连续输入恒定偏移差 `+0.2 s` 的样本（同一 offset 目标：`localNow` 加 0.2 但 tick 不变或按真实构造）多次调用，断言 `OffsetSec` 每次按 `0.1 × (sample - offset)` 逼近（第 n 次偏差 = `0.8 × 0.9^(n-1)` 量级），最终收敛；构造 `|sample - offset| <= 1.0` 全程。
 - >1 s 不吸收：在上例基础上输入一个 `|sample - offset| = 1.5 > 1.0` 的样本 → `OffsetSec` 不变；同时 `RttSec` 仍更新为新值、lead 可按新 RTT 更新。
 - 线性推进/漂移：合成 30 Hz 快照序列持续 60 s（每步 `localNow` 增加 `1/30`，`tick` 增加 1；初始 `OnSnapshot` 后每步调 `OnSnapshot`），① 零漂移：60 s 后 `EstimatedServerTick(now)` 误差 <1 tick、`|DriftTicksPerMin| < 1`；② 人为线性漂移：令 `localNow = t0 + k*(1/30) + D * (k/1800)`（60 s 内 offset 线性变化 `D` 秒），满窗后 `DriftTicksPerMin ≈ D / TickDt`（如 `D = 0.01 s/min` → `≈ 0.3 ticks/min`，容差 0.05）；③ 不足 60 s 折算：只喂 30 s 跨度、offset 变化 `0.005 s` → `DriftTicksPerMin ≈ 0.005 / (1/30) * 60 / 30 = 0.3`；仅 1 个样本 → 0。
-- lead 边界与防抖：分别以 `rttSec` = `0f`、`0.05f`、`0.1f`、`0.2f`、`0.4f`、`1.0f` 调 `OnSnapshot`，断言 `LeadTicks` 依次为 `2, 3, 4, 5, 8, 8`（每次用新 `NetClock` 或 `Reset` 避免防抖干扰）；上升立即：RTT 从 0 → 100ms 后同一次调用 `LeadTicks == 4`；下降防抖：先 `rtt=100ms`（lead=4），随后在 `localNow` 推进 0.5 s 时喂 `rtt=0`（target=2）→ `LeadTicks` 仍 4；推进到 1.0 s 内再喂一次 `rtt=0` → 0.9 s 时仍 4，满 1.0 s（如 `localNow + 1.0`）后 `LeadTicks == 2`；期间若 target 回到 `>= 当前 lead` 则重新计时（如 0.5 s 时喂 `rtt=100ms` 清 pending，再 0.6 s 喂 `rtt=0`，满 1.0 s 后才降）。
+- lead 边界与防抖：分别以 `rttSec` = `0f`、`0.05f`、`0.1f`、`0.2f`、`0.4f`、`1.0f` 调 `OnSnapshot`，断言 `LeadTicks` 依次为 `2, 2, 3, 5, 8, 8`（floor 公式，RTT<66.7ms 为最低 2；每次用新 `NetClock` 或 `Reset` 避免防抖干扰）；上升立即：RTT 从 0 → 100ms 后同一次调用 `LeadTicks == 3`；下降防抖：先 `rtt=100ms`（lead=3），随后在 `localNow` 推进 0.5 s 时喂 `rtt=0`（target=2）→ `LeadTicks` 仍 3；推进到 1.0 s 内再喂一次 `rtt=0` → 0.9 s 时仍 3，满 1.0 s（如 `localNow + 1.0`）后 `LeadTicks == 2`；期间若 target 回到 `>= 当前 lead` 则重新计时（如 0.5 s 时喂 `rtt=100ms` 清 pending，再 0.6 s 喂 `rtt=0`，满 1.0 s 后才降）。
 - `Reset`：`Synced == false`、`OffsetSec == 0`、`RttSec == 0`、`EstimatedServerTime(now)` 等于 `now`（offset 0）、`DriftTicksPerMin == 0`、`LeadTicks == LeadMin`。
 
 **Steps:**

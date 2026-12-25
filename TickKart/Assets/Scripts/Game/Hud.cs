@@ -9,13 +9,13 @@ namespace TickKart.Game
     /// 右下 200×200 圆形速度表（0..150 km/h，270° 扫角，倒车指 0 并显示 R，覆盖 Boost 140.4 km/h）；
     /// 速度表上方蓄力条：常驻显示集气槽总进度（平时也可见，集气 xx%），漂移蓄力中绿→黄→红渐增、「满蓄！松手喷射」闪烁，Boost 满条金色「BOOST!」；
     /// 观战中顶部提示「观战中：目标名（左键上一人/右键下一人）」，速度表显示观战目标速度；
-    /// 本机跑完 2 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一按钮：还有未完赛者时「观战」，最后完赛者时「继续」立即看战绩，倒计时到自动看战绩）；
+    /// 本机跑完 2 圈后中央弹窗「完赛！」（第 N 名/用时 + 唯一按钮：还有未完赛者时「观战」，最后完赛者时「继续」立即看战绩，倒计时到自动看战绩；全员完赛后提前完赛者提示「比赛结束，等待结算…」无按钮；观战中（点击观战/赛中观战）弹窗提示「等待结算中…」无按钮；等 results_show 全员同时出战绩面板）；
     /// race_end 后中央结算面板（名次/玩家/圈数/用时或 DNF，本机行高亮，持续到 Model.RaceEnd 清空）；
     /// 无快照/网络告警显示「等待数据...」。
     /// 底部中央 96×96 道具槽（空槽暗框；持有高亮边框 + 框内旋转 3D 模型预览 + 框下方中文名 + [Z] 角标，观战不显 [Z]）；
     /// Spinning/Slowed/Stunned 在槽上方提示「失控！」「减速中」「眩晕！」；ItemToast 在槽上方约 2 s 淡出；
-    /// 全屏受击/预警边缘遮罩（最底层，仅本机非观战）：HitFlash 半透明黑色径向暗角（黑边），
-    /// IncomingMissile 且未命中时红色边缘闪烁（命中切黑边，导弹消失清除）。
+    /// 全屏受击/预警边缘遮罩（最底层，仅本机未观战且未完赛）：HitFlash 半透明黑色径向暗角（黑边），
+    /// IncomingMissile 且未命中时红色边缘闪烁（命中切黑边，导弹消失/冲线完赛清除）。
     /// </summary>
     public sealed class Hud : MonoBehaviour
     {
@@ -111,8 +111,13 @@ namespace TickKart.Game
                 GUI.Label(new Rect(0f, 18f, Screen.width, 34f), st, _spectateStyle);
             }
 
+            // 观战等待结算弹窗（全员完赛滑行展示期，观战中）：纯提示无按钮，替代完赛/观战弹窗
+            if (Model.SpectateWaitResults && Model.RaceEnd == null)
+            {
+                DrawSpectateWaitPopup();
+            }
             // 完赛弹窗（本机跑完 2 圈等待选择，结算面板出现后关闭）
-            if (Model.FinishPopupVisible && Model.RaceEnd == null)
+            else if (Model.FinishPopupVisible && Model.RaceEnd == null)
             {
                 DrawFinishPopup();
             }
@@ -153,6 +158,18 @@ namespace TickKart.Game
             GUI.color = old;
         }
 
+        /// <summary>观战等待结算弹窗：最后一人冲线进入滑行展示期后显示「等待结算中…」，无按钮，results_show 出战绩面板即关闭。</summary>
+        private void DrawSpectateWaitPopup()
+        {
+            float w = Mathf.Min(420f, Screen.width - 80f);
+            const float h = 120f;
+            float x = (Screen.width - w) * 0.5f;
+            float y = Mathf.Max(60f, (Screen.height - 240f) * 0.36f);
+            DrawPanel(new Rect(x, y, w, h), new Color(0.04f, 0.05f, 0.08f, 0.92f));
+            _midText.normal.textColor = Color.white;
+            GUI.Label(new Rect(x + 10f, y + 40f, w - 20f, 40f), "等待结算中…", _midText);
+        }
+
         private void DrawFinishPopup()
         {
             float w = Mathf.Min(420f, Screen.width - 80f);
@@ -169,11 +186,27 @@ namespace TickKart.Game
             GUI.Label(new Rect(x, y + 92f, w, 28f), "用时 " + HudMath.FormatRaceTime(Model.FinishTimeMs), _midText);
             _finishHint.normal.textColor = new Color(0.70f, 0.76f, 0.86f);
             bool cont = Model.FinishPopupContinue;
-            string hint = cont
-                ? "点击继续立即查看战绩" + (Model.FinishCountdownSeconds > 0 ? "（" + Model.FinishCountdownSeconds + " 秒后自动显示）" : "")
-                : "点击观战查看尚未完赛的玩家";
+            bool waitResults = !cont && Model.FinishWaitResults;
+            string hint;
+            if (cont)
+            {
+                hint = "点击继续立即查看战绩" + (Model.FinishCountdownSeconds > 0 ? "（" + Model.FinishCountdownSeconds + " 秒后自动显示）" : "");
+            }
+            else if (waitResults)
+            {
+                hint = "比赛结束，等待结算…";
+            }
+            else
+            {
+                hint = "点击观战查看尚未完赛的玩家";
+            }
             GUI.Label(new Rect(x + 10f, y + 126f, w - 20f, 22f), hint, _finishHint);
 
+            if (waitResults)
+            {
+                // 全员已完赛、等待服务端 results_show 同时出成绩面板：无观战按钮
+                return;
+            }
             const float bw = 190f;
             if (GUI.Button(new Rect(x + (w - bw) * 0.5f, y + 164f, bw, 48f), cont ? "继续" : "观战", _finishBtn))
             {

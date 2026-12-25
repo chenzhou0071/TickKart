@@ -45,7 +45,7 @@ namespace TickKart.Dev
     }
 
     /// <summary>
-    /// S4 网络调试面板（IMGUI，仿 Minimap/Hud 风格）：左上角半透明底框 + 三行文本；
+    /// S4 网络调试面板（IMGUI，仿 Minimap/Hud 风格）：左上（圈数/名次 HUD 正下方）半透明底框 + 三行文本；
     /// 仅当 Model.Visible 时绘制（F1 开关由 NetworkRunner 控制 Model.Visible）；
     /// 只读 Model，不参与玩法，无 Editor-only 依赖。
     /// </summary>
@@ -53,8 +53,9 @@ namespace TickKart.Dev
     {
         public NetStatsModel Model;
 
-        private const float PosX = 10f;
-        private const float PosY = 10f;
+        // 与 Hud 左缘对齐，位于左上「圈数/名次」HUD（16..104）与居中告警行（112..146）之下，避免互相遮挡
+        private const float PosX = 16f;
+        private const float PosY = 152f;
         private const float PanelWidth = 760f;
         private const float RowHeight = 22f;
         private const float PaddingX = 10f;
