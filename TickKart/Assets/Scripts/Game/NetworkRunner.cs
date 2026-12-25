@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using TickKart.Interp;
 using TickKart.Net;
+using TickKart.Sim;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
@@ -167,6 +168,19 @@ namespace TickKart.Game
         private readonly byte[] _kaThr = new byte[1];
         private readonly byte[] _kaBrk = new byte[1];
         private readonly byte[] _kaBtn = new byte[1];
+
+        // S4 预测（NetClock + Predictor）：开赛初始化、每帧推进、快照对账
+        private readonly NetClock _netClock = new NetClock();
+        private readonly Predictor _predictor = new Predictor();
+        private bool _predictorEnabled;
+        private bool _predAbandoned;
+        private byte[] _tuningBlob;
+        private byte[] _trackBlob;
+        private TrackData _trackBlobFor;
+        private readonly SnapshotBuffer.SampledKart[] _followSample = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
+        private float _lastSelfDisplayX;
+        private float _lastSelfDisplayZ;
+        private readonly List<double> _hardCorrTimes = new List<double>(8);
 
         // 采样/渲染/平滑度统计
         private readonly SnapshotBuffer.SampledKart[] _sampled = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
@@ -530,6 +544,7 @@ namespace TickKart.Game
                     Log($"[TK] countdown seconds={_countdownSeconds}");
                     break;
                 case "race_start": OnRaceStartMsg(msg, now); break;
+                case "tuning_update": OnTuningUpdate(msg); break;
                 case "lap":
                     Log($"[TK] lap id={MiniJson.Long(msg, "id")} laps_done={MiniJson.Long(msg, "laps_done")} lap_ms={MiniJson.Long(msg, "lap_ms")}");
                     break;
@@ -961,6 +976,9 @@ namespace TickKart.Game
             string track = MiniJson.Str(msg, "track", "?");
             int timeoutS = (int)MiniJson.Long(msg, "timeout_s", 240);
             bool spectator = MiniJson.Bool(msg, "spectator", false);
+            object rawTuning;
+            msg.TryGetValue("tuning", out rawTuning);
+            Dictionary<string, object> tuningJson = MiniJson.AsObject(rawTuning);
             if (_raceActive && !_raceOver)
             {
                 // 比赛进行中收到 race_start（完赛选观战 / 重连观战）：只切换观战状态，不重建 racers 与快照缓冲
@@ -971,6 +989,10 @@ namespace TickKart.Game
                         _spectating = true;
                         _spectateSlot = -1;
                     }
+                    // 切入观战：停用预测器与时钟，改走 keepalive 零输入 + 原 100ms 渲染路径
+                    _predictor.MarkOff();
+                    _predictorEnabled = false;
+                    _netClock.Reset();
                 }
                 else
                 {
@@ -981,12 +1003,12 @@ namespace TickKart.Game
                 return;
             }
             if (spectator) Log("[TK] race_start spectator=true (reconnected mid-race)");
-            OnRaceStart(slot, track, timeoutS, spectator, now);
+            OnRaceStart(tuningJson, slot, track, timeoutS, spectator, now);
         }
 
         // ---------------- UDP 实时面 ----------------
 
-        private void OnRaceStart(int slot, string track, int timeoutS, bool spectator, double now)
+        private void OnRaceStart(Dictionary<string, object> tuningJson, int slot, string track, int timeoutS, bool spectator, double now)
         {
             // 每局重建 racer：确保槽位配色/观战目标正确
             for (int i = 0; i < _racers.Length; i++)
@@ -1041,6 +1063,45 @@ namespace TickKart.Game
             _finishFinalWait = false;
             _finishPendingView = null;
             _finishFinalDeadline = 0;
+            _lastSelfDisplayX = 0f;
+            _lastSelfDisplayZ = 0f;
+            if (spectator || slot < 0 || _track == null || slot >= _track.Spawns.Count)
+            {
+                // 观战 / 无赛道 / 无有效槽位：不启用预测器
+                _predictorEnabled = false;
+                _predictor.MarkOff();
+                _netClock.Reset();
+                _predAbandoned = false;
+                _hardCorrTimes.Clear();
+            }
+            else
+            {
+                // S4：解析 tuning（失败回退默认并打日志）→ 缓存赛道 blob → 初始化预测器与时钟
+                byte[] blob;
+                string err;
+                if (tuningJson != null && TuningConfig.TryBuildBlob(tuningJson, out blob, out err))
+                {
+                    _tuningBlob = blob;
+                }
+                else
+                {
+                    _tuningBlob = TuningConfig.DefaultBlob();
+                    Log("[TK] tuning invalid fallback");
+                }
+                if (_trackBlob == null || !ReferenceEquals(_trackBlobFor, _track))
+                {
+                    _trackBlob = _track.BuildBlob();
+                    _trackBlobFor = _track;
+                }
+                _netClock.Reset();
+                _predictorEnabled = true;
+                _predAbandoned = false;
+                _histCount = 0;
+                _inputTick = 0;
+                _nextInputAt = 0;
+                _predictor.Init(_trackBlob, _tuningBlob, _track.Spawns[slot], _track.Length, slot);
+                _hardCorrTimes.Clear();
+            }
             Log($"[TK] race_start slot={slot} track={track} timeout_s={_timeoutSeconds} spectator={spectator} pid={_playerId} delay={simDelayMs} loss={simLossPct}%");
             if (!_udp.IsOpen)
             {
@@ -1060,6 +1121,27 @@ namespace TickKart.Game
         {
             _udp.SendHello();
             _helloSendAt = now;
+        }
+
+        /// <summary>tuning_update：热更新 27 字段 tuning（仅预测启用且非观战时生效；下次本机快照 Resync）。</summary>
+        private void OnTuningUpdate(Dictionary<string, object> msg)
+        {
+            object raw;
+            msg.TryGetValue("tuning", out raw);
+            Dictionary<string, object> tuningJson = MiniJson.AsObject(raw);
+            byte[] blob;
+            string err;
+            if (!TuningConfig.TryBuildBlob(tuningJson, out blob, out err))
+            {
+                Log("[TK] tuning_update invalid ignored");
+                return;
+            }
+            if (_predictorEnabled && !_spectating)
+            {
+                _tuningBlob = blob;
+                _predictor.SetTuning(blob);
+                Log("[TK] tuning_update applied fields=27");
+            }
         }
 
         /// <summary>
@@ -1091,65 +1173,123 @@ namespace TickKart.Game
             {
                 SendHello(now);
             }
-
-            if (now < _nextInputAt) return;
-            int steps = 0;
-            while (now >= _nextInputAt && steps < 2)
+            // S4 五步路由：keepalive（未启用/观战/完赛/预测停用/时钟未同步）→ 放弃追赶 →
+            // 预测推进（每帧最多 4 步，每步采样输入、写 5 帧发送环、发包、推进 Predictor）
+            if (!_predictorEnabled || _spectating || _raceOver || _selfFinished || _predictor.Mode == PredictorMode.Off)
             {
-                // 观战/已完赛（Results 5s 内）仍按 30Hz 发包：服务端忽略观战输入；
-                // 已完赛保持零输入维持 UDP 活跃，避免 udp_away(5s) 误判离线。
-                // 完赛自然滑行后不可再操控（弹窗仅提供观战）。
-                if (_spectating || _raceOver || _selfFinished)
+                SendKeepaliveInput(now);
+                return;
+            }
+            if (!_netClock.Synced)
+            {
+                SendKeepaliveInput(now);
+                return;
+            }
+            if (_predAbandoned)
+            {
+                _predictor.TickVisualOffset(Time.deltaTime);
+                return;
+            }
+
+            uint target = _netClock.TargetPredTick(now);
+            long lag = (long)target - (long)_predictor.CurTick;
+            if (lag > 16)
+            {
+                _predAbandoned = true;
+                _predictor.TickVisualOffset(Time.deltaTime);
+                return;
+            }
+
+            int steps = 0;
+            while (lag > 0 && steps < 4 && _predictor.Mode != PredictorMode.Off)
+            {
+                SampleDriveInput();
+                var q = new Predictor.PackedInput
                 {
-                    _input.Reset();
+                    Steer = _input.Steer,
+                    Throttle = _input.Throttle,
+                    Brake = _input.Brake,
+                    Buttons = _input.Buttons,
+                };
+                // 预测帧号写入 5 帧发送环（_histHead 指向最新；SendRedundantInput 按旧→新读出）
+                uint t = _predictor.CurTick + 1;
+                _histHead = (_histHead + 1) % HistLen;
+                _histTick[_histHead] = t;
+                _histSteer[_histHead] = q.Steer;
+                _histThrottle[_histHead] = q.Throttle;
+                _histBrake[_histHead] = q.Brake;
+                _histButtons[_histHead] = q.Buttons;
+                if (_histCount < HistLen) _histCount++;
+
+                if (_predictor.Mode == PredictorMode.Predict)
+                {
+                    if (!_predictor.Advance(q)) break;
                 }
-                else if (autopilot && _track != null && _pilot != null)
+                else
                 {
-                    Protocol.KartState own;
-                    if (_slot >= 0 && TryGetLatestKart((byte)_slot, out own))
+                    _predictor.AdvanceIdle(q);
+                }
+                SendRedundantInput(now);
+                steps++;
+                lag = (long)target - (long)_predictor.CurTick;
+            }
+            _predictor.TickVisualOffset(Time.deltaTime);
+        }
+
+        /// <summary>keepalive/等待首帧快照/观战/完赛：按原 30Hz 定时器发零输入维持 UDP 活跃（不写 Predictor）。</summary>
+        private void SendKeepaliveInput(double now)
+        {
+            if (now < _nextInputAt) return;
+            _input.Reset();
+            _inputTick++;
+            _histHead = (_histHead + 1) % HistLen;
+            _histTick[_histHead] = _inputTick;
+            _histSteer[_histHead] = _input.Steer;
+            _histThrottle[_histHead] = _input.Throttle;
+            _histBrake[_histHead] = _input.Brake;
+            _histButtons[_histHead] = _input.Buttons;
+            if (_histCount < HistLen) _histCount++;
+            SendRedundantInput(now);
+            _nextInputAt = now + InputPeriod;
+        }
+
+        /// <summary>采样一次当前操控输入到 _input（本地键盘轮询 / autopilot 控车；道具 gate 按 spec §6.5：失控 0x10 或晕眩 0x40 不可用，减速 0x20 可用）。</summary>
+        private void SampleDriveInput()
+        {
+            if (autopilot && _track != null && _pilot != null)
+            {
+                Protocol.KartState own;
+                if (_slot >= 0 && TryGetLatestKart((byte)_slot, out own))
+                {
+                    float steer, throttle, brake;
+                    _pilot.ControlForSlot(_track, _slot, own.X, own.Z, own.Yaw, out steer, out throttle, out brake);
+                    // 自动驾驶用道具：持有时累计约 0.5s（15 tick）发一帧 Z 脉冲，下一帧恢复 0 形成按下边沿
+                    byte buttons = 0;
+                    if (own.Item != 0 && (own.Flags & 0x50) == 0)
                     {
-                        float steer, throttle, brake;
-                        _pilot.ControlForSlot(_track, _slot, own.X, own.Z, own.Yaw, out steer, out throttle, out brake);
-                        // 自动驾驶用道具：持有时累计约 0.5s（15 tick）发一帧 Z 脉冲，下一帧恢复 0 形成按下边沿
-                        byte buttons = 0;
-                        if (own.Item != 0 && (own.Flags & 0x10) == 0)
+                        _autoItemTicks++;
+                        if (_autoItemTicks >= 15)
                         {
-                            _autoItemTicks++;
-                            if (_autoItemTicks >= 15)
-                            {
-                                buttons = 2;
-                                _autoItemTicks = 0;
-                            }
-                        }
-                        else
-                        {
+                            buttons = 2;
                             _autoItemTicks = 0;
                         }
-                        _input.SetDrive(steer, throttle, brake, buttons);
                     }
                     else
                     {
                         _autoItemTicks = 0;
-                        _input.Reset();
                     }
+                    _input.SetDrive(steer, throttle, brake, buttons);
                 }
                 else
                 {
-                    _input.Poll();
+                    _autoItemTicks = 0;
+                    _input.Reset();
                 }
-                _inputTick++;
-                _histHead = (_histHead + 1) % HistLen;
-                _histTick[_histHead] = _inputTick;
-                _histSteer[_histHead] = _input.Steer;
-                _histThrottle[_histHead] = _input.Throttle;
-                _histBrake[_histHead] = _input.Brake;
-                _histButtons[_histHead] = _input.Buttons;
-                if (_histCount < HistLen) _histCount++;
-                SendRedundantInput(now);
-                _nextInputAt += InputPeriod;
-                steps++;
             }
-            if (now - _nextInputAt > 0.1) _nextInputAt = now + InputPeriod; // 严重落后重新对齐 30Hz
+            else
+            {
+                _input.Poll();
+            }
         }
 
         private bool TryGetLatestKart(byte id, out Protocol.KartState kart)
@@ -1196,6 +1336,81 @@ namespace TickKart.Game
             if (!_raceActive) return;
             if (_buf.Push(tick, karts, localNow, _udp.RttSec))
             {
+                // S4：时钟同步 + 本机快照对账（sample 已包含本帧快照）
+                if (_predictorEnabled && !_spectating)
+                {
+                    _netClock.OnSnapshot(tick, localNow, _udp.RttSec);
+                    Protocol.KartState self = default;
+                    bool haveSelf = false;
+                    if (_slot >= 0 && karts != null)
+                    {
+                        for (int i = 0; i < karts.Length; i++)
+                        {
+                            if (karts[i].Id == (byte)_slot)
+                            {
+                                self = karts[i];
+                                haveSelf = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (haveSelf)
+                    {
+                        if (!_predictor.Synced || _predAbandoned)
+                        {
+                            _predictor.Resync(self, tick);
+                            _predAbandoned = false;
+                            Log("[TK] PRED_INIT tick=" + tick);
+                        }
+                        else
+                        {
+                            Predictor.SnapshotResult res = _predictor.OnSnapshotSelf(self, tick);
+                            switch (res)
+                            {
+                                case Predictor.SnapshotResult.HardCorrection:
+                                    _hardCorrTimes.Add(localNow);
+                                    Log(string.Format(CultureInfo.InvariantCulture,
+                                        "[TK] PRED_HARD tick={0} corr={1:F3}m replay={2}",
+                                        tick, _predictor.LastCorrectionMeters, _predictor.LastReplayFrames));
+                                    break;
+                                case Predictor.SnapshotResult.Resync:
+                                    Log($"[TK] PRED_RESYNC tick={tick}");
+                                    break;
+                                case Predictor.SnapshotResult.EnterFollow:
+                                {
+                                    float newX = _lastSelfDisplayX;
+                                    float newZ = _lastSelfDisplayZ;
+                                    int fn = _buf.SampleServerTime(_netClock.EstimatedServerTime(localNow), _followSample);
+                                    for (int i = 0; i < fn && i < _followSample.Length; i++)
+                                    {
+                                        if (_followSample[i].Id == (byte)_slot)
+                                        {
+                                            newX = _followSample[i].X;
+                                            newZ = _followSample[i].Z;
+                                            break;
+                                        }
+                                    }
+                                    _predictor.OnEnterFollowHandoff(_lastSelfDisplayX, _lastSelfDisplayZ, newX, newZ);
+                                    Log($"[TK] PRED_FOLLOW enter=1 tick={tick}");
+                                    break;
+                                }
+                                case Predictor.SnapshotResult.ExitFollow:
+                                    _predictor.OnExitFollowHandoff(_lastSelfDisplayX, _lastSelfDisplayZ);
+                                    Log($"[TK] PRED_FOLLOW exit=1 tick={tick}");
+                                    break;
+                                case Predictor.SnapshotResult.Finished:
+                                    Log($"[TK] PRED_FINISH tick={tick}");
+                                    break;
+                                case Predictor.SnapshotResult.SmallCorrection:
+                                case Predictor.SnapshotResult.None:
+                                case Predictor.SnapshotResult.Ignored:
+                                default:
+                                    // SmallCorrection 只计数不逐条打日志；None / Ignored 无动作
+                                    break;
+                            }
+                        }
+                    }
+                }
                 _sawSnapshot = true;
                 _latestTick = tick;
                 _latestKarts = karts;
@@ -1412,6 +1627,16 @@ namespace TickKart.Game
             return Array.IndexOf(LobbyModel.AnimalChoices, animal) >= 0 ? animal : DefaultAnimal;
         }
 
+        /// <summary>清预测器/时钟状态（ClearRaceState、CloseAll 调用）。</summary>
+        private void ResetPredictionState()
+        {
+            _netClock.Reset();
+            _predictor.MarkOff();
+            _predictorEnabled = false;
+            _predAbandoned = false;
+            _histCount = 0;
+        }
+
         private void ClearRaceState()
         {
             bool wasActive = _raceActive;
@@ -1443,6 +1668,8 @@ namespace TickKart.Game
             _buf?.Clear();
             _input?.Reset();
             _pilot?.Reset();
+            ResetPredictionState();
+            _hardCorrTimes.Clear();
             if (_racers != null)
             {
                 for (int i = 0; i < _racers.Length; i++)
@@ -1911,6 +2138,7 @@ namespace TickKart.Game
 
         private void CloseAll()
         {
+            ResetPredictionState();
             try { _kcp?.Close(); } catch { }
             try { _udp?.Dispose(); } catch { }
             try { _tcp?.Dispose(); } catch { }
