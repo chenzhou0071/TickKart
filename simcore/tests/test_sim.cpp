@@ -388,6 +388,81 @@ TEST(Vehicle, DriftSlipBuildsLockedDirectionCounterSteerAndRecovery) {
     EXPECT_LT(slow.k.slip, l.k.slip * -1.f + 0.01f);
 }
 
+TEST(Vehicle, DriftCounterSteerHoldFlipsDirectionKeepingCharge) {
+    auto track = MakeSquareTrack(500.f);
+    const float dt = 1.f / 30.f;
+    // 右漂中持续反打 4 tick（约 0.1s）：前 3 tick 按 DRIFT_COUNTER_GAIN 收弧（方向不变），
+    // 第 4 tick 甩尾方向自动翻转为左，蓄力进度 drift_t 全程保留不重置。
+    Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+    s.in.throttle = 1.f;
+    s.in.steer = 1.f;
+    s.in.buttons = 1;
+    s.Step(10);  // 进入 + 9 tick 蓄力
+    EXPECT_EQ((int)s.k.drift_state, 1);
+    EXPECT_EQ((int)s.k.drift_dir, 1);
+    EXPECT_GT(s.k.slip, 0.3f);
+    float t0 = s.k.drift_t;
+    EXPECT_NEAR(t0, 9.f * dt, 1e-4f);
+    s.in.steer = -1.f;
+    float yawPrev = s.k.yaw;
+    for (int i = 1; i <= 3; ++i) {
+        s.Step();
+        EXPECT_EQ((int)s.k.drift_dir, 1 + i);  // +2/+3/+4：反打计时中，甩尾方向仍为右
+        EXPECT_GT(s.k.yaw, yawPrev);           // 收弧但仍朝原方向转
+        yawPrev = s.k.yaw;
+        EXPECT_NEAR(s.k.drift_t, t0 + i * dt, 1e-4f);  // 蓄力继续累计
+    }
+    s.Step();  // 第 4 个连续反打 tick：翻转
+    EXPECT_EQ((int)s.k.drift_dir, -1);
+    EXPECT_LT(s.k.yaw, yawPrev - 0.05f);  // 转向立即反向
+    EXPECT_NEAR(s.k.drift_t, t0 + 4.f * dt, 1e-4f);
+    float yawFlip = s.k.yaw;
+    s.Step(15);  // 保持反打：左漂稳定，侧滑角由正渐变到负
+    EXPECT_EQ((int)s.k.drift_dir, -1);
+    EXPECT_LT(s.k.slip, -0.2f);
+    EXPECT_LT(s.k.yaw, yawFlip - 0.9f);
+    // 新方向上的短反打计满 2 tick 后松开方向键：计时清零回到 -1（未翻转）
+    s.in.steer = 1.f;
+    s.Step(2);
+    EXPECT_EQ((int)s.k.drift_dir, -3);
+    s.in.steer = 0.f;
+    s.Step();
+    EXPECT_EQ((int)s.k.drift_dir, -1);
+    // 松开空格：累计 31 tick（9 + 4 + 15 + 2 + 1）未满 1.2s，进度折算存入集气槽并回 Normal
+    s.in.buttons = 0;
+    s.Step();
+    EXPECT_EQ((int)s.k.drift_state, 0);
+    EXPECT_EQ((int)s.k.drift_dir, 0);
+    EXPECT_FLOAT_EQ(s.k.boost_t, 0.f);
+    EXPECT_NEAR((float)s.k.drift_charge / 65535.f, (31.f * dt) / 1.2f, 5e-4f);
+    // 对称：左漂持续反打 4 tick 翻转为右漂
+    Sim1 l(track, MakeKart(0.f, 0.f, 0.f, 30.f));
+    l.in.throttle = 1.f;
+    l.in.steer = -1.f;
+    l.in.buttons = 1;
+    l.Step(10);
+    EXPECT_EQ((int)l.k.drift_dir, -1);
+    EXPECT_LT(l.k.slip, -0.3f);
+    float tL = l.k.drift_t;
+    l.in.steer = 1.f;
+    yawPrev = l.k.yaw;
+    for (int i = 1; i <= 3; ++i) {
+        l.Step();
+        EXPECT_EQ((int)l.k.drift_dir, -(1 + i));  // -2/-3/-4
+        EXPECT_LT(l.k.yaw, yawPrev);
+        yawPrev = l.k.yaw;
+    }
+    l.Step();
+    EXPECT_EQ((int)l.k.drift_dir, 1);
+    EXPECT_GT(l.k.yaw, yawPrev + 0.05f);
+    EXPECT_NEAR(l.k.drift_t, tL + 4.f * dt, 1e-4f);
+    float yawFlipL = l.k.yaw;
+    l.Step(10);
+    EXPECT_EQ((int)l.k.drift_dir, 1);
+    EXPECT_GT(l.k.slip, 0.2f);
+    EXPECT_GT(l.k.yaw, yawFlipL + 0.6f);
+}
+
 TEST(Vehicle, DriftReleaseNotChargedNoBoost) {
     auto track = MakeSquareTrack(500.f);
     Sim1 s(track, MakeKart(0.f, 0.f, 0.f, 30.f));

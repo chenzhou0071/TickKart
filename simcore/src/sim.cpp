@@ -18,6 +18,7 @@ constexpr uint8_t FLAG_SPIN = 0x10u; // bit4：香蕉失控中（spin_t > 0）
 constexpr uint8_t FLAG_SLOW = 0x20u; // bit5：减速中（slow_t > 0）
 constexpr uint8_t FLAG_STUN = 0x40u; // bit6：导弹晕眩中（spin_t < 0）
 constexpr int MAX_SWEEP_KARTS = 16;  // 扫掠检测需保存每车 tick 起点；超出则退化为静态判定
+constexpr int DRIFT_COUNTER_FLIP_TICKS = 4;  // 漂移中反打连续保持 4 tick（30Hz 约 0.1s）自动翻转甩尾方向
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -107,6 +108,22 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
             }
             k.drift_dir = 0;
         } else {
+            // 连续摆尾：drift_dir 符号=当前甩尾方向，绝对值=1+连续反打 tick 数（1=未反打，2..4=计时中）。
+            // 反打方向持续 DRIFT_COUNTER_FLIP_TICKS tick 自动翻转甩尾方向，drift_t 蓄力进度保留；
+            // 反打中断（松开或回同向）则计时清零。
+            const int dir = k.drift_dir > 0 ? 1 : -1;
+            const int mag = k.drift_dir > 0 ? (int)k.drift_dir : -(int)k.drift_dir;
+            const int hold = mag > 1 ? mag - 1 : 0;
+            const bool counter = steer * (float)dir < 0.f && std::fabs(steer) >= t.DRIFT_MIN_STEER;
+            if (counter) {
+                if (hold + 1 >= DRIFT_COUNTER_FLIP_TICKS) {
+                    k.drift_dir = (int8_t)(-dir);  // 翻转甩尾方向（计时清零）
+                } else {
+                    k.drift_dir = (int8_t)(dir * (hold + 2));  // 连续反打计数 +1
+                }
+            } else if (mag != 1) {
+                k.drift_dir = (int8_t)dir;  // 反打中断，清零计时
+            }
             float nt = k.drift_t + dt;
             k.drift_t = nt < t.DRIFT_CHARGE_TIME ? nt : t.DRIFT_CHARGE_TIME;
         }
@@ -185,11 +202,13 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     } else if (slowed) {
         yaw_rate = 0.f;          // 减速：左右移动失效，车头朝向不变（忽略 steer/grip）
     } else if (k.drift_state == DRIFT_CHARGING) {
+        // 甩尾方向取 drift_dir 符号（绝对值是反打计时）；反打但尚未翻转时按比例收窄转向倍率拉宽弧线
+        const float dir = k.drift_dir > 0 ? 1.f : -1.f;
         float mod = 1.f;
-        if (steer * (float)k.drift_dir < 0.f) {
+        if (steer * dir < 0.f) {
             mod = 1.f - (1.f - t.DRIFT_COUNTER_GAIN) * std::fabs(steer);
         }
-        yaw_rate = (float)k.drift_dir * t.TURN_RATE * grip * t.DRIFT_TURN_GAIN * mod;
+        yaw_rate = dir * t.TURN_RATE * grip * t.DRIFT_TURN_GAIN * mod;
     } else {
         yaw_rate = steer_eff * t.TURN_RATE * grip;
     }

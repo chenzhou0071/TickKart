@@ -23,7 +23,7 @@ typedef struct {
     uint16_t seg;        /* 投影缓存段索引；0xFFFF=无缓存 */
     uint16_t drift_charge; /* 已存集气槽进度 0..65535（=0..1，不含本次 drift_t；满槽松手自动喷后清 0） */
     float slip;          /* 侧滑角 rad：速度方向 = yaw - slip（漂移时车头指向弯内） */
-    int8_t drift_dir;    /* 漂移锁定方向：-1 左 / +1 右 / 0 未锁定 */
+    int8_t drift_dir;    /* 漂移方向：符号=甩尾方向（-1 左 / +1 右），绝对值 1=未反打，2..4=连续反打计时中；0 未锁定 */
     uint8_t item;        /* 道具槽：0 无 / 1 加速 / 2 追踪导弹 / 3 香蕉（规则层写，sim 只透传） */
     float spin_t;        /* 打转剩余秒；>0 表示打转中 */
     float spin_rate;     /* 打转角速度 rad/s（命中时写入，打转期间恒定） */
