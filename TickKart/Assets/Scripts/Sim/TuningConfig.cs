@@ -33,7 +33,7 @@ namespace TickKart.Sim
         private static readonly float[] DefaultValues =
         {
             30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.3f, 0.4f, 1.2f, 5f, 0.2f,
-            5f, 10f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f,
+            8f, 15f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f,
             (float)(22.0 / 30.0),
             0.7f, 6f, 18f, 0.4f,
         };

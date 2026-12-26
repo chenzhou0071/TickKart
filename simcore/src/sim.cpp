@@ -19,8 +19,23 @@ constexpr uint8_t FLAG_SLOW = 0x20u; // bit5：减速中（slow_t > 0）
 constexpr uint8_t FLAG_STUN = 0x40u; // bit6：导弹晕眩中（spin_t < 0）
 constexpr int MAX_SWEEP_KARTS = 16;  // 扫掠检测需保存每车 tick 起点；超出则退化为静态判定
 constexpr int DRIFT_COUNTER_FLIP_TICKS = 4;  // 漂移中反打连续保持 4 tick（30Hz 约 0.1s）自动翻转甩尾方向
+constexpr float PI_F = 3.14159265358979323846f;
+// 撞墙 A（按角度软贴墙）：法向轻回弹 + 限速平滑对齐墙切线 + 按撞击角缩放掉速/连续擦墙摩擦
+constexpr float WALL_BOUNCE = 0.15f;       // 朝墙法向速度反弹比例（仅少量弹离）
+constexpr float WALL_ALIGN_RATE = 2.0f;    // rad/s 车头向墙切线平滑对齐最大角速度（冷却 0.25s 内最多转约 29°）
+constexpr float WALL_SCRAPE_LOSS = 0.60f;  // 1/s 贴墙接触时按撞击角比例的连续擦墙摩擦
+// 碰车 A（柔和推挤）：损失/回弹按接近速度缩放 + 侧滑偏转限幅
+constexpr float CAR_IMPACT_REF_SPEED = 15.0f;  // m/s 达到满撞击（CAR_LOSS/满回弹）的接近速度
+constexpr float CAR_BOUNCE = 0.20f;            // 满撞击法向恢复系数（低速轻碰趋近 0 不弹开）
+constexpr float CAR_SLIP_DEFLECT_MAX = 0.25f;  // rad 单次车车碰撞侧滑偏转限幅（约 14°）
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+inline float wrap_pi(float a) {
+    while (a > PI_F) a -= 2.f * PI_F;
+    while (a < -PI_F) a += 2.f * PI_F;
+    return a;
+}
 
 bool tuning_valid(const Tuning* t) {
     float f[27];
@@ -247,46 +262,88 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     k.next_cp = st.next_cp;
     k.laps_done = st.laps_done;
 
-    // 边界夹取（撞墙减速，冷却）：瞬移回拉 tick 不做
+    // 撞墙响应（按角度软贴墙）：瞬移回拉 tick 不做。
+    // 越界仅夹回边界，车头不再瞬间对齐、slip 不硬清零；速度分解为切向 vt 与朝内法向 vn，
+    // 切向按撞击角缩放掉速并叠轻微连续擦墙摩擦，朝墙法向按 WALL_BOUNCE 轻弹离墙；
+    // 车头限速平滑转向最近墙切线，撞后冷却窗口内继续收敛（即使轻弹后本 tick 已不越界）。
     if (!st.teleported) {
         tc_projection p = tc_track_project(blob, blob_len, k.x, k.z, st.seg);
-        if (std::fabs(p.lateral) > half_width) {
-            float tx = 0.f, tz = 1.f;
+        const bool outside = std::fabs(p.lateral) > half_width;
+        int wall_side = 0;
+        float tx = 0.f, tz = 1.f;
+        float nvx = 0.f, nvz = 0.f, nv_mag = 0.f;
+        if (outside) {
+            wall_side = p.lateral > 0.f ? 1 : -1;
             tc_track_tangent(blob, blob_len, p.seg, &tx, &tz);
-            float cl = p.lateral > 0.f ? half_width : -half_width;
+            const float cl = wall_side > 0 ? half_width : -half_width;
             k.x = p.cx + tz * cl;
             k.z = p.cz - tx * cl;
 
-            // 沿墙滑动：速度向量投影到墙切线（去掉朝墙法向分量），车头/侧滑对齐滑行方向；
-            // 正撞（切向分量为 0）停车并把车头转向与当前朝向夹角更小的墙切线，避免顶墙后每 tick 位移被抵消卡死。
-            const float vel_yaw = k.yaw - k.slip;
-            const float vx = std::sin(vel_yaw) * k.speed;
-            const float vz = std::cos(vel_yaw) * k.speed;
-            const float vt = vx * tx + vz * tz;
-            if (std::fabs(vt) > 1e-4f) {
-                const float dir = vt > 0.f ? 1.f : -1.f;
-                const float ux = tx * dir;
-                const float uz = tz * dir;
-                k.slip = 0.f;
-                if (k.speed < 0.f) {
-                    // 倒车撞墙：保持倒车符号，车头朝滑行反方向
-                    k.speed = -std::fabs(vt);
-                    k.yaw = std::atan2(-ux, -uz);
-                } else {
-                    k.speed = std::fabs(vt);
-                    k.yaw = std::atan2(ux, uz);
-                }
-            } else {
-                const float fx = std::sin(k.yaw), fz = std::cos(k.yaw);
-                // 垂直正撞时朝向与切线点积为 0（浮点误差可达 ±1e-7）：阈值内优先取赛道前进方向 +T
-                const float sgn = (fx * tx + fz * tz) >= -1e-4f ? 1.f : -1.f;
-                k.speed = 0.f;
-                k.slip = 0.f;
-                k.yaw = std::atan2(sgn * tx, sgn * tz);
-            }
-            if (k.wall_cd <= 0.f) {
-                k.speed *= t.WALL_LOSS;
+            // 朝赛道内侧法线：右墙（lateral>0）为 (-tz,tx)，左墙取反
+            const float nix = -wall_side * tz;
+            const float niz = wall_side * tx;
+            const float vel_yaw0 = k.yaw - k.slip;
+            const float vx = std::sin(vel_yaw0) * k.speed;
+            const float vz = std::cos(vel_yaw0) * k.speed;
+            const float vt0 = vx * tx + vz * tz;
+            const float vn0 = vx * nix + vz * niz;
+            const float vmag = std::sqrt(vx * vx + vz * vz);
+            // 撞击角比例 ang：0=平行擦墙，1=垂直正撞
+            const float ang = (vn0 < 0.f && vmag > 1e-4f) ? clampf(-vn0 / vmag, 0.f, 1.f) : 0.f;
+            float vt = vt0;
+            if (k.wall_cd <= 0.f && ang > 1e-3f) {
+                vt *= 1.f - (1.f - t.WALL_LOSS) * ang;
                 k.wall_cd = t.WALL_COOLDOWN;
+            }
+            vt *= 1.f - WALL_SCRAPE_LOSS * ang * dt;
+            const float vn = vn0 < 0.f ? -WALL_BOUNCE * vn0 : vn0;
+            nvx = tx * vt + nix * vn;
+            nvz = tz * vt + niz * vn;
+            nv_mag = std::sqrt(nvx * nvx + nvz * nvz);
+        } else if (k.wall_cd > 0.f && std::fabs(p.lateral) > 1e-3f) {
+            // 撞墙冷却窗口内继续平滑收敛车头（即使轻弹后本 tick 已不越界）
+            wall_side = p.lateral > 0.f ? 1 : -1;
+            tc_track_tangent(blob, blob_len, p.seg, &tx, &tz);
+        }
+
+        if (wall_side != 0) {
+            // 车头仍指向墙外时，向与当前朝向最近的墙切线限速对齐
+            const float nox = wall_side * tz;   // 朝墙外法线 = -n_in
+            const float noz = -wall_side * tx;
+            const float hx = std::sin(k.yaw), hz = std::cos(k.yaw);
+            float align_step = 0.f;
+            if (hx * nox + hz * noz > 0.f) {
+                // 垂直正撞时朝向与切线点积为 0（浮点误差可达 ±1e-7）：阈值内优先取赛道前进方向 +T
+                const float sgn = (hx * tx + hz * tz) >= -1e-4f ? 1.f : -1.f;
+                const float target = std::atan2(sgn * tx, sgn * tz);
+                const float err = wrap_pi(target - k.yaw);
+                const float max_step = WALL_ALIGN_RATE * dt;
+                align_step = clampf(err, -max_step, max_step);
+                k.yaw += align_step;
+            }
+            if (outside) {
+                if (nv_mag > 1e-4f) {
+                    const float vang = std::atan2(nvx, nvz);
+                    const float nhx = std::sin(k.yaw), nhz = std::cos(k.yaw);
+                    if (nvx * nhx + nvz * nhz >= 0.f) {
+                        // 速度与车头同向：正向速度 + slip 表示相对车头的偏角（允许瞬时较大侧滑，随后自然回正）
+                        k.speed = nv_mag;
+                        k.slip = wrap_pi(k.yaw - vang);
+                    } else {
+                        // 速度与车头反向（如正撞法向回弹）：倒车编码
+                        k.speed = -nv_mag;
+                        k.slip = wrap_pi(k.yaw - vang + PI_F);
+                    }
+                    const float max_fwd = t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR;
+                    if (k.speed > max_fwd) k.speed = max_fwd;
+                    if (k.speed < -t.REVERSE_MAX_SPEED) k.speed = -t.REVERSE_MAX_SPEED;
+                } else {
+                    k.speed = 0.f;
+                    k.slip = 0.f;
+                }
+            } else if (align_step != 0.f) {
+                // 非接触窗口内对齐：同步调整 slip 保持速度方向连续
+                k.slip = wrap_pi(k.slip + align_step);
             }
         }
     }
@@ -307,17 +364,18 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
     }
 }
 
-// 车车碰撞弹开冲量：把二维冲量 dv=(dvx,dvz) 施加到 k，
-// 前向分量改写速度标量，侧向分量转成 slip 偏转（速度方向 = yaw - slip，随后按正常回正衰减）。
+// 车车碰撞推挤/弹开冲量：把二维冲量 dv=(dvx,dvz) 施加到 k，
+// 前向分量改写速度标量，侧向分量转成 slip 偏转（单次限幅 CAR_SLIP_DEFLECT_MAX 平滑过渡，随后按正常回正衰减）。
 void apply_car_impulse(KartState& k, float dvx, float dvz, const Tuning& t) {
     const float vel_yaw = k.yaw - k.slip;
     const float fx = std::sin(vel_yaw), fz = std::cos(vel_yaw);
     k.speed += dvx * fx + dvz * fz;
-    // 速度方向偏转 dtheta = dv_right / speed（倒车带符号仍成立）⇒ Δslip = -dtheta
+    // 速度方向偏转 dtheta = dv_right / speed（倒车带符号仍成立）⇒ Δslip = -dtheta，限幅避免瞬间大滑角
     const float rx = std::cos(vel_yaw), rz = -std::sin(vel_yaw);
     const float dv_right = dvx * rx + dvz * rz;
     if (std::fabs(k.speed) > 1.f) {
-        k.slip = clampf(k.slip - dv_right / k.speed, -t.DRIFT_SLIP_MAX, t.DRIFT_SLIP_MAX);
+        const float ds = clampf(-dv_right / k.speed, -CAR_SLIP_DEFLECT_MAX, CAR_SLIP_DEFLECT_MAX);
+        k.slip = clampf(k.slip + ds, -t.DRIFT_SLIP_MAX, t.DRIFT_SLIP_MAX);
     }
     const float max_fwd = t.MAX_SPEED * t.BOOST_MAX_SPEED_FACTOR;
     if (k.speed > max_fwd) k.speed = max_fwd;
@@ -357,13 +415,12 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
 
     // 5) 车车碰撞：i<j 按槽位升序两两配对，每对一次；
     //    flags bit3（完赛隐藏）的车不参与碰撞，套圈时不会挡住仍在比赛的其他车。
-    //    步末重叠时沿法线等量分离，并按法线接近速度施加回弹冲量：前/后撞改速度标量（后车被弹慢、前车被顶快、
-    //    对撞反弹倒车），侧撞借 slip 侧滑偏转弹开（随后按正常回正衰减）；双方同时 ×CAR_LOSS 减速。
+    //    步末重叠时沿法线等量分离；速度损失与回弹按法线接近速度缩放（低速轻碰近乎只分离不掉速不弹开，
+    //    高速/明显接近才按 CAR_LOSS 掉速并少量弹开）；侧撞偏转量限幅经 slip 平滑过渡（随后按正常回正衰减）。
     //    连续检测（扫掠圆）：步末不重叠时，再用本 tick 起点→终点的相对位移线段与半径 min_d 的圆求交；
     //    高速浅擦边前后两个采样点都可能落在圆外（30Hz 离散隧穿），命中则按进入点法线分离并施加同一套响应。
     const float min_d = 2.f * tuning->CAR_RADIUS;
     const float min_d2 = min_d * min_d;
-    const float bounce = 0.9f;  // 法线回弹冲量系数（接近速度的 90%）
     float sweep_enter_r = min_d - 0.02f;  // 擦入余量：相切/极浅擦过不触发
     if (sweep_enter_r < 0.f) sweep_enter_r = 0.f;
     const float sweep_enter_r2 = sweep_enter_r * sweep_enter_r;
@@ -442,12 +499,16 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
                 karts[j].x += nx * push;
                 karts[j].z += nz * push;
             }
-            karts[i].speed *= tuning->CAR_LOSS;
-            karts[j].speed *= tuning->CAR_LOSS;
-            // 法线接近速度（>0 表示相互靠近）；冲量 i 受 -n、j 受 +n
+            // 法线接近速度（>0 表示相互靠近）；冲量与损失按接近速度比例缩放（碰车 A 柔和推挤）：
+            // 轻碰/等速重叠 ratio≈0 → 仅位置分离几乎不掉速不弹开；满撞击按 CAR_LOSS 掉速 + CAR_BOUNCE 回弹。
             const float closing = (vix - vjx) * nx + (viz - vjz) * nz;
+            const float ratio = closing > 0.f ? clampf(closing / CAR_IMPACT_REF_SPEED, 0.f, 1.f) : 0.f;
+            const float loss_factor = 1.f - (1.f - tuning->CAR_LOSS) * ratio;
+            karts[i].speed *= loss_factor;
+            karts[j].speed *= loss_factor;
             if (closing > 0.05f) {
-                const float jimp = closing * bounce;
+                // 等质量非弹性推挤项 + 少量回弹项：碰后相对法向速度 = -CAR_BOUNCE*ratio*closing
+                const float jimp = 0.5f * closing * (loss_factor + CAR_BOUNCE * ratio);
                 apply_car_impulse(karts[i], -jimp * nx, -jimp * nz, *tuning);
                 apply_car_impulse(karts[j], jimp * nx, jimp * nz, *tuning);
             }

@@ -1371,10 +1371,10 @@ namespace TickKart.Tests
                 Assert.LessOrEqual(p.Z, oppZ + bz - 2.4f + 2e-3f, "tick " + (100 + i));
             }
             // 第 4 tick（104）步末间距 2.383 < 2.4：双边各推一半（本机 0.0083、对手残差 +0.0083），
-            // 速度 = 26.4*0.85 - 0.9*(26.4-10)
+            // 接近 16.4 ≥ 15 满撞击：速度 = 26.4*0.85 - 0.5*16.4*(0.85+0.2) = 13.83（柔和推挤不弹成倒车）
             Assert.AreEqual(104u, p.CurTick);
             Assert.AreEqual(8.4417f, p.Z, 2e-3f);
-            Assert.AreEqual(7.68f, p.Speed, 0.02f);
+            Assert.AreEqual(13.83f, p.Speed, 0.02f);
             p.GetOpponentBlendOffset(1, out float bx, out float bzz);
             Assert.AreEqual(0f, bx, 1e-5f);
             Assert.AreEqual(0.008333f, bzz, 2e-4f);
@@ -1409,9 +1409,9 @@ namespace TickKart.Tests
             }
             Assert.AreEqual(104u, p.CurTick);
             Assert.AreEqual(8.4417f, p.Z, 2e-3f);
-            Assert.AreEqual(7.68f, p.Speed, 0.02f);
+            Assert.AreEqual(13.83f, p.Speed, 0.02f);
 
-            // 无运动学/无效 kin：回退 yaw×speed（朝 -z 迎面而来）→ 第 2 tick 即推离并反弹
+            // 无运动学/无效 kin：回退 yaw×speed（朝 -z 迎面而来）→ 第 2 tick 即推离并大幅减速
             var p2 = NewPredictor();
             p2.SetOpponentSnapshot(opps, 100, new SnapshotBuffer.KartKin[SnapshotBuffer.MaxKarts]);
             p2.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
@@ -1422,11 +1422,12 @@ namespace TickKart.Tests
             p2.GetOpponentBlendOffset(1, out float bx2, out float bz2);
             Assert.AreEqual(0.1342f, bz2, 2e-3f);
             Assert.AreEqual(2.4f, 8.8333f + bz2 - p2.Z, 2e-3f);
-            Assert.Less(p2.Speed, 0f);
+            // 接近 35.7 满撞击：25.7*0.85 - 0.5*35.7*(0.85+0.2) = 3.1025（不再弹成倒车）
+            Assert.AreEqual(3.1025f, p2.Speed, 0.05f);
         }
 
         [Test]
-        public void PredictorCollisionBlocksRearEndAndBouncesBack()
+        public void PredictorCollisionBlocksRearEndSoftlyNoBounceBack()
         {
             var p = NewPredictor();
             p.SetOpponentSnapshot(new[] { MakeSnap(0, 0f, 8.5f, 0f, 0f, id: 1) }, 100);
@@ -1436,19 +1437,22 @@ namespace TickKart.Tests
             Assert.IsTrue(p.Advance(q)); // 101：步末间距 2.655 > 2.4 不碰撞
             Assert.Greater(p.Z, 5.8f);
             Assert.AreEqual(25.35f, p.Speed, 0.01f);
-            Assert.IsTrue(p.Advance(q)); // 102：重叠 sep=0.602 → 双边各推一半（本机 0.3008）并反弹为负速
+            Assert.IsTrue(p.Advance(q)); // 102：重叠 sep=0.602 → 双边各推一半（本机 0.3008），按接近速度缩放掉速
             Assert.AreEqual(6.4008f, p.Z, 2e-3f);
             p.GetOpponentBlendOffset(1, out float bx, out float bz);
             Assert.AreEqual(0f, bx, 1e-5f);
             Assert.AreEqual(0.3008f, bz, 2e-3f);
             Assert.AreEqual(2.4f, 8.5f + bz - p.Z, 2e-3f);
-            Assert.AreEqual(-1.285f, p.Speed, 0.02f);
-            Assert.AreEqual((byte)4, (byte)(p.Flags & 4)); // 倒车位
-            // 后续继续推进：含残差的对手位置不再触发二次碰撞（无重复扣速/推离），本机被弹退
+            // 接近 25.7 ≥ 15 满撞击：L=0.85，速度 = 25.7*0.85 - 0.5*25.7*(0.85+0.2) = 8.3525（仍正向减速，不弹成倒车）
+            Assert.AreEqual(8.3525f, p.Speed, 0.02f);
+            Assert.AreEqual((byte)0, (byte)(p.Flags & 4));
+            // 继续顶油：持续柔和推挤保持在间距 2.4 外，速度逐 tick 平滑衰减
             Assert.IsTrue(p.Advance(q)); // 103
-            Assert.AreEqual(-0.935f, p.Speed, 0.02f);
-            Assert.AreEqual(2.4f + 0.03117f, 8.5f + bz - p.Z, 0.01f);
-            Assert.Less(p.Z, 6.4008f);
+            p.GetOpponentBlendOffset(1, out _, out bz);
+            Assert.AreEqual(2.4f, 8.5f + bz - p.Z, 2e-3f);
+            Assert.Less(p.Speed, 8.3525f);
+            Assert.Greater(p.Speed, 2f);
+            Assert.Greater(p.Z, 6.4008f);
         }
 
         [Test]
@@ -1498,8 +1502,9 @@ namespace TickKart.Tests
             p.GetOpponentBlendOffset(1, out _, out float bz);
             Assert.AreEqual(0.5658f, bz, 2e-3f);
             Assert.AreEqual(3.0f, 7.2f + bz - p.Z, 2e-3f);
-            // 速度：(10-0.05)*0.5 - 0.9*(10-0.05) = -3.98
-            Assert.AreEqual(-3.98f, p.Speed, 0.02f);
+            // 速度按接近速度比例缩放：L=1-(1-0.5)*(9.95/15)=0.668333，
+            // 9.95*L - 0.5*9.95*(L+0.2*9.95/15) ≈ 2.665（柔和推挤不弹成倒车）
+            Assert.AreEqual(2.665f, p.Speed, 0.02f);
         }
 
         [Test]

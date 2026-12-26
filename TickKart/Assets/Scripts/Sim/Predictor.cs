@@ -90,6 +90,11 @@ namespace TickKart.Sim
         private const int TuningCarLossOff = 21 * 4;
         private const int TuningDriftSlipMaxOff = 23 * 4;
 
+        // 预测端车车碰撞常量（与 simcore/src/sim.cpp 保持一致：碰车 A 柔和推挤）
+        private const float CarImpactRefSpeed = 15f;
+        private const float CarBounce = 0.2f;
+        private const float CarSlipDeflectMax = 0.25f;
+
         private const byte FlagHidden = 0x08;
         private const byte FlagHitMask = 0x70;
         private const byte FlagSpinStun = 0x50;
@@ -929,7 +934,8 @@ namespace TickKart.Sim
 
         /// <summary>
         /// 预测端车车碰撞：复刻 sim.cpp 的规则（跳过完赛隐藏与受击窗口；步末重叠沿连线法线；
-        /// 步初→步末扫掠圆检测隧穿；速度 ×CAR_LOSS；按法线接近速度施加回弹冲量/侧滑偏转）。
+        /// 步初→步末扫掠圆检测隧穿；速度损失/回弹按法线接近速度比例缩放，低速轻碰近乎只分离不掉速不弹开；
+        /// 冲量前向分量改速度、侧向分量转 slip 偏转并限幅）。
         /// 双边各推一半（同服务端）：本机按 sep/2 推出；对手那一半叠加到按 id 索引的残差偏移
         /// （参与后续 tick 碰撞位置，并由 TickVisualOffset 指数衰减回服务端权威，即 Physics Simulation Blending），
         /// 本机与对手（含残差）间距始终保持在碰撞半径外。无对手基线时直接跳过（退回单车模拟）。
@@ -1063,11 +1069,16 @@ namespace TickKart.Sim
                     }
                 }
 
-                lspeed *= carLoss;
+                // 法线接近速度（>0 表示相互靠近）；冲量与损失按接近速度比例缩放（碰车 A 柔和推挤）：
+                // 轻碰/等速重叠 ratio≈0 → 仅位置分离几乎不掉速不弹开；满撞击按 CAR_LOSS 掉速 + CAR_BOUNCE 回弹。
                 float closing = (lvx - ovx) * nx + (lvz - ovz) * nz;
+                float ratio = closing > 0f ? (closing >= CarImpactRefSpeed ? 1f : closing / CarImpactRefSpeed) : 0f;
+                float lossFactor = 1f - (1f - carLoss) * ratio;
+                lspeed *= lossFactor;
                 if (closing > 0.05f)
                 {
-                    float jimp = closing * 0.9f;
+                    // 等质量非弹性推挤项 + 少量回弹项：碰后相对法向速度 = -CAR_BOUNCE*ratio*closing
+                    float jimp = 0.5f * closing * (lossFactor + CarBounce * ratio);
                     ApplyLocalCarImpulse(tuning, -jimp * nx, -jimp * nz, lyaw, ref lslip, ref lspeed);
                 }
                 PutF32(_state, OffSpeed, lspeed);
@@ -1080,7 +1091,7 @@ namespace TickKart.Sim
             }
         }
 
-        /// <summary>车车碰撞冲量施加到本机：前向分量改速度标量，侧向分量转 slip（同 sim.cpp apply_car_impulse）。</summary>
+        /// <summary>车车碰撞推挤/弹开冲量施加到本机：前向分量改速度标量，侧向分量转 slip 并限幅（同 sim.cpp apply_car_impulse）。</summary>
         private static void ApplyLocalCarImpulse(byte[] tuning, float dvx, float dvz, float yaw,
             ref float slip, ref float speed)
         {
@@ -1094,7 +1105,10 @@ namespace TickKart.Sim
             if (Math.Abs(speed) > 1f)
             {
                 float slipMax = GetTuningFloat(tuning, TuningDriftSlipMaxOff, 0.7f);
-                float ns = slip - dvRight / speed;
+                float ds = -dvRight / speed;
+                if (ds < -CarSlipDeflectMax) ds = -CarSlipDeflectMax;
+                else if (ds > CarSlipDeflectMax) ds = CarSlipDeflectMax;
+                float ns = slip + ds;
                 if (ns < -slipMax) ns = -slipMax;
                 else if (ns > slipMax) ns = slipMax;
                 slip = ns;

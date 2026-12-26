@@ -25,7 +25,7 @@ namespace TickKart.Tests
         private static readonly float[] ExpectedDefaults =
         {
             30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.3f, 0.4f, 1.2f, 5f, 0.2f,
-            5f, 10f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f,
+            8f, 15f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f,
             (float)(22.0 / 30.0), // 与 Lua string.pack("<f", 22.0/30.0) 对拍，禁止写 0.7333333f
             0.7f, 6f, 18f, 0.4f,
         };
@@ -36,7 +36,7 @@ namespace TickKart.Tests
             ""REVERSE_MAX_SPEED"": 6, ""REVERSE_ACCEL"": 6, ""OVERSPEED_DECEL"": 12,
             ""TURN_RATE"": 2.3, ""GRIP_MIN"": 0.4, ""DRIFT_CHARGE_TIME"": 1.2,
             ""DRIFT_MIN_SPEED"": 5, ""DRIFT_MIN_STEER"": 0.2,
-            ""DRIFT_DECEL_START"": 5, ""DRIFT_DECEL_END"": 10, ""DRIFT_TURN_GAIN"": 1.2,
+            ""DRIFT_DECEL_START"": 8, ""DRIFT_DECEL_END"": 15, ""DRIFT_TURN_GAIN"": 1.2,
             ""BOOST_TIME"": 1.5, ""BOOST_MAX_SPEED_FACTOR"": 1.3, ""BOOST_ACCEL"": 15,
             ""WALL_LOSS"": 0.75, ""WALL_COOLDOWN"": 0.25, ""CAR_RADIUS"": 1.2, ""CAR_LOSS"": 0.85,
             ""TURN_SPEED_FACTOR"": 0.7333333, ""DRIFT_SLIP_MAX"": 0.7,

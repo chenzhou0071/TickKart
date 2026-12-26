@@ -292,7 +292,7 @@ namespace TickKart.Tests
             float[] v =
             {
                 30f, 12f, 20f, 1.5f, 6f, 6f, 12f, 2.3f, 0.4f, 1.2f, 5f, 0.2f,
-                5f, 10f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f, 22f / 30f,
+                8f, 15f, 1.2f, 1.5f, 1.3f, 15f, 0.75f, 0.25f, 1.2f, 0.85f, 22f / 30f,
                 0.70f, 6f, 18f, 0.4f,
             };
             var b = new byte[TuningSize];
@@ -412,14 +412,17 @@ namespace TickKart.Tests
             var input = MakeInput(0f, 1f, 0f, 0);
             SimNative.SimStep(state, input, 1, track, tuning);
             Assert.AreEqual(5f, ReadF32(state, 1), 1e-3f);       // x 夹回路沿
-            Assert.AreEqual(0f, ReadF32(state, 17), 1e-4f);      // 正撞停车（不再保留朝墙速度）
-            Assert.AreEqual(0f, ReadF32(state, 13), 1e-4f);      // 车头对齐墙切线（赛道前进方向 +z）
+            Assert.AreEqual(-4.5f, ReadF32(state, 17), 1e-3f);   // 法向 ×0.15 轻弹（倒车编码），不硬停
+            Assert.AreEqual((byte)4, (byte)(state[45] & 4));     // 倒车 flags bit2
+            Assert.AreEqual(1.5707964f - 2f / 30f, ReadF32(state, 13), 1e-4f); // 车头限速对齐墙切线（一 tick 仅转 2/30 rad，不瞬间掰正）
+            Assert.AreEqual(-2f / 30f, ReadF32(state, 50), 1e-4f); // slip 保留相对偏角，不硬清零
             Assert.AreEqual(0.25f, ReadF32(state, 37), 1e-4f);   // wall_cd
-            // 给油后沿墙（+z）滑行，不再贴墙卡死
-            SimNative.SimStep(state, input, 1, track, tuning);
-            Assert.Greater(ReadF32(state, 17), 0.1f);            // speed > 0
-            Assert.Greater(ReadF32(state, 9), 5.001f);           // z 沿墙前进
-            Assert.AreEqual(5f, ReadF32(state, 1), 1e-3f);       // x 仍贴路沿
+            // 持续给油：车头平滑收敛到墙切线 +z，速度由轻弹倒车回升并沿墙（+z）滑行，不贴墙卡死
+            for (int i = 0; i < 45; ++i) SimNative.SimStep(state, input, 1, track, tuning);
+            Assert.AreEqual(0f, ReadF32(state, 13), 1e-3f);      // yaw 收敛到 +z
+            Assert.Greater(ReadF32(state, 17), 5f);              // 已恢复正向速度
+            Assert.Greater(ReadF32(state, 9), 8f);               // z 沿墙前进
+            Assert.LessOrEqual(ReadF32(state, 1), 5.001f);       // x 未越过路沿
         }
 
         [Test]
@@ -538,7 +541,7 @@ namespace TickKart.Tests
                     ""REVERSE_MAX_SPEED"": 6, ""REVERSE_ACCEL"": 6, ""OVERSPEED_DECEL"": 12,
                     ""TURN_RATE"": 2.3, ""GRIP_MIN"": 0.4, ""DRIFT_CHARGE_TIME"": 1.2,
                     ""DRIFT_MIN_SPEED"": 5, ""DRIFT_MIN_STEER"": 0.2,
-                    ""DRIFT_DECEL_START"": 5, ""DRIFT_DECEL_END"": 10, ""DRIFT_TURN_GAIN"": 1.2,
+                    ""DRIFT_DECEL_START"": 8, ""DRIFT_DECEL_END"": 15, ""DRIFT_TURN_GAIN"": 1.2,
                     ""BOOST_TIME"": 1.5, ""BOOST_MAX_SPEED_FACTOR"": 1.3, ""BOOST_ACCEL"": 15,
                     ""WALL_LOSS"": 0.75, ""WALL_COOLDOWN"": 0.25, ""CAR_RADIUS"": 1.2, ""CAR_LOSS"": 0.85,
                     ""TURN_SPEED_FACTOR"": 0.7333333, ""DRIFT_SLIP_MAX"": 0.7,

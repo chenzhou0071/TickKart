@@ -58,8 +58,8 @@ Tuning MakeTuning() {
     t.DRIFT_CHARGE_TIME = 1.2f;
     t.DRIFT_MIN_SPEED = 5.f;
     t.DRIFT_MIN_STEER = 0.2f;
-    t.DRIFT_DECEL_START = 5.f;
-    t.DRIFT_DECEL_END = 10.f;
+    t.DRIFT_DECEL_START = 8.f;
+    t.DRIFT_DECEL_END = 15.f;
     t.DRIFT_TURN_GAIN = 1.2f;
     t.BOOST_TIME = 1.5f;
     t.BOOST_MAX_SPEED_FACTOR = 1.3f;
@@ -295,30 +295,31 @@ TEST(Vehicle, DriftCharge36TicksAndDecelRamp) {
     s.in.throttle = 1.f;
     s.in.steer = 0.3f;
     s.in.buttons = 1;
-    // 第 1 tick 进入：drift_t=0，手刹 5 m/s² → 30 - 5/30 ≈ 29.833
+    // 第 1 tick 进入：drift_t=0，手刹 8 m/s² → 30 - 8/30 ≈ 29.733
     s.Step();
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_FLOAT_EQ(s.k.drift_t, 0.f);
-    EXPECT_NEAR(s.k.speed, 30.f - 5.f / 30.f, 0.01f);
-    // 再 35 tick：drift_t=35/30 未满；手刹 5→~9.86 m/s² 线性递增，全油门净加速 +5.5→+0.64 → 速度回到约 30.0
+    EXPECT_NEAR(s.k.speed, 30.f - 8.f / 30.f, 0.01f);
+    // 再 35 tick：drift_t=35/30 未满；手刹 8→~14.83 m/s² 线性递增，全油门净加速 +2.5→-4.33；
+    // 前 ~0.43s 贴 30 上限，之后转负掉到约 28.21
     s.Step(35);
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 35.f / 30.f, 1e-3f);
-    EXPECT_NEAR(s.k.speed, 30.0f, 0.05f);
-    // 第 37 tick：累计 36 次 → 1.2s 满蓄（容差判定），满蓄手刹 10 m/s² → 约 29.67
+    EXPECT_NEAR(s.k.speed, 28.21f, 0.05f);
+    // 第 37 tick：累计 36 次 → 1.2s 满蓄（容差判定），满蓄手刹 15 m/s² → 约 28.06
     s.Step();
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
-    EXPECT_NEAR(s.k.speed, 30.f - 10.f / 30.f, 0.05f);
-    // 满蓄后继续全油门按住：手刹 10 m/s² < 全油门净加速 10.5 → 净 +0.5 m/s²，速度维持约 29.8~30
+    EXPECT_NEAR(s.k.speed, 28.06f, 0.05f);
+    // 满蓄后继续全油门按住：手刹 15 m/s² > 全油门净加速 10.5 → 净 -4.5 m/s²，1s 掉 4.5 → 约 23.56
     s.Step(30);
     EXPECT_EQ((int)s.k.drift_state, 1);
-    EXPECT_NEAR(s.k.speed, 29.82f, 0.05f);
+    EXPECT_NEAR(s.k.speed, 23.56f, 0.05f);
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
-    // 松开油门仍按住漂移键：DRAG 1.5 + 手刹 10 = 11.5 m/s² → 0.5s 掉 5.75
+    // 松开油门仍按住漂移键：DRAG 1.5 + 手刹 15 = 16.5 m/s² → 0.5s 掉 8.25
     s.in.throttle = 0.f;
     float v0 = s.k.speed;
     s.Step(15);
-    EXPECT_NEAR(s.k.speed, v0 - 5.75f, 0.05f);
+    EXPECT_NEAR(s.k.speed, v0 - 8.25f, 0.05f);
     s.Step(63);  // 约 2.1s 拖到 0
     EXPECT_FLOAT_EQ(s.k.speed, 0.f);
     EXPECT_EQ((int)s.k.drift_state, 1);
@@ -495,9 +496,9 @@ TEST(Vehicle, DriftFullyChargedReleaseBoosts) {
     s.Step(37);  // 进入 + 36 tick 蓄满
     EXPECT_EQ((int)s.k.drift_state, 1);
     EXPECT_NEAR(s.k.drift_t, 1.2f, 1e-4f);
-    float charged = s.k.speed;  // 漂移摩擦掉速：30 → 约 29.67（满蓄手刹 10 m/s²）
-    EXPECT_GT(charged, 29.5f);
-    EXPECT_LT(charged, 29.8f);
+    float charged = s.k.speed;  // 漂移摩擦掉速：30 → 约 28.06（满蓄手刹 15 m/s²）
+    EXPECT_GT(charged, 27.9f);
+    EXPECT_LT(charged, 28.2f);
     // 松手立即 Boost：进入当 tick 不扣 boost_t，当 tick 即享受 Boost 推力 +0.85
     s.in.buttons = 0;
     s.in.steer = 0.f;
@@ -576,81 +577,114 @@ TEST(Vehicle, DriftChargeStoresAcrossDriftsAndAutoBoostsWhenFull) {
     }
 }
 
-TEST(Vehicle, WallClampSlidesAndCooldownLoss) {
+TEST(Vehicle, WallClampSoftAlignsAndScalesLossByAngle) {
     auto track = MakeSquareTrack(10.f);  // 半宽 5；边 0 中心线 x=0, z∈[0,200]
-    // 垂直顶墙：x=4.9 朝 +x（yaw=π/2），speed=20 → 夹回 x=5；切向分量为 0 → 停车，车头对齐墙切线（+z）
+    // 垂直正撞：x=4.9 朝 +x（yaw=π/2），speed=20 → 夹回 x=5；法向速度轻弹离墙（x0.15 倒车编码），
+    // 车头不硬掰/不清 slip：按 WALL_ALIGN_RATE=2 rad/s 限速只转一 tick（≈0.067 rad）
     Sim1 s(track, MakeKart(4.9f, 10.f, 1.5707964f, 20.f));
     s.Step();
     EXPECT_NEAR(s.k.x, 5.f, 1e-3f);
     EXPECT_NEAR(s.k.z, 10.f, 0.05f);
-    EXPECT_FLOAT_EQ(s.k.speed, 0.f);
-    EXPECT_FLOAT_EQ(s.k.slip, 0.f);
-    EXPECT_NEAR(s.k.yaw, 0.f, 1e-4f);
+    EXPECT_NEAR(s.k.speed, -2.9925f, 0.02f);
+    EXPECT_NE(s.k.flags & 4, 0);  // 倒车 flags bit2
+    EXPECT_NEAR(s.k.yaw, 1.50413f, 1e-3f);
+    EXPECT_NEAR(s.k.slip, -0.06667f, 1e-3f);
     EXPECT_NEAR(s.k.wall_cd, 0.25f, 1e-4f);
-    // 对齐墙切线后给油即可沿墙起步（不再顶墙不动）
+    // 给油后继续平滑顺墙：冷却窗口内每 tick 限速 2/30 rad 收敛；正撞 90° 在 0.25s 内只转约 0.5 rad（约 29°），
+    // 冷却结束后车头仍偏墙，后续再贴墙继续限速对齐
     s.in.throttle = 1.f;
-    s.Step();
+    float prev_yaw = s.k.yaw;
+    for (int i = 0; i < 6; ++i) {
+        s.Step();
+        EXPECT_LE(std::fabs(s.k.yaw - prev_yaw), 2.f / 30.f + 1e-4f);
+        prev_yaw = s.k.yaw;
+    }
+    EXPECT_NEAR(s.k.yaw, 1.10413f, 1e-3f);  // π/2 - 7×2/30（撞墙 tick + 冷却 6 tick）
+    EXPECT_LT(s.k.speed, 0.f);              // 轻弹倒车编码仍在回升
+    // 第二轮贴墙对齐后车头收敛到墙切线 +z，速度回升并沿墙前进（不卡死）
+    float z0 = s.k.z;
+    s.Step(30);
+    EXPECT_NEAR(s.k.yaw, 0.f, 1e-3f);
     EXPECT_GT(s.k.speed, 0.f);
-    EXPECT_GT(s.k.z, 10.01f);
-    EXPECT_NEAR(s.k.x, 5.f, 1e-3f);
-    // 斜 45° 撞墙：speed 投影到墙切线（z 分量）后 ×0.75，车头对齐 +z 并继续沿墙滑行
+    EXPECT_GT(s.k.z, z0 + 1.2f);
+    EXPECT_LE(s.k.x, 5.001f);
+    // 斜 45° 撞墙：切向按撞击角缩放（保留 1-(1-WALL_LOSS)*sin45≈0.823 再叠擦墙摩擦 0.6×0.707/30≈1.4%），
+    // 车头同样只转一 tick，slip 保留大偏角并在后续自然回正
     {
         Sim1 a(track, MakeKart(4.9f, 10.f, 0.7853982f, 20.f));
-        float vpre = 20.f - 1.5f / 30.f;
-        float vt = vpre * std::cos(0.7853982f);
         a.Step();
         EXPECT_NEAR(a.k.x, 5.f, 1e-3f);
-        EXPECT_NEAR(a.k.speed, vt * 0.75f, 0.01f);
-        EXPECT_NEAR(a.k.yaw, 0.f, 1e-4f);
-        EXPECT_FLOAT_EQ(a.k.slip, 0.f);
-        EXPECT_NEAR(a.k.wall_cd, 0.25f, 1e-4f);
-        // 冷却期内贴墙滑行：方向沿 +z，只有自然阻力，不再扣 0.75
+        EXPECT_NEAR(a.k.speed, 11.64f, 0.05f);
+        EXPECT_NEAR(a.k.yaw, 0.71873f, 1e-3f);
+        EXPECT_GT(a.k.slip, 0.7f);
+        EXPECT_GT(a.k.wall_cd, 0.24f);
+        // 冷却期内贴墙滑行：只有自然阻力与轻擦墙摩擦，不再周期性硬扣 25%；
+        // 车头仍按 2 rad/s 缓慢回正（5 tick 再转 5×2/30≈0.333 rad），slip 自然回正
         float z1 = a.k.z;
         float v1 = a.k.speed;
-        a.Step();
-        EXPECT_NEAR(a.k.x, 5.f, 1e-3f);
-        EXPECT_NEAR(a.k.speed, v1 - 1.5f / 30.f, 0.005f);
-        EXPECT_GT(a.k.z, z1 + v1 / 30.f - 0.05f);
-        EXPECT_LT(a.k.wall_cd, 0.25f);
+        float y1 = a.k.yaw;
+        a.Step(5);
+        EXPECT_LE(a.k.x, 5.001f);
+        EXPECT_GT(a.k.z, z1 + 1.5f);
+        EXPECT_LT(a.k.speed, v1);
+        EXPECT_GT(a.k.speed, v1 * 0.8f);
+        EXPECT_NEAR(a.k.yaw, y1 - 5.f * 2.f / 30.f, 1e-3f);
+        EXPECT_LT(std::fabs(a.k.slip), 0.45f);
     }
-    // 沿墙平行擦墙：x=5.3 平行 +z（yaw=0）→ 夹回 x=5 并按切向 ×0.75 继续沿 z 前进
+    // 沿墙平行擦墙：x=5.3 平行 +z（yaw=0）→ 夹回 x=5，几乎不掉速（仅自然阻力）继续沿 +z 滑行
     Sim1 w(track, MakeKart(5.3f, 10.f, 0.f, 20.f));
     w.Step();
     EXPECT_NEAR(w.k.x, 5.f, 1e-3f);
-    EXPECT_NEAR(w.k.speed, (20.f - 1.5f / 30.f) * 0.75f, 0.01f);
+    EXPECT_NEAR(w.k.speed, 20.f - 1.5f / 30.f, 0.01f);
+    EXPECT_FLOAT_EQ(w.k.slip, 0.f);
+    EXPECT_NEAR(w.k.yaw, 0.f, 1e-4f);
     float z1 = w.k.z;
     w.Step(4);
     EXPECT_LE(w.k.x, 5.001f);
-    EXPECT_GT(w.k.z, z1 + 1.5f);
-    // 持续朝墙打方向贴墙摩擦：冷却结束后再次 ×0.75
+    EXPECT_GT(w.k.z, z1 + 2.0f);
+    // 持续朝墙打方向贴墙研磨：无周期性 25% 硬扣，仅按撞击角轻微掉速
     Sim1 g(track, MakeKart(5.3f, 10.f, 0.f, 20.f));
-    g.Step();          // 首次撞墙：×0.75，wall_cd=0.25
+    g.Step();
     g.in.steer = 1.f;  // 右转压向右侧墙
-    for (int i = 0; i < 7; ++i) {
-        g.Step();      // 冷却期内贴墙滑行，不再扣 0.75
-        EXPECT_GT(g.k.wall_cd, 0.f);
+    float max_drop = 0.f;
+    for (int i = 0; i < 30; ++i) {
+        float before = g.k.speed;
+        g.Step();
+        float drop = before > 0.f ? (before - g.k.speed) / before : 0.f;
+        if (drop > max_drop) max_drop = drop;
+        EXPECT_LE(g.k.x, 5.001f);
     }
-    float before_hit = g.k.speed;
-    g.Step();          // 冷却归零后再次贴墙 → 再扣 0.75
-    EXPECT_NEAR(g.k.wall_cd, 0.25f, 1e-4f);
-    EXPECT_LT(g.k.speed, before_hit * 0.8f);
-    EXPECT_GT(g.k.speed, before_hit * 0.7f);
+    EXPECT_LT(max_drop, 0.10f);
+    EXPECT_GT(g.k.speed, 10.f);
+    EXPECT_GT(g.k.z, z1 + 8.f);
 }
 
 TEST(Vehicle, WallSlideAlignsAlongCornerInsteadOfSticking) {
     auto track = MakeSquareTrack(10.f);  // 边 0: (0,0)→(0,200) 朝 +z；拐角后边 1: (0,200)→(200,200) 朝 +x
-    // 略靠 +x 直行冲过 90° 弯外侧墙：z>205 处切线 +x，速度 +z 为纯法向 → 车头自动对齐 +x，给油立即沿弯道前进
+    // 冲过 90° 弯外侧墙：z>205 处切线 +x，速度 +z 为纯法向 → 限速平滑转向 +x（不瞬间掰车头）并法向轻弹，
+    // 给油后速度由倒车回升并沿弯道继续前进不卡死
     Sim1 s(track, MakeKart(0.5f, 190.f, 0.f, 30.f));
     s.in.throttle = 1.f;
     s.Step(16);
     EXPECT_NEAR(s.k.z, 205.f, 1e-3f);          // 被外侧边界挡住，未穿出
     EXPECT_NEAR(s.k.x, 0.5f, 1e-3f);
-    EXPECT_NEAR(s.k.yaw, 1.5707964f, 1e-3f);   // 车头对齐 +x 墙切线
-    EXPECT_FLOAT_EQ(s.k.speed, 0.f);
+    EXPECT_NEAR(s.k.yaw, 2.f / 30.f, 1e-3f);   // 仅转一 tick（≈0.067 rad），未硬掰到 π/2
+    EXPECT_NEAR(s.k.speed, -4.5f, 0.02f);      // 30 m/s 正撞法向 ×0.15 轻弹（倒车编码）
     EXPECT_NEAR(s.k.wall_cd, 0.25f, 1e-4f);
+    // 冷却窗口内继续平滑对齐到墙切线 +x；每 tick 限速 2/30，6 tick 后约 0.467 rad（90° 未完）
+    float prev_yaw = s.k.yaw;
+    for (int i = 0; i < 6; ++i) {
+        s.Step();
+        EXPECT_GE(s.k.yaw - prev_yaw, -1e-4f);
+        EXPECT_LE(s.k.yaw - prev_yaw, 2.f / 30.f + 1e-4f);
+        prev_yaw = s.k.yaw;
+    }
+    EXPECT_NEAR(s.k.yaw, 0.46667f, 1e-3f);
+    // 车头仍偏弯外，倒车回正后给油再贴外侧墙触发第二轮对齐；2 rad/s 较慢，约 57 tick 才转到墙切线 +x
     float x0 = s.k.x;
-    s.Step(10);
-    EXPECT_GT(s.k.x, x0 + 0.5f);               // 沿墙/弯道继续前进，不卡死
+    s.Step(40);
+    EXPECT_NEAR(s.k.yaw, 1.5707964f, 1e-3f);
+    EXPECT_GT(s.k.x, x0 + 0.5f);
     EXPECT_LE(s.k.z, 205.001f);
 }
 
@@ -658,20 +692,29 @@ TEST(Vehicle, CarCollisionSeparatesAndSlows) {
     auto track = MakeSquareTrack(500.f);
     Tuning t = MakeTuning();
     KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
-    // 间距 1.0 < 2r=2.4 → 沿连线各推开 0.7，双方 speed×0.85
+    // 等速同向重叠（closing=0）：仅沿连线各推开 0.7，几乎不掉速（碰车 A：损失按接近速度缩放）
     KartState k[2] = {MakeKart(0.f, 0.f, 0.f, 20.f, 0), MakeKart(0.f, 1.f, 0.f, 20.f, 1)};
     ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
     float d = std::hypot(k[1].x - k[0].x, k[1].z - k[0].z);
     EXPECT_NEAR(d, 2.4f, 1e-3f);
-    float expect_speed = (20.f - 1.5f / 30.f) * 0.85f;
+    float expect_speed = 20.f - 1.5f / 30.f;
     EXPECT_NEAR(k[0].speed, expect_speed, 0.01f);
     EXPECT_NEAR(k[1].speed, expect_speed, 0.01f);
-    // 完全重叠 d≈0：固定方向 (1,0)，各推开 1.2
+    // 完全重叠 d≈0：固定方向 (1,0)，各推开 1.2，速度同样不受损
     KartState k2[2] = {MakeKart(0.f, 0.f, 0.f, 10.f, 0), MakeKart(0.f, 0.f, 0.f, 10.f, 1)};
     ASSERT_EQ(sim_step(k2, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
     EXPECT_NEAR(k2[1].x - k2[0].x, 2.4f, 1e-3f);
     EXPECT_NEAR(k2[1].z - k2[0].z, 0.f, 1e-3f);
-    EXPECT_NEAR(k2[0].speed, (10.f - 1.5f / 30.f) * 0.85f, 0.01f);
+    EXPECT_NEAR(k2[0].speed, 10.f - 1.5f / 30.f, 0.01f);
+    EXPECT_NEAR(k2[1].speed, 10.f - 1.5f / 30.f, 0.01f);
+    // 轻碰：后车 16 追前车 15（接近仅 ~1 m/s）→ 只分离与微小推挤，不弹开不倒车
+    KartState b[2] = {MakeKart(0.f, 0.f, 0.f, 16.f, 0), MakeKart(0.f, 2.2f, 0.f, 15.f, 1)};
+    ASSERT_EQ(sim_step(b, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_NEAR(std::hypot(b[1].x - b[0].x, b[1].z - b[0].z), 2.4f, 1e-3f);
+    EXPECT_GT(b[0].speed, 14.5f);
+    EXPECT_GT(b[1].speed, 15.f);
+    EXPECT_GT(b[0].speed, 0.f);
+    EXPECT_LT(b[0].speed, 16.f);
 }
 
 TEST(Vehicle, CarCollisionBouncesFrontRearAndHeadOn) {
@@ -687,7 +730,7 @@ TEST(Vehicle, CarCollisionBouncesFrontRearAndHeadOn) {
     EXPECT_GT(r[1].speed, 15.f);  // 前车被顶快
     EXPECT_GT(r[1].speed, r[0].speed);
     ASSERT_EQ(sim_step(r, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
-    EXPECT_GT(std::hypot(r[1].x - r[0].x, r[1].z - r[0].z), gap + 0.1f);
+    EXPECT_GT(std::hypot(r[1].x - r[0].x, r[1].z - r[0].z), gap + 0.05f);
     // 对撞：两车 30 对开（间距 2.2）→ 双方反弹为倒车速度（≤0 且不低于 -REVERSE_MAX_SPEED），随后间距拉大
     KartState h[2] = {MakeKart(0.f, 0.f, 0.f, 30.f, 0), MakeKart(0.f, 2.2f, 3.14159265f, 30.f, 1)};
     ASSERT_EQ(sim_step(h, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
@@ -706,20 +749,22 @@ TEST(Vehicle, CarCollisionSideImpactDeflectsApart) {
     Tuning t = MakeTuning();
     KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
     // 侧撞：左车 yaw=+90° 以 20 m/s 向 +x 撞右侧 10 m/s 向 +z 的车（间距 2.0 < 2r）
-    // → 双方借 slip 侧滑偏转弹开（左车转向 -z、右车转向 +x），随后间距拉大且 slip 自然回正
+    // → 冲量前向分量推慢左车，侧向分量转 slip 偏转并限幅 CAR_SLIP_DEFLECT_MAX=0.25（不瞬间 40° 滑角）
     KartState k[2] = {MakeKart(0.f, 0.f, 1.5707964f, 20.f, 0), MakeKart(2.0f, 0.f, 0.f, 10.f, 1)};
     ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
     float gap = std::hypot(k[1].x - k[0].x, k[1].z - k[0].z);
     EXPECT_NEAR(gap, 2.4f, 1e-3f);
-    EXPECT_LT(k[0].speed, 10.f);          // 撞人车纵向被弹慢（速度标量大幅下降）
-    EXPECT_LT(k[0].slip, -0.5f);          // 左车 vel_yaw 向 π/2+ 偏转（-z 远离右车），clamp 到 -DRIFT_SLIP_MAX
-    EXPECT_LT(k[1].slip, -0.5f);          // 右车 vel_yaw 向 +0.7 偏转（+x 远离左车）
-    float dx0 = k[1].x - k[0].x;
-    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
-    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
-    EXPECT_GT(k[1].x - k[0].x, dx0);
-    EXPECT_GT(std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), gap);
-    EXPECT_LT(std::fabs(k[0].slip), 0.35f);  // 侧滑偏转自然回正衰减
+    EXPECT_LT(k[0].speed, 10.f);            // 撞人车纵向被推慢
+    EXPECT_NEAR(k[0].slip, -0.25f, 1e-4f);  // 左车 vel_yaw 向 +90°+ 偏转（-z 远离右车），限幅
+    EXPECT_NEAR(k[1].slip, -0.25f, 1e-4f);  // 右车 vel_yaw 向 +14° 偏转（+x 远离左车），限幅
+    float z0 = k[1].z - k[0].z;
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    }
+    EXPECT_GT(k[1].z - k[0].z, z0 + 0.5f);   // 沿 +z 侧向拉开
+    EXPECT_GT(std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), gap + 0.1f);
+    EXPECT_LT(std::fabs(k[0].slip), 0.1f);   // 侧滑偏转自然回正衰减
+    EXPECT_LT(std::fabs(k[1].slip), 0.1f);
 }
 
 TEST(Vehicle, CarCollisionSweptCatchesHighSpeedGlancing) {
@@ -775,8 +820,10 @@ TEST(Vehicle, CarCollisionSweptRadiusConsistentNoGhostHit) {
         KartState k[2] = {MakeKart(0.f, 0.f, -1.5707964f, 30.f, 0), MakeKart(-1.0f, 2.35f, 1.5707964f, 30.f, 1)};
         ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
         EXPECT_GE(std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), 2.4f - 1e-3f);
-        EXPECT_LT(k[0].speed, 30.f * 0.85f + 0.1f);
-        EXPECT_LT(k[1].speed, 30.f * 0.85f + 0.1f);
+        EXPECT_LT(k[0].speed, 28.f);  // 浅擦角接近速度小：按比例轻掉速（不再固定 ×0.85）
+        EXPECT_LT(k[1].speed, 28.f);
+        EXPECT_GT(k[0].speed, 25.f);
+        EXPECT_NEAR(k[0].speed, k[1].speed, 0.05f);
     }
 }
 
