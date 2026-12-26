@@ -1362,23 +1362,29 @@ namespace TickKart.Tests
             p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
             var q = In(throttle: 255);
 
-            // 同向追尾：对手 10m/s 按基线外推；本机每 tick 都不能小于 2.4m
+            // 同向追尾：对手 10m/s 按基线外推；本机与含残差的对手间距始终 >= 2.4m
             for (int i = 1; i <= 4; i++)
             {
                 Assert.IsTrue(p.Advance(q));
                 float oppZ = 9.5f + 10f * i / 30f;
-                Assert.LessOrEqual(p.Z, oppZ - 2.4f + 2e-3f, "tick " + (100 + i));
+                p.GetOpponentBlendOffset(1, out _, out float bz);
+                Assert.LessOrEqual(p.Z, oppZ + bz - 2.4f + 2e-3f, "tick " + (100 + i));
             }
-            // 第 4 tick（104）步末间距 2.383 < 2.4：全量推出到 2.4，速度 = 26.4*0.85 - 0.9*(26.4-10)
+            // 第 4 tick（104）步末间距 2.383 < 2.4：双边各推一半（本机 0.0083、对手残差 +0.0083），
+            // 速度 = 26.4*0.85 - 0.9*(26.4-10)
             Assert.AreEqual(104u, p.CurTick);
-            Assert.AreEqual(8.4333f, p.Z, 2e-3f);
+            Assert.AreEqual(8.4417f, p.Z, 2e-3f);
             Assert.AreEqual(7.68f, p.Speed, 0.02f);
-            // 被挡后继续前进仍不穿模
+            p.GetOpponentBlendOffset(1, out float bx, out float bzz);
+            Assert.AreEqual(0f, bx, 1e-5f);
+            Assert.AreEqual(0.008333f, bzz, 2e-4f);
+            // 被挡后继续前进仍不穿模（间距按含残差的对手位置判定）
             for (int i = 5; i <= 8; i++)
             {
                 Assert.IsTrue(p.Advance(q));
                 float oppZ = 9.5f + 10f * i / 30f;
-                Assert.LessOrEqual(p.Z, oppZ - 2.4f + 2e-3f, "tick " + (100 + i));
+                p.GetOpponentBlendOffset(1, out _, out float bz);
+                Assert.LessOrEqual(p.Z, oppZ + bz - 2.4f + 2e-3f, "tick " + (100 + i));
             }
         }
 
@@ -1398,10 +1404,11 @@ namespace TickKart.Tests
             {
                 Assert.IsTrue(p.Advance(q));
                 float oppZ = 9.5f + 10f * i / 30f;
-                Assert.LessOrEqual(p.Z, oppZ - 2.4f + 2e-3f, "tick " + (100 + i));
+                p.GetOpponentBlendOffset(1, out _, out float bz);
+                Assert.LessOrEqual(p.Z, oppZ + bz - 2.4f + 2e-3f, "tick " + (100 + i));
             }
             Assert.AreEqual(104u, p.CurTick);
-            Assert.AreEqual(8.4333f, p.Z, 2e-3f);
+            Assert.AreEqual(8.4417f, p.Z, 2e-3f);
             Assert.AreEqual(7.68f, p.Speed, 0.02f);
 
             // 无运动学/无效 kin：回退 yaw×speed（朝 -z 迎面而来）→ 第 2 tick 即推离并反弹
@@ -1410,7 +1417,11 @@ namespace TickKart.Tests
             p2.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
             Assert.IsTrue(p2.Advance(q));
             Assert.IsTrue(p2.Advance(q));
-            Assert.AreEqual(9.5f - 10f * 2f / 30f - 2.4f, p2.Z, 2e-3f);
+            // 步末间距 2.132：双边各推一半 → 本机 6.7017-0.1342=6.5675，对手残差 +0.1342
+            Assert.AreEqual(6.5675f, p2.Z, 2e-3f);
+            p2.GetOpponentBlendOffset(1, out float bx2, out float bz2);
+            Assert.AreEqual(0.1342f, bz2, 2e-3f);
+            Assert.AreEqual(2.4f, 8.8333f + bz2 - p2.Z, 2e-3f);
             Assert.Less(p2.Speed, 0f);
         }
 
@@ -1425,15 +1436,19 @@ namespace TickKart.Tests
             Assert.IsTrue(p.Advance(q)); // 101：步末间距 2.655 > 2.4 不碰撞
             Assert.Greater(p.Z, 5.8f);
             Assert.AreEqual(25.35f, p.Speed, 0.01f);
-            Assert.IsTrue(p.Advance(q)); // 102：重叠 → 推到 8.5-2.4=6.1 并反弹为负速
-            Assert.AreEqual(6.1f, p.Z, 1e-3f);
-            Assert.Less(p.Speed, 0f);
+            Assert.IsTrue(p.Advance(q)); // 102：重叠 sep=0.602 → 双边各推一半（本机 0.3008）并反弹为负速
+            Assert.AreEqual(6.4008f, p.Z, 2e-3f);
+            p.GetOpponentBlendOffset(1, out float bx, out float bz);
+            Assert.AreEqual(0f, bx, 1e-5f);
+            Assert.AreEqual(0.3008f, bz, 2e-3f);
+            Assert.AreEqual(2.4f, 8.5f + bz - p.Z, 2e-3f);
+            Assert.AreEqual(-1.285f, p.Speed, 0.02f);
             Assert.AreEqual((byte)4, (byte)(p.Flags & 4)); // 倒车位
-            Assert.GreaterOrEqual(8.5f - p.Z, 2.4f - 1e-3f);
-            // 后续继续推进不穿模（间距保持 >=2.4，本机被弹退）
+            // 后续继续推进：含残差的对手位置不再触发二次碰撞（无重复扣速/推离），本机被弹退
             Assert.IsTrue(p.Advance(q)); // 103
-            Assert.GreaterOrEqual(8.5f - p.Z, 2.4f - 1e-3f);
-            Assert.Less(p.Z, 6.1f);
+            Assert.AreEqual(-0.935f, p.Speed, 0.02f);
+            Assert.AreEqual(2.4f + 0.03117f, 8.5f + bz - p.Z, 0.01f);
+            Assert.Less(p.Z, 6.4008f);
         }
 
         [Test]
@@ -1462,7 +1477,9 @@ namespace TickKart.Tests
             slowP.SetOpponentSnapshot(new[] { slowOpp }, 100);
             slowP.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
             for (int i = 0; i < 2; i++) Assert.IsTrue(slowP.Advance(q));
-            Assert.AreEqual(6.1f, slowP.Z, 1e-3f);
+            Assert.AreEqual(6.3808f, slowP.Z, 2e-3f);
+            slowP.GetOpponentBlendOffset(1, out _, out float slowBz);
+            Assert.AreEqual(2.4f, 8.5f + slowBz - slowP.Z, 2e-3f);
             Assert.Less(slowP.Z, refP.Z - 0.5f);
         }
 
@@ -1477,7 +1494,10 @@ namespace TickKart.Tests
             p.Resync(MakeSnap(100, 0f, 5f, 0f, 10f), 100);
             Assert.IsTrue(p.Advance(In())); // 步末距 7.2 为 1.868 < 3.0
 
-            Assert.AreEqual(4.2f, p.Z, 1e-3f); // 7.2 - 3.0
+            Assert.AreEqual(4.7658f, p.Z, 2e-3f); // 双边各推一半：本机 5.3317-0.5658
+            p.GetOpponentBlendOffset(1, out _, out float bz);
+            Assert.AreEqual(0.5658f, bz, 2e-3f);
+            Assert.AreEqual(3.0f, 7.2f + bz - p.Z, 2e-3f);
             // 速度：(10-0.05)*0.5 - 0.9*(10-0.05) = -3.98
             Assert.AreEqual(-3.98f, p.Speed, 0.02f);
         }
@@ -1493,6 +1513,11 @@ namespace TickKart.Tests
             Assert.IsTrue(p.Advance(In())); // 101
             float ox = -1f;
             float oz = 10f + 10f / 30f;
+            p.GetOpponentBlendOffset(1, out float bx, out float bz);
+            Assert.Greater(bx, 0f);
+            Assert.Greater(bz, 0f);
+            ox += bx;
+            oz += bz;
             float gap = (float)Math.Sqrt((ox - p.X) * (ox - p.X) + (oz - p.Z) * (oz - p.Z));
             Assert.GreaterOrEqual(gap, 2.4f - 1e-3f);
             Assert.Less(p.X, ox); // 被推回左侧，未穿过对手
@@ -1520,6 +1545,7 @@ namespace TickKart.Tests
             Assert.IsTrue(p.Advance(q)); // 105
             float zBefore = p.Z;
             float spBefore = p.Speed;
+            p.GetOpponentBlendOffset(1, out float bxBefore, out float bzBefore);
             Assert.AreEqual(105u, p.CurTick);
 
             // 回滚到碰撞前 101：重放 102..105 时必须再次施加同款碰撞（对手外推基线=101）
@@ -1532,6 +1558,45 @@ namespace TickKart.Tests
             Assert.AreEqual(105u, p.CurTick);
             Assert.AreEqual(zBefore, p.Z, 1e-4f);
             Assert.AreEqual(spBefore, p.Speed, 1e-4f);
+            p.GetOpponentBlendOffset(1, out float bxAfter, out float bzAfter);
+            Assert.AreEqual(bxBefore, bxAfter, 1e-4f);
+            Assert.AreEqual(bzBefore, bzAfter, 1e-4f);
+            Assert.Greater(bzAfter, 0.1f);
+        }
+
+        [Test]
+        public void PredictorOpponentBlendOffsetDecaysWithTickVisualOffsetAndClearsOnResync()
+        {
+            var p = NewPredictor();
+            p.SetOpponentSnapshot(new[] { MakeSnap(0, 0f, 8.5f, 0f, 0f, id: 1) }, 100);
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            p.GetOpponentBlendOffset(1, out float ox, out float oz);
+            Assert.AreEqual(0f, ox);
+            Assert.AreEqual(0f, oz);
+            var q = In(throttle: 255);
+            Assert.IsTrue(p.Advance(q)); // 101
+            Assert.IsTrue(p.Advance(q)); // 102 碰撞：对手残差偏移 +z 半份分离
+            p.GetOpponentBlendOffset(1, out ox, out oz);
+            Assert.Greater(oz, 0.1f);
+            Assert.AreEqual(0f, ox, 1e-5f);
+            // 非法 id 返回 0
+            p.GetOpponentBlendOffset(200, out float badX, out float badZ);
+            Assert.AreEqual(0f, badX);
+            Assert.AreEqual(0f, badZ);
+            // TickVisualOffset 指数衰减（τ=OppBlendTau）：一个时间常数后约 0.368 倍
+            float oz0 = oz;
+            p.TickVisualOffset(Predictor.OppBlendTau);
+            p.GetOpponentBlendOffset(1, out ox, out oz);
+            Assert.Greater(oz, oz0 * 0.3f);
+            Assert.Less(oz, oz0 * 0.45f);
+            for (int i = 0; i < 60; i++) p.TickVisualOffset(1f / 60f);
+            p.GetOpponentBlendOffset(1, out ox, out oz);
+            Assert.Less(oz, 0.01f);
+            // Resync 清空全部对手残差
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            p.GetOpponentBlendOffset(1, out ox, out oz);
+            Assert.AreEqual(0f, ox, 1e-6f);
+            Assert.AreEqual(0f, oz, 1e-6f);
         }
     }
 

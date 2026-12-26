@@ -206,6 +206,9 @@ namespace TickKart.Game
         private readonly List<double> _hardCorrTimes = new List<double>(8);
 
         // 方案3：高速接近短暂切 Follow（本地检测状态机；原因位在 Predictor.ProximityFollow）
+        // QQ 飞车式碰撞同步：接近碰撞前不再切 Follow（改由预测端双边车车碰撞 + 对手残差混合 + 回滚平滑处理）；
+        // 保留检测/释放代码与 ProximityDetector 测试，需要时可重新开启对比
+        private static readonly bool ProxFollowEnabled = false;
         private const double ProxMinHoldSec = 0.2;   // 进入后最短保持（防一两帧抖动即退出）
         private const double ProxClearHoldSec = 0.2; // Follow 中威胁消失并持续该时长才释放原因位
         private const double ProxMaxHoldSec = 0.8;   // 最大保持上限（兜底强制释放，防冻结状态过久）
@@ -1582,6 +1585,13 @@ namespace TickKart.Game
         /// </summary>
         private void UpdateProximityFollow(double now)
         {
+            if (!ProxFollowEnabled)
+            {
+                if (_proxFollowActive || _predictor.ProximityFollow) _predictor.SetProximityThreat(false);
+                _proxFollowActive = false;
+                _proxClearSince = -1.0;
+                return;
+            }
             bool canRun = _predictorEnabled && !_spectating && !_raceOver && !_selfFinished
                 && !_predAbandoned && _netClock.Synced && _predictor.Synced
                 && _predictor.Mode != PredictorMode.Off
@@ -2050,6 +2060,14 @@ namespace TickKart.Game
                 float drawX = k.X, drawZ = k.Z, drawYaw = k.Yaw;
                 if (predPres)
                 {
+                    if (_predictor.Mode == PredictorMode.Predict)
+                    {
+                        // QQ 飞车式 Physics Simulation Blending：预测端碰撞把对手推开的半份残差叠加到对手渲染位置，
+                        // 随 OppBlendTau 指数衰减回服务端权威
+                        _predictor.GetOpponentBlendOffset((byte)id, out float blendX, out float blendZ);
+                        k.X += blendX;
+                        k.Z += blendZ;
+                    }
                     ApplyOpponentSmooth(id, now, ref k, out drawX, out drawZ, out drawYaw);
                 }
                 r.Apply(drawX, k.Y, drawZ, drawYaw, k.Speed, k.Extrapolated, k.DriftState, k.Flags, k.DriftCharge);

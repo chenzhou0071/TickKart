@@ -95,6 +95,8 @@ namespace TickKart.Sim
         private const byte FlagSpinStun = 0x50;
         private const int MaxOpponents = 8;
         private const float MaxOppExtrapSec = 0.4f;
+        public const float OppBlendTau = 0.12f; // 对手碰撞残差混合衰减时间常数（Physics Simulation Blending）
+        private const int MaxOppBlend = MaxOpponents; // 对手残差偏移按 id 索引（快照槽位上限 8）
 
         private readonly byte[] _state = new byte[StateSize];
         private readonly byte[] _stateRing = new byte[Capacity * StateSize];
@@ -117,6 +119,13 @@ namespace TickKart.Sim
         private int _oppCount;
         private uint _oppTick;
         private bool _oppValid;
+
+        // 对手本地碰撞残差（Physics Simulation Blending）：预测端车车碰撞双边各推一半时，
+        // 对手那一半记作按 id 索引的本地偏移，渲染叠加到对手外推位置并随时间指数衰减回服务端权威。
+        private readonly float[] _oppOffX = new float[MaxOppBlend];
+        private readonly float[] _oppOffZ = new float[MaxOppBlend];
+        private readonly float[] _oppOffRingX = new float[Capacity * MaxOppBlend];
+        private readonly float[] _oppOffRingZ = new float[Capacity * MaxOppBlend];
 
         private byte[] _trackBlob;
         private byte[] _tuningBlob;
@@ -184,6 +193,7 @@ namespace TickKart.Sim
             _oppTick = 0;
             _oppValid = false;
             Array.Clear(_oppKin, 0, MaxOpponents);
+            ClearOpponentBlend();
 
             VisOffX = 0f;
             VisOffZ = 0f;
@@ -240,6 +250,7 @@ namespace TickKart.Sim
             ApplySnapshotOverlay(_state, snap, false, false);
 
             Array.Clear(_stateValid, 0, Capacity);
+            ClearOpponentBlend();
             StoreStateToRing(snapTick);
             CurTick = snapTick;
             _pendingTuningResync = false;
@@ -315,7 +326,32 @@ namespace TickKart.Sim
         public void MarkOff()
         {
             _proximityFollow = false;
+            ClearOpponentBlend();
             Mode = PredictorMode.Off;
+        }
+
+        /// <summary>
+        /// 取对手当前本地碰撞残差偏移（x/z 米）：预测端车车碰撞双边各推一半后对手那一半的本地偏移，
+        /// 渲染时叠加到对手外推/采样位置，随 OppBlendTau 指数衰减回服务端权威（Physics Simulation Blending）。
+        /// </summary>
+        public void GetOpponentBlendOffset(byte id, out float ox, out float oz)
+        {
+            if (id < MaxOppBlend)
+            {
+                ox = _oppOffX[id];
+                oz = _oppOffZ[id];
+            }
+            else
+            {
+                ox = 0f;
+                oz = 0f;
+            }
+        }
+
+        private void ClearOpponentBlend()
+        {
+            Array.Clear(_oppOffX, 0, MaxOppBlend);
+            Array.Clear(_oppOffZ, 0, MaxOppBlend);
         }
 
         /// <summary>
@@ -339,6 +375,7 @@ namespace TickKart.Sim
             VisOffZ = 0f;
             FollowOffX = 0f;
             FollowOffZ = 0f;
+            ClearOpponentBlend();
             return true;
         }
 
@@ -416,6 +453,7 @@ namespace TickKart.Sim
                 VisOffZ = 0f;
                 FollowOffX = 0f;
                 FollowOffZ = 0f;
+                ClearOpponentBlend();
                 return SnapshotResult.EnterFollow;
             }
 
@@ -457,6 +495,10 @@ namespace TickKart.Sim
             Buffer.BlockCopy(_localR, 0, _stateRing, sidx * StateSize, StateSize);
             _stateTick[sidx] = snapTick;
             _stateValid[sidx] = true;
+            // 恢复回滚点对手残差偏移，重放期间由 ApplyLocalCarCollisions 重新累积
+            int oppOffByte = sidx * MaxOppBlend * 4;
+            Buffer.BlockCopy(_oppOffRingX, oppOffByte, _oppOffX, 0, MaxOppBlend * 4);
+            Buffer.BlockCopy(_oppOffRingZ, oppOffByte, _oppOffZ, 0, MaxOppBlend * 4);
 
             for (uint i = 0; i < diff; i++)
             {
@@ -534,6 +576,19 @@ namespace TickKart.Sim
             {
                 FollowOffX = 0f;
                 FollowOffZ = 0f;
+            }
+
+            // 对手碰撞残差混合：向 0 指数衰减（服务端权威位置随快照自然收敛）
+            float kOpp = (float)Math.Exp(-dt / OppBlendTau);
+            for (int i = 0; i < MaxOppBlend; i++)
+            {
+                _oppOffX[i] *= kOpp;
+                _oppOffZ[i] *= kOpp;
+                if (_oppOffX[i] * _oppOffX[i] + _oppOffZ[i] * _oppOffZ[i] < 0.0001f)
+                {
+                    _oppOffX[i] = 0f;
+                    _oppOffZ[i] = 0f;
+                }
             }
         }
 
@@ -820,6 +875,9 @@ namespace TickKart.Sim
             Buffer.BlockCopy(_state, 0, _stateRing, idx * StateSize, StateSize);
             _stateTick[idx] = tick;
             _stateValid[idx] = true;
+            int ob = idx * MaxOppBlend * 4;
+            Buffer.BlockCopy(_oppOffX, 0, _oppOffRingX, ob, MaxOppBlend * 4);
+            Buffer.BlockCopy(_oppOffZ, 0, _oppOffRingZ, ob, MaxOppBlend * 4);
         }
 
         private void RefreshOutputs()
@@ -872,8 +930,9 @@ namespace TickKart.Sim
         /// <summary>
         /// 预测端车车碰撞：复刻 sim.cpp 的规则（跳过完赛隐藏与受击窗口；步末重叠沿连线法线；
         /// 步初→步末扫掠圆检测隧穿；速度 ×CAR_LOSS；按法线接近速度施加回弹冲量/侧滑偏转）。
-        /// 对手位置由最新快照基线按 tick 直线外推且视为不动，本机按 sep 全量推出（服务端双方各推一半），
-        /// 保证预测位置始终在碰撞半径外、不产生视觉穿插。无对手基线时直接跳过（退回单车模拟）。
+        /// 双边各推一半（同服务端）：本机按 sep/2 推出；对手那一半叠加到按 id 索引的残差偏移
+        /// （参与后续 tick 碰撞位置，并由 TickVisualOffset 指数衰减回服务端权威，即 Physics Simulation Blending），
+        /// 本机与对手（含残差）间距始终保持在碰撞半径外。无对手基线时直接跳过（退回单车模拟）。
         /// </summary>
         private void ApplyLocalCarCollisions(float prevX, float prevZ, uint tick)
         {
@@ -901,12 +960,16 @@ namespace TickKart.Sim
                 Protocol.KartState k = _oppKarts[i];
                 if ((k.Flags & (FlagHidden | FlagSpinStun)) != 0) continue;
 
+                int id = k.Id;
+                bool blendable = id < MaxOppBlend;
+                float bx = blendable ? _oppOffX[id] : 0f;
+                float bz = blendable ? _oppOffZ[id] : 0f;
                 float ovx = _oppKin[i].Vx;
                 float ovz = _oppKin[i].Vz;
-                float ox = k.X + ovx * secEnd;
-                float oz = k.Z + ovz * secEnd;
-                float oxPrev = k.X + ovx * secPrev;
-                float ozPrev = k.Z + ovz * secPrev;
+                float ox = k.X + ovx * secEnd + bx;
+                float oz = k.Z + ovz * secEnd + bz;
+                float oxPrev = k.X + ovx * secPrev + bx;
+                float ozPrev = k.Z + ovz * secPrev + bz;
 
                 // 每对重新读当前本机状态（前一对碰撞可能已修改位置/速度/侧滑）
                 float lx = GetF32(_state, OffX);
@@ -987,10 +1050,17 @@ namespace TickKart.Sim
                 float sep = minD - proj;
                 if (sep > 1e-6f)
                 {
-                    lx -= nx * sep;
-                    lz -= nz * sep;
+                    // 双边各推一半：本机推 sep/2，对手那一半记入本地残差偏移（后续 tick 碰撞位置含残差）
+                    float push = sep * 0.5f;
+                    lx -= nx * push;
+                    lz -= nz * push;
                     PutF32(_state, OffX, lx);
                     PutF32(_state, OffZ, lz);
+                    if (blendable)
+                    {
+                        _oppOffX[id] += nx * push;
+                        _oppOffZ[id] += nz * push;
+                    }
                 }
 
                 lspeed *= carLoss;

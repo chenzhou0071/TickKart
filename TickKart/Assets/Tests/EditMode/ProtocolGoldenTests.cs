@@ -406,14 +406,20 @@ namespace TickKart.Tests
         {
             var track = MakeTrack();
             var tuning = MakeTuning();
-            // 边 0 中心线 x=0，半宽 5；贴近右缘 yaw=pi/2 朝 +x，一步冲过路沿
+            // 边 0 中心线 x=0，半宽 5；贴近右缘 yaw=pi/2 朝 +x，一步冲过路沿（垂直正撞）
             // 带合法 seg=10（z=5 所在段），否则方形赛道角落投影会歧义到底边
             var state = MakeState(1, 4.9f, 0f, 5f, 1.5707964f, 30f, 5f / 80f, 10);
             var input = MakeInput(0f, 1f, 0f, 0);
             SimNative.SimStep(state, input, 1, track, tuning);
             Assert.AreEqual(5f, ReadF32(state, 1), 1e-3f);       // x 夹回路沿
-            Assert.AreEqual(22.5f, ReadF32(state, 17), 1e-2f);   // 30 × WALL_LOSS(0.75)
+            Assert.AreEqual(0f, ReadF32(state, 17), 1e-4f);      // 正撞停车（不再保留朝墙速度）
+            Assert.AreEqual(0f, ReadF32(state, 13), 1e-4f);      // 车头对齐墙切线（赛道前进方向 +z）
             Assert.AreEqual(0.25f, ReadF32(state, 37), 1e-4f);   // wall_cd
+            // 给油后沿墙（+z）滑行，不再贴墙卡死
+            SimNative.SimStep(state, input, 1, track, tuning);
+            Assert.Greater(ReadF32(state, 17), 0.1f);            // speed > 0
+            Assert.Greater(ReadF32(state, 9), 5.001f);           // z 沿墙前进
+            Assert.AreEqual(5f, ReadF32(state, 1), 1e-3f);       // x 仍贴路沿
         }
 
         [Test]

@@ -503,32 +503,80 @@ TEST(Vehicle, DriftChargeStoresAcrossDriftsAndAutoBoostsWhenFull) {
 
 TEST(Vehicle, WallClampSlidesAndCooldownLoss) {
     auto track = MakeSquareTrack(10.f);  // 半宽 5；边 0 中心线 x=0, z∈[0,200]
-    // 垂直撞墙：x=4.9 朝 +x（yaw=π/2），speed=20 → 夹回 x=5，speed×0.75，冷却 0.25
+    // 垂直顶墙：x=4.9 朝 +x（yaw=π/2），speed=20 → 夹回 x=5；切向分量为 0 → 停车，车头对齐墙切线（+z）
     Sim1 s(track, MakeKart(4.9f, 10.f, 1.5707964f, 20.f));
     s.Step();
     EXPECT_NEAR(s.k.x, 5.f, 1e-3f);
-    EXPECT_NEAR(s.k.speed, (20.f - 1.5f / 30.f) * 0.75f, 0.01f);
+    EXPECT_NEAR(s.k.z, 10.f, 0.05f);
+    EXPECT_FLOAT_EQ(s.k.speed, 0.f);
+    EXPECT_FLOAT_EQ(s.k.slip, 0.f);
+    EXPECT_NEAR(s.k.yaw, 0.f, 1e-4f);
     EXPECT_NEAR(s.k.wall_cd, 0.25f, 1e-4f);
-    // 下一 tick 仍贴墙：只夹位置不减速（仅自然阻力）
-    float v1 = s.k.speed;
+    // 对齐墙切线后给油即可沿墙起步（不再顶墙不动）
+    s.in.throttle = 1.f;
     s.Step();
+    EXPECT_GT(s.k.speed, 0.f);
+    EXPECT_GT(s.k.z, 10.01f);
     EXPECT_NEAR(s.k.x, 5.f, 1e-3f);
-    EXPECT_NEAR(s.k.speed, v1 - 1.5f / 30.f, 0.005f);
-    EXPECT_LT(s.k.wall_cd, 0.25f);
-    // 冷却结束（第 9 tick）再次贴墙才再次 ×0.75
-    s.Step(6);
-    float before_hit = s.k.speed;
-    s.Step();
-    EXPECT_NEAR(s.k.wall_cd, 0.25f, 1e-4f);
-    EXPECT_NEAR(s.k.speed, (before_hit - 1.5f / 30.f) * 0.75f, 0.01f);
-    // 沿墙滑动不穿墙：x=5.3 平行 +z（yaw=0）→ 夹回 x=5 并继续沿 z 前进
+    // 斜 45° 撞墙：speed 投影到墙切线（z 分量）后 ×0.75，车头对齐 +z 并继续沿墙滑行
+    {
+        Sim1 a(track, MakeKart(4.9f, 10.f, 0.7853982f, 20.f));
+        float vpre = 20.f - 1.5f / 30.f;
+        float vt = vpre * std::cos(0.7853982f);
+        a.Step();
+        EXPECT_NEAR(a.k.x, 5.f, 1e-3f);
+        EXPECT_NEAR(a.k.speed, vt * 0.75f, 0.01f);
+        EXPECT_NEAR(a.k.yaw, 0.f, 1e-4f);
+        EXPECT_FLOAT_EQ(a.k.slip, 0.f);
+        EXPECT_NEAR(a.k.wall_cd, 0.25f, 1e-4f);
+        // 冷却期内贴墙滑行：方向沿 +z，只有自然阻力，不再扣 0.75
+        float z1 = a.k.z;
+        float v1 = a.k.speed;
+        a.Step();
+        EXPECT_NEAR(a.k.x, 5.f, 1e-3f);
+        EXPECT_NEAR(a.k.speed, v1 - 1.5f / 30.f, 0.005f);
+        EXPECT_GT(a.k.z, z1 + v1 / 30.f - 0.05f);
+        EXPECT_LT(a.k.wall_cd, 0.25f);
+    }
+    // 沿墙平行擦墙：x=5.3 平行 +z（yaw=0）→ 夹回 x=5 并按切向 ×0.75 继续沿 z 前进
     Sim1 w(track, MakeKart(5.3f, 10.f, 0.f, 20.f));
     w.Step();
     EXPECT_NEAR(w.k.x, 5.f, 1e-3f);
+    EXPECT_NEAR(w.k.speed, (20.f - 1.5f / 30.f) * 0.75f, 0.01f);
     float z1 = w.k.z;
     w.Step(4);
     EXPECT_LE(w.k.x, 5.001f);
     EXPECT_GT(w.k.z, z1 + 1.5f);
+    // 持续朝墙打方向贴墙摩擦：冷却结束后再次 ×0.75
+    Sim1 g(track, MakeKart(5.3f, 10.f, 0.f, 20.f));
+    g.Step();          // 首次撞墙：×0.75，wall_cd=0.25
+    g.in.steer = 1.f;  // 右转压向右侧墙
+    for (int i = 0; i < 7; ++i) {
+        g.Step();      // 冷却期内贴墙滑行，不再扣 0.75
+        EXPECT_GT(g.k.wall_cd, 0.f);
+    }
+    float before_hit = g.k.speed;
+    g.Step();          // 冷却归零后再次贴墙 → 再扣 0.75
+    EXPECT_NEAR(g.k.wall_cd, 0.25f, 1e-4f);
+    EXPECT_LT(g.k.speed, before_hit * 0.8f);
+    EXPECT_GT(g.k.speed, before_hit * 0.7f);
+}
+
+TEST(Vehicle, WallSlideAlignsAlongCornerInsteadOfSticking) {
+    auto track = MakeSquareTrack(10.f);  // 边 0: (0,0)→(0,200) 朝 +z；拐角后边 1: (0,200)→(200,200) 朝 +x
+    // 略靠 +x 直行冲过 90° 弯外侧墙：z>205 处切线 +x，速度 +z 为纯法向 → 车头自动对齐 +x，给油立即沿弯道前进
+    Sim1 s(track, MakeKart(0.5f, 190.f, 0.f, 30.f));
+    s.in.throttle = 1.f;
+    s.Step(16);
+    EXPECT_NEAR(s.k.z, 205.f, 1e-3f);          // 被外侧边界挡住，未穿出
+    EXPECT_NEAR(s.k.x, 0.5f, 1e-3f);
+    EXPECT_NEAR(s.k.yaw, 1.5707964f, 1e-3f);   // 车头对齐 +x 墙切线
+    EXPECT_FLOAT_EQ(s.k.speed, 0.f);
+    EXPECT_NEAR(s.k.wall_cd, 0.25f, 1e-4f);
+    float x0 = s.k.x;
+    s.Step(10);
+    EXPECT_GT(s.k.x, x0 + 0.5f);               // 沿墙/弯道继续前进，不卡死
+    EXPECT_LE(s.k.z, 205.001f);
 }
 
 TEST(Vehicle, CarCollisionSeparatesAndSlows) {

@@ -237,6 +237,34 @@ void step_one(KartState& k, const KartInput& raw_in, const uint8_t* blob, int bl
             float cl = p.lateral > 0.f ? half_width : -half_width;
             k.x = p.cx + tz * cl;
             k.z = p.cz - tx * cl;
+
+            // 沿墙滑动：速度向量投影到墙切线（去掉朝墙法向分量），车头/侧滑对齐滑行方向；
+            // 正撞（切向分量为 0）停车并把车头转向与当前朝向夹角更小的墙切线，避免顶墙后每 tick 位移被抵消卡死。
+            const float vel_yaw = k.yaw - k.slip;
+            const float vx = std::sin(vel_yaw) * k.speed;
+            const float vz = std::cos(vel_yaw) * k.speed;
+            const float vt = vx * tx + vz * tz;
+            if (std::fabs(vt) > 1e-4f) {
+                const float dir = vt > 0.f ? 1.f : -1.f;
+                const float ux = tx * dir;
+                const float uz = tz * dir;
+                k.slip = 0.f;
+                if (k.speed < 0.f) {
+                    // 倒车撞墙：保持倒车符号，车头朝滑行反方向
+                    k.speed = -std::fabs(vt);
+                    k.yaw = std::atan2(-ux, -uz);
+                } else {
+                    k.speed = std::fabs(vt);
+                    k.yaw = std::atan2(ux, uz);
+                }
+            } else {
+                const float fx = std::sin(k.yaw), fz = std::cos(k.yaw);
+                // 垂直正撞时朝向与切线点积为 0（浮点误差可达 ±1e-7）：阈值内优先取赛道前进方向 +T
+                const float sgn = (fx * tx + fz * tz) >= -1e-4f ? 1.f : -1.f;
+                k.speed = 0.f;
+                k.slip = 0.f;
+                k.yaw = std::atan2(sgn * tx, sgn * tz);
+            }
             if (k.wall_cd <= 0.f) {
                 k.speed *= t.WALL_LOSS;
                 k.wall_cd = t.WALL_COOLDOWN;
