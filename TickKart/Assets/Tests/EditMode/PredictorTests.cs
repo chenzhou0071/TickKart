@@ -1,6 +1,7 @@
 using System;
 using NUnit.Framework;
 using TickKart.Game;
+using TickKart.Interp;
 using TickKart.Net;
 using TickKart.Sim;
 
@@ -507,7 +508,7 @@ namespace TickKart.Tests
         }
 
         [Test]
-        public void HardErrorResetsVisualOffsetAndTracksMax()
+        public void HardErrorAbsorbsVisualOffsetWithinDirectSnapThreshold()
         {
             var p = NewPredictor();
             p.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
@@ -517,25 +518,51 @@ namespace TickKart.Tests
                 Assert.IsTrue(p.Advance(In(throttle: 255)));
                 if (p.CurTick == 103) snap103 = SnapOf(p, 103, dx: 1.5f);
             }
+            float oldX = p.X, oldZ = p.Z;
 
+            // 1.5m 硬校正（< DirectSnapThreshold=5m）：误差吸收到 VisOff，显示坐标连续不跳
             var r = p.OnSnapshotSelf(snap103, 103);
             Assert.AreEqual(Predictor.SnapshotResult.HardCorrection, r);
             Assert.AreEqual(1L, p.HardCorrections);
             Assert.AreEqual(0L, p.SmallCorrections);
-            Assert.AreEqual(0f, p.VisOffX);
-            Assert.AreEqual(0f, p.VisOffZ);
+            Assert.AreEqual(-1.5f, p.VisOffX, 1e-3f);
+            Assert.AreEqual(0f, p.VisOffZ, 1e-3f);
+            Assert.AreEqual(oldX, p.X + p.VisOffX, 1e-4f);
+            Assert.AreEqual(oldZ, p.Z + p.VisOffZ, 1e-4f);
             Assert.AreEqual(1.5f, p.LastCorrectionMeters, 1e-3f);
             Assert.AreEqual(1.5f, p.MaxCorrectionMeters, 1e-3f);
             Assert.GreaterOrEqual(p.MaxCorrectionMeters, p.LastCorrectionMeters);
 
-            // 随后小误差：MaxCorrectionMeters 保持较大值
+            // 随后小误差继续叠加到同一 VisOff；MaxCorrectionMeters 保持较大值
             var snap105 = SnapOf(p, 105, dx: 0.05f);
             var r2 = p.OnSnapshotSelf(snap105, 105);
             Assert.AreEqual(Predictor.SnapshotResult.SmallCorrection, r2);
             Assert.AreEqual(1L, p.SmallCorrections);
             Assert.AreEqual(0.05f, p.LastCorrectionMeters, 1e-3f);
             Assert.GreaterOrEqual(p.MaxCorrectionMeters, 1.49f);
-            Assert.AreEqual(-0.05f, p.VisOffX, 1e-3f);
+            Assert.AreEqual(-1.55f, p.VisOffX, 5e-3f);
+
+            // TickVisualOffset 衰减后 VisOff 归零
+            for (int i = 0; i < 60; i++) p.TickVisualOffset(Predictor.SmoothTau);
+            Assert.AreEqual(0f, p.VisOffX);
+            Assert.AreEqual(0f, p.VisOffZ);
+
+            // 误差 >= DirectSnapThreshold(5m) 直接对齐（VisOff 归零）
+            var p2 = NewPredictor();
+            p2.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            Protocol.KartState snapFar = default;
+            for (int i = 0; i < 5; i++)
+            {
+                Assert.IsTrue(p2.Advance(In(throttle: 255)));
+                if (p2.CurTick == 103) snapFar = SnapOf(p2, 103, dz: 6f);
+            }
+            var rf = p2.OnSnapshotSelf(snapFar, 103);
+            Assert.AreEqual(Predictor.SnapshotResult.HardCorrection, rf);
+            Assert.AreEqual(1L, p2.HardCorrections);
+            Assert.AreEqual(0f, p2.VisOffX);
+            Assert.AreEqual(0f, p2.VisOffZ);
+            Assert.GreaterOrEqual(p2.LastCorrectionMeters, Predictor.DirectSnapThreshold);
+            Assert.AreEqual(p2.LastCorrectionMeters, p2.MaxCorrectionMeters, 1e-3f);
         }
 
         // ---------- 环回绕与 Resync 条件 ----------
@@ -908,7 +935,7 @@ namespace TickKart.Tests
         }
 
         [Test]
-        public void FollowHandoffOffsetsClampAtHalfMeter()
+        public void FollowHandoffOffsetsAlwaysCarryOver()
         {
             var p = NewPredictor();
             p.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
@@ -919,7 +946,7 @@ namespace TickKart.Tests
             Assert.AreEqual(0.1f, p.VisOffZ, 1e-5f);
             Assert.AreEqual(0f, p.FollowOffX);
 
-            // 进入 Follow 交接：|old-new| = 0.3 < 0.5 → FollowOff 保留，VisOff 清零
+            // 进入 Follow 交接：偏差全量记入 FollowOff，VisOff 清零
             p.OnEnterFollowHandoff(10.1f, 20.2f, 9.9f, 20.1f);
             Assert.AreEqual(0.2f, p.FollowOffX, 1e-5f);
             Assert.AreEqual(0.1f, p.FollowOffZ, 1e-5f);
@@ -934,10 +961,10 @@ namespace TickKart.Tests
             Assert.AreEqual(0f, p.FollowOffX);
             Assert.AreEqual(0f, p.FollowOffZ);
 
-            // |old-new| >= 0.5 → FollowOff 归零
+            // 取消 0.5m 硬阈值：大偏差（0.6m）同样记入 FollowOff，平滑衰减不瞬移
             p.OnEnterFollowHandoff(10.6f, 20.0f, 10.0f, 20.0f);
-            Assert.AreEqual(0f, p.FollowOffX);
-            Assert.AreEqual(0f, p.FollowOffZ);
+            Assert.AreEqual(0.6f, p.FollowOffX, 1e-5f);
+            Assert.AreEqual(0f, p.FollowOffZ, 1e-5f);
 
             // 退出 Follow 交接：以当前预测位置 X/Z 为基准；先进入 Follow 制造非零 FollowOff
             float curX = p.X, curZ = p.Z;
@@ -949,10 +976,185 @@ namespace TickKart.Tests
             Assert.AreEqual(0f, p.FollowOffX);
             Assert.AreEqual(0f, p.FollowOffZ);
 
-            // |oldDisplay - 当前预测| >= 0.5 → VisOff 归零
+            // 取消 0.5m 硬阈值：大偏差（0.6m）同样记入 VisOff，平滑衰减不瞬移
             p.OnExitFollowHandoff(curX + 0.6f, curZ);
+            Assert.AreEqual(0.6f, p.VisOffX, 1e-5f);
+            Assert.AreEqual(0f, p.VisOffZ, 1e-5f);
+        }
+
+        // ---------- 方案3：本地接近 Follow 原因位 ----------
+
+        [Test]
+        public void ProximityFollowEntersWaitsForReleaseAndExitsByReplay()
+        {
+            var p = NewPredictor();
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            var q = In(throttle: 255);
+            Protocol.KartState snap102 = default;
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.IsTrue(p.Advance(q)); // 101..103
+                if (p.CurTick == 102) snap102 = SnapOf(p, 102);
+            }
+            Assert.AreEqual(103u, p.CurTick);
+            // 准备非零 VisOff，验证进入 Follow 时清零
+            p.OnExitFollowHandoff(p.X - 0.2f, p.Z);
+            Assert.AreEqual(-0.2f, p.VisOffX, 1e-3f);
+            Assert.IsFalse(p.ProximityFollow);
+
+            // 本地威胁 → Predict 切入 Follow（原因位仅激活一次）
+            Assert.IsTrue(p.SetProximityThreat(true));
+            Assert.AreEqual(PredictorMode.Follow, p.Mode);
+            Assert.IsTrue(p.ProximityFollow);
+            Assert.AreEqual(103u, p.CurTick);
             Assert.AreEqual(0f, p.VisOffX);
             Assert.AreEqual(0f, p.VisOffZ);
+            Assert.AreEqual(0f, p.FollowOffX);
+            Assert.AreEqual(0f, p.FollowOffZ);
+            Assert.IsFalse(p.SetProximityThreat(true)); // 已在 Follow 不重复进入
+            float holdX = p.X, holdZ = p.Z, holdYaw = p.Yaw;
+
+            // Follow 中 Advance 拒绝；AdvanceIdle 只记输入/推进 CurTick、不改状态
+            Assert.IsFalse(p.Advance(q));
+            Assert.IsTrue(p.AdvanceIdle(q)); // 104
+            Assert.IsTrue(p.AdvanceIdle(q)); // 105
+            Assert.AreEqual(105u, p.CurTick);
+            Assert.AreEqual(holdX, p.X);
+            Assert.AreEqual(holdZ, p.Z);
+            Assert.AreEqual(holdYaw, p.Yaw);
+
+            // 原因位仍激活：无受击位快照不退出、不做 Predict 对账
+            Assert.AreEqual(Predictor.SnapshotResult.None, p.OnSnapshotSelf(MakeSnap(105), 105));
+            Assert.AreEqual(PredictorMode.Follow, p.Mode);
+            Assert.AreEqual(105u, p.CurTick);
+            Assert.IsTrue(p.ProximityFollow);
+
+            // 释放原因位：仅清标志，实际退出等下一帧无受击位快照
+            Assert.IsFalse(p.SetProximityThreat(false));
+            Assert.IsFalse(p.ProximityFollow);
+            Assert.AreEqual(PredictorMode.Follow, p.Mode);
+            var rExit = p.OnSnapshotSelf(snap102, 102);
+            Assert.AreEqual(Predictor.SnapshotResult.ExitFollow, rExit);
+            Assert.AreEqual(PredictorMode.Predict, p.Mode);
+            Assert.AreEqual(105u, p.CurTick);
+
+            // 重放 103..105 与独立参照（snap102 基线推进 3 步）一致
+            var refP = NewPredictor();
+            refP.Resync(snap102, 102);
+            for (int i = 0; i < 3; i++) Assert.IsTrue(refP.Advance(q));
+            Assert.AreEqual(105u, refP.CurTick);
+            Assert.AreEqual(refP.X, p.X, 1e-5f);
+            Assert.AreEqual(refP.Z, p.Z, 1e-5f);
+            Assert.AreEqual(refP.Yaw, p.Yaw, 1e-5f);
+            Assert.AreEqual(refP.Speed, p.Speed, 1e-5f);
+
+            // 退出后可继续预测
+            Assert.IsTrue(p.Advance(q)); // 106
+            Assert.AreEqual(106u, p.CurTick);
+        }
+
+        [Test]
+        public void HitFollowKeepsPriorityOverProximityReason()
+        {
+            // 先接近 Follow，再收到受击位快照：保持 Follow 且原因位不被覆盖
+            var p = NewPredictor();
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            var q = In(throttle: 255);
+            Assert.IsTrue(p.Advance(q)); // 101
+            Assert.IsTrue(p.SetProximityThreat(true));
+            Assert.AreEqual(Predictor.SnapshotResult.None, p.OnSnapshotSelf(MakeSnap(101, flags: 0x10), 101));
+            Assert.AreEqual(PredictorMode.Follow, p.Mode);
+            Assert.IsTrue(p.ProximityFollow);
+
+            // 接近原因位释放但服务器受击位仍在 → 仍 Follow
+            p.SetProximityThreat(false);
+            Assert.IsFalse(p.ProximityFollow);
+            Assert.IsTrue(p.AdvanceIdle(q)); // 102
+            Assert.AreEqual(Predictor.SnapshotResult.None, p.OnSnapshotSelf(MakeSnap(102, flags: 0x20), 102));
+            Assert.AreEqual(PredictorMode.Follow, p.Mode);
+            Assert.IsTrue(p.AdvanceIdle(q)); // 103
+
+            // 受击位消失 → ExitFollow
+            Assert.AreEqual(Predictor.SnapshotResult.ExitFollow, p.OnSnapshotSelf(MakeSnap(103), 103));
+            Assert.AreEqual(PredictorMode.Predict, p.Mode);
+
+            // 先受击 Follow，再叠加接近原因位：受击结束但接近原因位仍在 → 保持 Follow；释放后才退出
+            var p2 = NewPredictor();
+            p2.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            Assert.IsTrue(p2.Advance(q)); // 101
+            Assert.AreEqual(Predictor.SnapshotResult.EnterFollow, p2.OnSnapshotSelf(MakeSnap(101, flags: 0x10), 101));
+            Assert.IsFalse(p2.ProximityFollow);
+            Assert.IsFalse(p2.SetProximityThreat(true)); // 已在 Follow 仅置原因位
+            Assert.IsTrue(p2.ProximityFollow);
+            Assert.AreEqual(PredictorMode.Follow, p2.Mode);
+            // 无受击位快照但接近原因位仍激活 → None
+            Assert.AreEqual(Predictor.SnapshotResult.None, p2.OnSnapshotSelf(MakeSnap(101), 101));
+            Assert.AreEqual(PredictorMode.Follow, p2.Mode);
+            p2.SetProximityThreat(false);
+            Assert.AreEqual(Predictor.SnapshotResult.ExitFollow, p2.OnSnapshotSelf(MakeSnap(101), 101));
+            Assert.AreEqual(PredictorMode.Predict, p2.Mode);
+        }
+
+        [Test]
+        public void ProximityReasonClearedByFinishedMarkOffAndInit()
+        {
+            // 完赛隐藏位 → Off 并清原因位；Off 时 SetProximityThreat(true) 被忽略
+            var p = NewPredictor();
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            Assert.IsTrue(p.SetProximityThreat(true));
+            Assert.AreEqual(PredictorMode.Follow, p.Mode);
+            Assert.AreEqual(Predictor.SnapshotResult.Finished, p.OnSnapshotSelf(MakeSnap(101, flags: 0x08), 101));
+            Assert.AreEqual(PredictorMode.Off, p.Mode);
+            Assert.IsFalse(p.ProximityFollow);
+            Assert.IsFalse(p.SetProximityThreat(true));
+            Assert.IsFalse(p.ProximityFollow);
+
+            // MarkOff 清原因位
+            var p2 = NewPredictor();
+            p2.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            Assert.IsTrue(p2.SetProximityThreat(true));
+            p2.MarkOff();
+            Assert.AreEqual(PredictorMode.Off, p2.Mode);
+            Assert.IsFalse(p2.ProximityFollow);
+
+            // Init 清原因位
+            var p3 = NewPredictor();
+            p3.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            Assert.IsTrue(p3.SetProximityThreat(true));
+            p3.Init(_trackBlob, _tuning, Spawn, 80f, 0);
+            Assert.AreEqual(PredictorMode.Off, p3.Mode);
+            Assert.IsFalse(p3.ProximityFollow);
+
+            // Resync（如 tuning 热更新）保留接近原因位：无受击位仍保持 Follow
+            var p4 = NewPredictor();
+            p4.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            Assert.IsTrue(p4.SetProximityThreat(true));
+            p4.Resync(MakeSnap(100, 0f, 5f, 0f, 0f), 100);
+            Assert.AreEqual(PredictorMode.Follow, p4.Mode);
+            Assert.IsTrue(p4.ProximityFollow);
+            p4.SetProximityThreat(false);
+            Assert.AreEqual(Predictor.SnapshotResult.ExitFollow, p4.OnSnapshotSelf(MakeSnap(100, 0f, 5f, 0f, 0f), 100));
+            Assert.AreEqual(PredictorMode.Predict, p4.Mode);
+        }
+
+        [Test]
+        public void GetVelocityUsesStateRingDiffOrHeadingFallback()
+        {
+            var p = NewPredictor();
+            p.Resync(MakeSnap(100, 0f, 5f, 0.5f, 10f), 100);
+            // 刚 Resync 无上一 tick 状态：退化为朝向速度
+            p.GetVelocity(out float vx, out float vz);
+            Assert.AreEqual((float)Math.Sin(0.5f) * 10f, vx, 1e-3f);
+            Assert.AreEqual((float)Math.Cos(0.5f) * 10f, vz, 1e-3f);
+
+            // Advance 后状态环 CurTick-1→CurTick 差分
+            Assert.IsTrue(p.Advance(In(throttle: 255))); // 101
+            p.GetVelocity(out vx, out vz);
+            p.SampleDisplay(0f, out float px, out float pz, out _); // CurTick-1（tick 100）状态
+            Assert.AreEqual((p.X - px) * 30f, vx, 1e-3f);
+            Assert.AreEqual((p.Z - pz) * 30f, vz, 1e-3f);
+            Assert.Greater(vx, 0f);
+            Assert.Greater(vz, 0f);
         }
 
         // ---------- Finished / MarkOff / SimErrors ----------
@@ -1147,6 +1349,358 @@ namespace TickKart.Tests
                 Assert.AreEqual(bz, az, 1e-5f);
                 Assert.AreEqual(by, ay, 1e-5f);
             }
+        }
+
+        // ---------- 预测端车车碰撞（对手外推 + 服务端同款响应） ----------
+
+        [Test]
+        public void PredictorCollisionTracksMovingOpponentExtrapolation()
+        {
+            var p = NewPredictor();
+            var opps = new[] { MakeSnap(0, 0f, 9.5f, 0f, 10f, id: 1) };
+            p.SetOpponentSnapshot(opps, 100);
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            var q = In(throttle: 255);
+
+            // 同向追尾：对手 10m/s 按基线外推；本机每 tick 都不能小于 2.4m
+            for (int i = 1; i <= 4; i++)
+            {
+                Assert.IsTrue(p.Advance(q));
+                float oppZ = 9.5f + 10f * i / 30f;
+                Assert.LessOrEqual(p.Z, oppZ - 2.4f + 2e-3f, "tick " + (100 + i));
+            }
+            // 第 4 tick（104）步末间距 2.383 < 2.4：全量推出到 2.4，速度 = 26.4*0.85 - 0.9*(26.4-10)
+            Assert.AreEqual(104u, p.CurTick);
+            Assert.AreEqual(8.4333f, p.Z, 2e-3f);
+            Assert.AreEqual(7.68f, p.Speed, 0.02f);
+            // 被挡后继续前进仍不穿模
+            for (int i = 5; i <= 8; i++)
+            {
+                Assert.IsTrue(p.Advance(q));
+                float oppZ = 9.5f + 10f * i / 30f;
+                Assert.LessOrEqual(p.Z, oppZ - 2.4f + 2e-3f, "tick " + (100 + i));
+            }
+        }
+
+        [Test]
+        public void PredictorCollisionUsesOpponentKinematicsVelocityOverYawSpeed()
+        {
+            var p = NewPredictor();
+            // 对手朝向 -z（yaw=π）但差分运动学实际沿 +z 10m/s：碰撞外推必须用 kin 而不是 yaw×speed
+            var opps = new[] { MakeSnap(0, 0f, 9.5f, (float)Math.PI, 10f, id: 1) };
+            var kin = new SnapshotBuffer.KartKin[SnapshotBuffer.MaxKarts];
+            kin[1] = new SnapshotBuffer.KartKin { Vx = 0f, Vz = 10f, YawRate = 0f, Valid = true };
+            p.SetOpponentSnapshot(opps, 100, kin);
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            var q = In(throttle: 255);
+
+            for (int i = 1; i <= 4; i++)
+            {
+                Assert.IsTrue(p.Advance(q));
+                float oppZ = 9.5f + 10f * i / 30f;
+                Assert.LessOrEqual(p.Z, oppZ - 2.4f + 2e-3f, "tick " + (100 + i));
+            }
+            Assert.AreEqual(104u, p.CurTick);
+            Assert.AreEqual(8.4333f, p.Z, 2e-3f);
+            Assert.AreEqual(7.68f, p.Speed, 0.02f);
+
+            // 无运动学/无效 kin：回退 yaw×speed（朝 -z 迎面而来）→ 第 2 tick 即推离并反弹
+            var p2 = NewPredictor();
+            p2.SetOpponentSnapshot(opps, 100, new SnapshotBuffer.KartKin[SnapshotBuffer.MaxKarts]);
+            p2.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            Assert.IsTrue(p2.Advance(q));
+            Assert.IsTrue(p2.Advance(q));
+            Assert.AreEqual(9.5f - 10f * 2f / 30f - 2.4f, p2.Z, 2e-3f);
+            Assert.Less(p2.Speed, 0f);
+        }
+
+        [Test]
+        public void PredictorCollisionBlocksRearEndAndBouncesBack()
+        {
+            var p = NewPredictor();
+            p.SetOpponentSnapshot(new[] { MakeSnap(0, 0f, 8.5f, 0f, 0f, id: 1) }, 100);
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            var q = In(throttle: 255);
+
+            Assert.IsTrue(p.Advance(q)); // 101：步末间距 2.655 > 2.4 不碰撞
+            Assert.Greater(p.Z, 5.8f);
+            Assert.AreEqual(25.35f, p.Speed, 0.01f);
+            Assert.IsTrue(p.Advance(q)); // 102：重叠 → 推到 8.5-2.4=6.1 并反弹为负速
+            Assert.AreEqual(6.1f, p.Z, 1e-3f);
+            Assert.Less(p.Speed, 0f);
+            Assert.AreEqual((byte)4, (byte)(p.Flags & 4)); // 倒车位
+            Assert.GreaterOrEqual(8.5f - p.Z, 2.4f - 1e-3f);
+            // 后续继续推进不穿模（间距保持 >=2.4，本机被弹退）
+            Assert.IsTrue(p.Advance(q)); // 103
+            Assert.GreaterOrEqual(8.5f - p.Z, 2.4f - 1e-3f);
+            Assert.Less(p.Z, 6.1f);
+        }
+
+        [Test]
+        public void PredictorCollisionSkipsHiddenSpinStunButNotSlow()
+        {
+            var q = In();
+            var refP = NewPredictor();
+            refP.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            for (int i = 0; i < 3; i++) Assert.IsTrue(refP.Advance(q));
+
+            foreach (byte skip in new byte[] { 0x08, 0x10, 0x40, 0x50 })
+            {
+                var p = NewPredictor();
+                var opp = MakeSnap(0, 0f, 8.5f, 0f, 0f, flags: skip, id: 1);
+                p.SetOpponentSnapshot(new[] { opp }, 100);
+                p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+                for (int i = 0; i < 3; i++) Assert.IsTrue(p.Advance(q));
+                Assert.AreEqual(refP.X, p.X, 1e-5f, "flags=0x" + skip.ToString("X2"));
+                Assert.AreEqual(refP.Z, p.Z, 1e-5f, "flags=0x" + skip.ToString("X2"));
+                Assert.AreEqual(refP.Speed, p.Speed, 1e-5f, "flags=0x" + skip.ToString("X2"));
+            }
+
+            // 减速（0x20）仍参与服务端车车碰撞 → 预测端同样被挡在 2.4m 外
+            var slowP = NewPredictor();
+            var slowOpp = MakeSnap(0, 0f, 8.5f, 0f, 0f, flags: 0x20, id: 1);
+            slowP.SetOpponentSnapshot(new[] { slowOpp }, 100);
+            slowP.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            for (int i = 0; i < 2; i++) Assert.IsTrue(slowP.Advance(q));
+            Assert.AreEqual(6.1f, slowP.Z, 1e-3f);
+            Assert.Less(slowP.Z, refP.Z - 0.5f);
+        }
+
+        [Test]
+        public void PredictorCollisionUsesTuningCarRadiusAndLoss()
+        {
+            byte[] t2 = TuningConfig.DefaultBlob();
+            WriteF32(t2, 20 * 4, 1.5f); // CAR_RADIUS=1.5 → 碰撞间距 3.0
+            WriteF32(t2, 21 * 4, 0.5f); // CAR_LOSS=0.5
+            var p = NewPredictor(tuning: t2);
+            p.SetOpponentSnapshot(new[] { MakeSnap(0, 0f, 7.2f, 0f, 0f, id: 1) }, 100);
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 10f), 100);
+            Assert.IsTrue(p.Advance(In())); // 步末距 7.2 为 1.868 < 3.0
+
+            Assert.AreEqual(4.2f, p.Z, 1e-3f); // 7.2 - 3.0
+            // 速度：(10-0.05)*0.5 - 0.9*(10-0.05) = -3.98
+            Assert.AreEqual(-3.98f, p.Speed, 0.02f);
+        }
+
+        [Test]
+        public void PredictorCollisionSideImpactDeflectsAndSeparates()
+        {
+            var p = NewPredictor();
+            // 左侧本机朝 +x（yaw=π/2）20m/s；右侧对手朝 +z 10m/s（起点 (-1,10)，距本机 2.0 < 2.4）
+            p.SetOpponentSnapshot(new[] { MakeSnap(0, -1f, 10f, 0f, 10f, id: 1) }, 100);
+            p.Resync(MakeSnap(100, -3f, 10f, 1.5707964f, 20f), 100);
+
+            Assert.IsTrue(p.Advance(In())); // 101
+            float ox = -1f;
+            float oz = 10f + 10f / 30f;
+            float gap = (float)Math.Sqrt((ox - p.X) * (ox - p.X) + (oz - p.Z) * (oz - p.Z));
+            Assert.GreaterOrEqual(gap, 2.4f - 1e-3f);
+            Assert.Less(p.X, ox); // 被推回左侧，未穿过对手
+            Assert.Less(p.Speed, 10f); // CAR_LOSS + 冲量大幅降速
+            float zAfterHit = p.Z;
+            // 侧向冲量转为 slip：下一 tick 速度方向偏向 -z（远离对手），Z 明显下降
+            Assert.IsTrue(p.Advance(In()));
+            Assert.Less(p.Z, zAfterHit - 0.01f);
+        }
+
+        [Test]
+        public void PredictorCollisionReplaysIdenticallyOnRollback()
+        {
+            var p = NewPredictor();
+            var opps = new[] { MakeSnap(0, 0f, 8.5f, 0f, 0f, id: 1) };
+            p.SetOpponentSnapshot(opps, 100);
+            p.Resync(MakeSnap(100, 0f, 5f, 0f, 25f), 100);
+            var q = In(throttle: 255);
+
+            Assert.IsTrue(p.Advance(q)); // 101
+            var snap101 = SnapOf(p, 101);
+            Assert.IsTrue(p.Advance(q)); // 102 碰撞
+            Assert.IsTrue(p.Advance(q)); // 103
+            Assert.IsTrue(p.Advance(q)); // 104
+            Assert.IsTrue(p.Advance(q)); // 105
+            float zBefore = p.Z;
+            float spBefore = p.Speed;
+            Assert.AreEqual(105u, p.CurTick);
+
+            // 回滚到碰撞前 101：重放 102..105 时必须再次施加同款碰撞（对手外推基线=101）
+            p.SetOpponentSnapshot(opps, 101);
+            var r = p.OnSnapshotSelf(snap101, 101);
+            Assert.AreEqual(Predictor.SnapshotResult.None, r);
+            Assert.AreEqual(1L, p.ReplayCount);
+            Assert.AreEqual(4, p.LastReplayFrames);
+            Assert.Less(p.LastCorrectionMeters, 0.001f);
+            Assert.AreEqual(105u, p.CurTick);
+            Assert.AreEqual(zBefore, p.Z, 1e-4f);
+            Assert.AreEqual(spBefore, p.Speed, 1e-4f);
+        }
+    }
+
+    /// <summary>方案3：ProximityDetector 接近威胁扫掠圆检测纯逻辑测试（低速门槛覆盖追尾/并排侧擦）。</summary>
+    public class ProximityDetectorTests
+    {
+        private static Protocol.KartState Kart(byte id, float x, float z, float yaw, float speed, byte flags = 0)
+        {
+            return new Protocol.KartState
+            {
+                Id = id,
+                X = x,
+                Y = 0f,
+                Z = z,
+                Yaw = yaw,
+                Speed = speed,
+                Flags = flags,
+            };
+        }
+
+        [Test]
+        public void HighSpeedHeadOnTriggersAndReportsClosing()
+        {
+            // 自己在 (0,0) 朝 +z 30m/s；对方在 (0.5,8) 朝 -z 30m/s
+            var karts = new[] { Kart(0, 0f, 0f, 0f, 30f), Kart(1, 0.5f, 8f, (float)Math.PI, 30f) };
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts, 0);
+            Assert.IsTrue(t.Active);
+            Assert.AreEqual((byte)1, t.OppId);
+            Assert.Greater(t.ClosingSpeed, 50f);
+            Assert.GreaterOrEqual(t.Ttc, 0f);
+            Assert.LessOrEqual(t.Ttc, ProximityDetector.HorizonSec);
+            Assert.AreEqual(Math.Sqrt(0.25 + 64.0), t.Distance, 1e-3f);
+        }
+
+        [Test]
+        public void ClosingSpeedThresholdFiltersNearParallelContact()
+        {
+            // 静止对方在正前方 2.8m（检测半径 2.65）：0.25s 窗口内 1m/s 即可接触，但接近速度 1 < 1.5 → 不触发
+            var karts = new[] { Kart(0, 0f, 0f, 0f, 0f), Kart(1, 0f, 2.8f, 0f, 0f) };
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 1f, 100.0, 100, karts, 0).Active);
+            // 2m/s → 接近速度 2 >= 1.5 且 0.075s 进入半径 → 触发
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 2f, 100.0, 100, karts, 0);
+            Assert.IsTrue(t.Active);
+            Assert.AreEqual(2f, t.ClosingSpeed, 0.1f);
+            Assert.AreEqual(0.075f, t.Ttc, 0.01f);
+        }
+
+        [Test]
+        public void LateralGapOutsideRadiusDoesNotTrigger()
+        {
+            // 横向 3.0m > 半径 2.65m 对向 30m/s 错车 → 不触发
+            var karts = new[] { Kart(0, 0f, 0f, 0f, 30f), Kart(1, 3.0f, 10f, (float)Math.PI, 30f) };
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts, 0).Active);
+            // 横向 2.0m < 2.65m（每 tick 相对位移 2m 可能离散漏检的浅擦边）→ 扫掠命中
+            var karts2 = new[] { Kart(0, 0f, 0f, 0f, 30f), Kart(1, 2.0f, 10f, (float)Math.PI, 30f) };
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts2, 0);
+            Assert.IsTrue(t.Active);
+            Assert.Greater(t.ClosingSpeed, 30f);
+        }
+
+        [Test]
+        public void ExtrapolatesOpponentToTargetTickWithClamp()
+        {
+            // 对方最新快照 tick=100 在 (0,20) 朝 -z 30m/s：targetTick=106（+0.2s）外推 6m → z=14m，
+            // 0.25s 窗口内可命中（ttc≈0.189s）
+            var karts = new[] { Kart(0, 0f, 0f, 0f, 30f), Kart(1, 0f, 20f, (float)Math.PI, 30f) };
+            Assert.IsTrue(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 106.0, 100, karts, 0).Active);
+            // 不对齐（targetTick=latestTick）距离 20m，0.25s 窗口最多相对走 15m → 不命中（ttc≈0.289s）
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts, 0).Active);
+            // targetTick 早于 latestTick 按 0 对齐
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 99.0, 100, karts, 0).Active);
+            // tick 差 5s → 外推封顶 MaxExtrapSec=0.4s（12m）→ z=8m，0.25s 窗口内可命中
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 250.0, 100, karts, 0);
+            Assert.IsTrue(t.Active);
+            Assert.AreEqual(8f, t.Distance, 0.05f);
+        }
+
+        [Test]
+        public void SkipsHiddenSpinStunOpponentsButNotSlow()
+        {
+            var opp = Kart(1, 0f, 8f, (float)Math.PI, 30f);
+            foreach (byte skip in new byte[] { 0x08, 0x10, 0x40, 0x18, 0x50 })
+            {
+                opp.Flags = skip;
+                var karts = new[] { Kart(0, 0f, 0f, 0f, 30f), opp };
+                Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts, 0).Active,
+                    "flags=0x" + skip.ToString("X2"));
+            }
+            // 减速（0x20）仍参与服务端车车碰撞 → 仍检测
+            opp.Flags = 0x20;
+            var kartsSlow = new[] { Kart(0, 0f, 0f, 0f, 30f), opp };
+            Assert.IsTrue(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, kartsSlow, 0).Active);
+            // 自己 id 不参与候选
+            var kartsSelf = new[] { Kart(1, 0f, 8f, (float)Math.PI, 30f) };
+            Assert.IsTrue(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, kartsSelf, 0).Active);
+        }
+
+        [Test]
+        public void RearEndClosingTriggersEarlierWithExtendedHorizon()
+        {
+            // 同向追尾：本机 25m/s，前车 4.5m 处 17m/s（接近 8m/s）；到检测半径 0.231s <= 0.25s → 触发（旧 0.15s 窗口会漏）
+            var karts = new[] { Kart(0, 0f, 0f, 0f, 25f), Kart(1, 0f, 4.5f, 0f, 17f) };
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 25f, 100.0, 100, karts, 0);
+            Assert.IsTrue(t.Active);
+            Assert.AreEqual((byte)1, t.OppId);
+            Assert.AreEqual(8f, t.ClosingSpeed, 0.1f);
+            Assert.AreEqual(0.23125f, t.Ttc, 0.01f);
+            // 更近但接近速度更小（3m/s）：0.117s 内接触仍触发（不再要求 12m/s 高速）
+            var karts2 = new[] { Kart(0, 0f, 0f, 0f, 20f), Kart(1, 0f, 3.0f, 0f, 17f) };
+            var t2 = ProximityDetector.Evaluate(0f, 0f, 0f, 20f, 100.0, 100, karts2, 0);
+            Assert.IsTrue(t2.Active);
+            Assert.AreEqual(3f, t2.ClosingSpeed, 0.1f);
+        }
+
+        [Test]
+        public void SideSwipeLowClosingSpeedTriggers()
+        {
+            // 并排侧擦：对手在右侧 2.0m 内以 2m/s 横向逼近（速度 (-2,20)，自身 (0,20)）→ 接近速度 2 >= 1.5 触发
+            float speed = (float)Math.Sqrt(404.0);
+            float yaw = (float)Math.Atan2(-2.0, 20.0);
+            var sideInside = new[] { Kart(0, 0f, 0f, 0f, 20f), Kart(1, 2.0f, 0f, yaw, speed) };
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 20f, 100.0, 100, sideInside, 0);
+            Assert.IsTrue(t.Active);
+            Assert.AreEqual(2f, t.ClosingSpeed, 0.1f);
+            Assert.AreEqual(0f, t.Ttc, 1e-4f);
+
+            // 横向 3.0m（半径外 0.35m）以 2m/s 侧擦：0.175s 进入半径 <= 0.25s → 提前触发
+            var sideOut = new[] { Kart(0, 0f, 0f, 0f, 20f), Kart(1, 3.0f, 0f, yaw, speed) };
+            var t2 = ProximityDetector.Evaluate(0f, 0f, 0f, 20f, 100.0, 100, sideOut, 0);
+            Assert.IsTrue(t2.Active);
+            Assert.Greater(t2.Ttc, 0f);
+            Assert.LessOrEqual(t2.Ttc, ProximityDetector.HorizonSec);
+
+            // 横向接近仅 1m/s（速度 (-1,20)）：低于门槛 1.5 → 不触发
+            float speedSlow = (float)Math.Sqrt(401.0);
+            float yawSlow = (float)Math.Atan2(-1.0, 20.0);
+            var sideSlow = new[] { Kart(0, 0f, 0f, 0f, 20f), Kart(1, 2.0f, 0f, yawSlow, speedSlow) };
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 20f, 100.0, 100, sideSlow, 0).Active);
+        }
+
+        [Test]
+        public void MovingApartInsideRadiusDoesNotTrigger()
+        {
+            // 已在半径内但相对远离（对方更快同向）→ closing < 0 不触发
+            var karts = new[] { Kart(0, 0f, 0f, 0f, 10f), Kart(1, 0f, 2f, 0f, 20f) };
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 10f, 100.0, 100, karts, 0).Active);
+            // 同心兜底：重合且相对速度 60m/s → 触发
+            var overlap = new[] { Kart(0, 0f, 0f, 0f, 30f), Kart(1, 0f, 0f, (float)Math.PI, 30f) };
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, overlap, 0);
+            Assert.IsTrue(t.Active);
+            Assert.AreEqual(60f, t.ClosingSpeed, 0.1f);
+        }
+
+        [Test]
+        public void UsesProvidedKinematicsVelocityOverYawSpeed()
+        {
+            // 对手 yaw 朝 +x（yaw×speed 会沿 +x 离开），差分运动学实际沿 -z 迎面 30m/s
+            var karts = new[] { Kart(0, 0f, 0f, 0f, 30f), Kart(1, 0.5f, 8f, (float)(Math.PI * 0.5), 30f) };
+            var kin = new SnapshotBuffer.KartKin[SnapshotBuffer.MaxKarts];
+            kin[1] = new SnapshotBuffer.KartKin { Vx = 0f, Vz = -30f, YawRate = 0f, Valid = true };
+            var t = ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts, 0, kin);
+            Assert.IsTrue(t.Active);
+            Assert.AreEqual((byte)1, t.OppId);
+            Assert.Greater(t.ClosingSpeed, 50f);
+
+            // 未传运动学 / kin 无效：回退 yaw×speed（沿 +x 横向错开）→ 不触发
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts, 0).Active);
+            var kinInvalid = new SnapshotBuffer.KartKin[SnapshotBuffer.MaxKarts];
+            Assert.IsFalse(ProximityDetector.Evaluate(0f, 0f, 0f, 30f, 100.0, 100, karts, 0, kinInvalid).Active);
         }
     }
 }

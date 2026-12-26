@@ -1,5 +1,6 @@
 using System;
 using TickKart.Game;
+using TickKart.Interp;
 using TickKart.Net;
 
 namespace TickKart.Sim
@@ -45,6 +46,7 @@ namespace TickKart.Sim
         public const float CorrectionEpsilon = 0.001f;
         public const float SmoothTau = 0.08f;
         public const float HitSmoothTau = 0.15f;
+        public const float DirectSnapThreshold = 5f; // 硬校正误差达到该值直接对齐（否则吸收进 VisOff 平滑衰减）
 
         private const int StateSize = 72;
         private const int InputSize = 13;
@@ -77,11 +79,22 @@ namespace TickKart.Sim
         private const int OffSlowFactor = 68;
 
         // Tuning 27×f32：DRIFT_CHARGE_TIME 字段序号 9 → 偏移 36；BOOST_TIME 序号 15 → 偏移 60。
+        // 车车碰撞所需字段：MAX_SPEED=0、REVERSE_MAX_SPEED=4、BOOST_MAX_SPEED_FACTOR=16、
+        // CAR_RADIUS=20、CAR_LOSS=21、DRIFT_SLIP_MAX=23（与 simcore/include/simcore/sim.h 同序）。
         private const int TuningChargeTimeOff = 9 * 4;
         private const int TuningBoostTimeOff = 15 * 4;
+        private const int TuningMaxSpeedOff = 0 * 4;
+        private const int TuningReverseMaxSpeedOff = 4 * 4;
+        private const int TuningBoostSpeedFactorOff = 16 * 4;
+        private const int TuningCarRadiusOff = 20 * 4;
+        private const int TuningCarLossOff = 21 * 4;
+        private const int TuningDriftSlipMaxOff = 23 * 4;
 
         private const byte FlagHidden = 0x08;
         private const byte FlagHitMask = 0x70;
+        private const byte FlagSpinStun = 0x50;
+        private const int MaxOpponents = 8;
+        private const float MaxOppExtrapSec = 0.4f;
 
         private readonly byte[] _state = new byte[StateSize];
         private readonly byte[] _stateRing = new byte[Capacity * StateSize];
@@ -93,16 +106,31 @@ namespace TickKart.Sim
         private readonly bool[] _inputValid = new bool[Capacity];
         private readonly byte[] _scratchInput = new byte[InputSize];
 
+        // 对手基线快照（SetOpponentSnapshot 写入）：预测/重放时按 tick 直线外推对手位置，
+        // 用于复刻本机与对手的车车碰撞（对手视为外推不动）。
+        private struct OppKin
+        {
+            public float Vx, Vz;
+        }
+        private readonly Protocol.KartState[] _oppKarts = new Protocol.KartState[MaxOpponents];
+        private readonly OppKin[] _oppKin = new OppKin[MaxOpponents];
+        private int _oppCount;
+        private uint _oppTick;
+        private bool _oppValid;
+
         private byte[] _trackBlob;
         private byte[] _tuningBlob;
         private TrackData.TrackSpawn _spawn;
         private float _trackLength;
         private bool _pendingTuningResync;
         private bool _hasLocalState;
+        private bool _proximityFollow;
 
         // ---------- 公开状态 ----------
         public PredictorMode Mode { get; private set; }
         public bool Synced { get; private set; }
+        /// <summary>方案3：当前是否处于本地高速接近触发的 Follow 原因位（与服务器受击位并存）。</summary>
+        public bool ProximityFollow => _proximityFollow;
         public uint CurTick { get; private set; }
         public int Slot { get; private set; }
 
@@ -151,6 +179,11 @@ namespace TickKart.Sim
             Array.Clear(_inputValid, 0, Capacity);
             _pendingTuningResync = false;
             _hasLocalState = false;
+            _proximityFollow = false;
+            _oppCount = 0;
+            _oppTick = 0;
+            _oppValid = false;
+            Array.Clear(_oppKin, 0, MaxOpponents);
 
             VisOffX = 0f;
             VisOffZ = 0f;
@@ -218,9 +251,10 @@ namespace TickKart.Sim
             Synced = true;
             if ((snap.Flags & FlagHidden) != 0)
             {
+                _proximityFollow = false;
                 Mode = PredictorMode.Off;
             }
-            else if ((snap.Flags & FlagHitMask) != 0)
+            else if ((snap.Flags & FlagHitMask) != 0 || _proximityFollow)
             {
                 Mode = PredictorMode.Follow;
             }
@@ -238,10 +272,74 @@ namespace TickKart.Sim
             _pendingTuningResync = true;
         }
 
+        /// <summary>
+        /// 记录最新快照中的对手（排除本机槽位）：预测推进与回滚重放时按 tick 直线外推对手位置，
+        /// 复刻服务端车车碰撞（扫掠圆/分离/减速/冲量），从源头避免预测端穿模。
+        /// 不带运动学重载退化为朝向×速度（仅测试/旧调用方）。
+        /// </summary>
+        public void SetOpponentSnapshot(Protocol.KartState[] karts, uint tick)
+        {
+            SetOpponentSnapshot(karts, tick, null);
+        }
+
+        /// <summary>
+        /// 记录最新快照对手及来自 SnapshotBuffer 的差分运动学（含漂移滑角），
+        /// 缺失/无效时逐车退化为朝向×速度。
+        /// </summary>
+        public void SetOpponentSnapshot(Protocol.KartState[] karts, uint tick, SnapshotBuffer.KartKin[] kin)
+        {
+            _oppTick = tick;
+            _oppCount = 0;
+            _oppValid = karts != null;
+            if (karts == null) return;
+            for (int i = 0; i < karts.Length && _oppCount < MaxOpponents; i++)
+            {
+                Protocol.KartState k = karts[i];
+                if (k.Id == unchecked((byte)Slot)) continue;
+                int idx = _oppCount++;
+                _oppKarts[idx] = k;
+                if (kin != null && k.Id < kin.Length && kin[k.Id].Valid)
+                {
+                    _oppKin[idx].Vx = kin[k.Id].Vx;
+                    _oppKin[idx].Vz = kin[k.Id].Vz;
+                }
+                else
+                {
+                    _oppKin[idx].Vx = (float)Math.Sin(k.Yaw) * k.Speed;
+                    _oppKin[idx].Vz = (float)Math.Cos(k.Yaw) * k.Speed;
+                }
+            }
+        }
+
         /// <summary>停用预测（观战/断线/完赛）。</summary>
         public void MarkOff()
         {
+            _proximityFollow = false;
             Mode = PredictorMode.Off;
+        }
+
+        /// <summary>
+        /// 方案3：本地高速接近威胁原因位（与服务器受击位并存、受击优先）。
+        /// active=true 且当前为 Predict → 切入 Follow（清零交接偏移）并返回 true，调用方随即按 EnterFollow
+        /// 同样流程做 handoff/日志；已在 Follow 时仅记录原因位并返回 false；Off 时忽略。
+        /// active=false 仅清除原因位，实际退出 Follow 在下一帧无受击位快照的 OnSnapshotSelf 中执行。
+        /// </summary>
+        public bool SetProximityThreat(bool active)
+        {
+            if (!active)
+            {
+                _proximityFollow = false;
+                return false;
+            }
+            if (Mode == PredictorMode.Off) return false;
+            _proximityFollow = true;
+            if (Mode == PredictorMode.Follow) return false;
+            Mode = PredictorMode.Follow;
+            VisOffX = 0f;
+            VisOffZ = 0f;
+            FollowOffX = 0f;
+            FollowOffZ = 0f;
+            return true;
         }
 
         // ---------- 推进 ----------
@@ -255,6 +353,8 @@ namespace TickKart.Sim
             RecordInput(t, q);
             FillScratchInput(q.Steer, q.Throttle, q.Brake, q.Buttons);
             PutU32(_state, OffLastInputTick, t);
+            float prevX = GetF32(_state, OffX);
+            float prevZ = GetF32(_state, OffZ);
             try
             {
                 SimNative.SimStep(_state, _scratchInput, 1, _trackBlob, _tuningBlob);
@@ -266,6 +366,7 @@ namespace TickKart.Sim
                 RefreshOutputs();
                 return false;
             }
+            ApplyLocalCarCollisions(prevX, prevZ, t);
             StoreStateToRing(t);
             CurTick = t;
             RefreshOutputs();
@@ -301,6 +402,7 @@ namespace TickKart.Sim
             // 2) 完赛隐藏位
             if ((snap.Flags & FlagHidden) != 0)
             {
+                _proximityFollow = false;
                 Mode = PredictorMode.Off;
                 return SnapshotResult.Finished;
             }
@@ -317,9 +419,10 @@ namespace TickKart.Sim
                 return SnapshotResult.EnterFollow;
             }
 
-            // 4a) Follow 恢复：重建基线后从输入环重放
+            // 4a) Follow 恢复：本地接近原因位仍激活则继续 Follow（等威胁解除）；否则重建基线后从输入环重放
             if (Mode == PredictorMode.Follow)
             {
+                if (_proximityFollow) return SnapshotResult.None;
                 return ExitFollow(snap, snapTick);
             }
 
@@ -390,8 +493,17 @@ namespace TickKart.Sim
             }
             else
             {
-                VisOffX = 0f;
-                VisOffZ = 0f;
+                // 硬校正同样吸收到视觉偏移（显示坐标保持连续不跳）；仅极大误差直接对齐
+                if (absE < DirectSnapThreshold)
+                {
+                    VisOffX -= ex;
+                    VisOffZ -= ez;
+                }
+                else
+                {
+                    VisOffX = 0f;
+                    VisOffZ = 0f;
+                }
                 HardCorrections++;
                 result = SnapshotResult.HardCorrection;
             }
@@ -425,42 +537,20 @@ namespace TickKart.Sim
             }
         }
 
-        /// <summary>进入 Follow 一次性交接：|old-new| &lt; 0.5m 取作 FollowOff，否则 0；清 VisOff。</summary>
+        /// <summary>进入 Follow 一次性交接：任何偏差都记作 FollowOff，由 HitSmoothTau 平滑衰减；清 VisOff。</summary>
         public void OnEnterFollowHandoff(float oldDisplayX, float oldDisplayZ, float newDisplayX, float newDisplayZ)
         {
-            float ox = oldDisplayX - newDisplayX;
-            float oz = oldDisplayZ - newDisplayZ;
-            float len = (float)Math.Sqrt((double)ox * ox + (double)oz * oz);
-            if (len < 0.5f)
-            {
-                FollowOffX = ox;
-                FollowOffZ = oz;
-            }
-            else
-            {
-                FollowOffX = 0f;
-                FollowOffZ = 0f;
-            }
+            FollowOffX = oldDisplayX - newDisplayX;
+            FollowOffZ = oldDisplayZ - newDisplayZ;
             VisOffX = 0f;
             VisOffZ = 0f;
         }
 
-        /// <summary>退出 Follow 一次性交接：|oldDisplay - 当前预测位置| &lt; 0.5m 取作 VisOff，否则 0；清 FollowOff。</summary>
+        /// <summary>退出 Follow 一次性交接：|oldDisplay - 当前预测位置| 全量记作 VisOff（取消 0.5m 硬瞬移）；清 FollowOff。</summary>
         public void OnExitFollowHandoff(float oldDisplayX, float oldDisplayZ)
         {
-            float ox = oldDisplayX - X;
-            float oz = oldDisplayZ - Z;
-            float len = (float)Math.Sqrt((double)ox * ox + (double)oz * oz);
-            if (len < 0.5f)
-            {
-                VisOffX = ox;
-                VisOffZ = oz;
-            }
-            else
-            {
-                VisOffX = 0f;
-                VisOffZ = 0f;
-            }
+            VisOffX = oldDisplayX - X;
+            VisOffZ = oldDisplayZ - Z;
             FollowOffX = 0f;
             FollowOffZ = 0f;
         }
@@ -537,6 +627,25 @@ namespace TickKart.Sim
             SampleDisplayAt((double)unchecked(CurTick - 1) + alpha, out x, out z, out yaw);
         }
 
+        /// <summary>
+        /// 预测前沿速度向量（m/s）：优先用状态环 CurTick-1→CurTick 差分（含漂移滑角），
+        /// 否则退化为朝向/速度（yaw 前向 = (sin, cos)，与 simcore 一致）。
+        /// </summary>
+        public void GetVelocity(out float vx, out float vz)
+        {
+            uint prev = unchecked(CurTick - 1);
+            if (CurTick > 0 && TryReadRingPose(prev, out float px, out float pz, out _))
+            {
+                vx = (X - px) / NetClock.TickDtF;
+                vz = (Z - pz) / NetClock.TickDtF;
+            }
+            else
+            {
+                vx = (float)Math.Sin(Yaw) * Speed;
+                vz = (float)Math.Cos(Yaw) * Speed;
+            }
+        }
+
         private bool TryReadRingPose(uint tick, out float x, out float z, out float yaw)
         {
             x = 0f;
@@ -589,6 +698,8 @@ namespace TickKart.Sim
             FillScratchInput(unchecked((sbyte)_inputRing[ioff]), _inputRing[ioff + 1],
                 _inputRing[ioff + 2], _inputRing[ioff + 3]);
             PutU32(_state, OffLastInputTick, tick);
+            float prevX = GetF32(_state, OffX);
+            float prevZ = GetF32(_state, OffZ);
             try
             {
                 SimNative.SimStep(_state, _scratchInput, 1, _trackBlob, _tuningBlob);
@@ -600,6 +711,7 @@ namespace TickKart.Sim
                 RefreshOutputs();
                 return false;
             }
+            ApplyLocalCarCollisions(prevX, prevZ, tick);
             StoreStateToRing(tick);
             return true;
         }
@@ -740,6 +852,188 @@ namespace TickKart.Sim
             if (dc < 0) dc = 0;
             else if (dc > 255) dc = 255;
             DriftCharge = (byte)dc;
+        }
+
+        // ---------- 预测端车车碰撞（复刻 sim.cpp 规则） ----------
+
+        private static float ClampOppExtrap(double sec)
+        {
+            if (sec > MaxOppExtrapSec) return MaxOppExtrapSec;
+            if (sec < -MaxOppExtrapSec) return -MaxOppExtrapSec;
+            return (float)sec;
+        }
+
+        private static float GetTuningFloat(byte[] tuning, int offset, float fallback)
+        {
+            if (tuning == null || tuning.Length < offset + 4) return fallback;
+            return GetF32(tuning, offset);
+        }
+
+        /// <summary>
+        /// 预测端车车碰撞：复刻 sim.cpp 的规则（跳过完赛隐藏与受击窗口；步末重叠沿连线法线；
+        /// 步初→步末扫掠圆检测隧穿；速度 ×CAR_LOSS；按法线接近速度施加回弹冲量/侧滑偏转）。
+        /// 对手位置由最新快照基线按 tick 直线外推且视为不动，本机按 sep 全量推出（服务端双方各推一半），
+        /// 保证预测位置始终在碰撞半径外、不产生视觉穿插。无对手基线时直接跳过（退回单车模拟）。
+        /// </summary>
+        private void ApplyLocalCarCollisions(float prevX, float prevZ, uint tick)
+        {
+            if (!_oppValid || _oppCount <= 0) return;
+            byte[] tuning = _tuningBlob;
+            if (tuning == null || tuning.Length < TuningConfig.BlobSize) return;
+            byte flags = _state[OffFlags];
+            if ((flags & (FlagHidden | FlagSpinStun)) != 0) return;
+
+            float carRadius = GetTuningFloat(tuning, TuningCarRadiusOff, 1.2f);
+            float carLoss = GetTuningFloat(tuning, TuningCarLossOff, 0.85f);
+            if (!(carRadius > 0f) || !(carLoss > 0f)) return;
+            float minD = 2f * carRadius;
+            float minD2 = minD * minD;
+            float sweepR = minD - 0.02f;
+            if (sweepR < 0f) sweepR = 0f;
+            float sweepR2 = sweepR * sweepR;
+
+            float dt = NetClock.TickDtF;
+            float secEnd = ClampOppExtrap(((double)tick - (double)_oppTick) * dt);
+            float secPrev = ClampOppExtrap(((double)tick - 1.0 - (double)_oppTick) * dt);
+
+            for (int i = 0; i < _oppCount; i++)
+            {
+                Protocol.KartState k = _oppKarts[i];
+                if ((k.Flags & (FlagHidden | FlagSpinStun)) != 0) continue;
+
+                float ovx = _oppKin[i].Vx;
+                float ovz = _oppKin[i].Vz;
+                float ox = k.X + ovx * secEnd;
+                float oz = k.Z + ovz * secEnd;
+                float oxPrev = k.X + ovx * secPrev;
+                float ozPrev = k.Z + ovz * secPrev;
+
+                // 每对重新读当前本机状态（前一对碰撞可能已修改位置/速度/侧滑）
+                float lx = GetF32(_state, OffX);
+                float lz = GetF32(_state, OffZ);
+                float lyaw = GetF32(_state, OffYaw);
+                float lslip = GetF32(_state, OffSlip);
+                float lspeed = GetF32(_state, OffSpeed);
+                float velYaw = lyaw - lslip;
+                float lvx = (float)Math.Sin(velYaw) * lspeed;
+                float lvz = (float)Math.Cos(velYaw) * lspeed;
+
+                float dx = ox - lx;
+                float dz = oz - lz;
+                float d2 = dx * dx + dz * dz;
+                bool hit = false;
+                float nx = 1f;
+                float nz = 0f;
+                if (d2 < minD2)
+                {
+                    // 步末重叠：沿步末连线法线（完全重叠优先沿相对速度方向，仍为 0 退回 (1,0)）
+                    hit = true;
+                    float d = (float)Math.Sqrt(d2);
+                    if (d > 1e-6f)
+                    {
+                        nx = dx / d;
+                        nz = dz / d;
+                    }
+                    else
+                    {
+                        float rvx = lvx - ovx;
+                        float rvz = lvz - ovz;
+                        float rv = (float)Math.Sqrt(rvx * rvx + rvz * rvz);
+                        if (rv > 1e-6f)
+                        {
+                            nx = rvx / rv;
+                            nz = rvz / rv;
+                        }
+                    }
+                }
+                else
+                {
+                    // 步末不重叠：扫掠圆检查帧内隧穿；步初已重叠（上一 tick 处理过/正在分离）不再重复扫掠
+                    float p0x = oxPrev - prevX;
+                    float p0z = ozPrev - prevZ;
+                    float d02 = p0x * p0x + p0z * p0z;
+                    if (d02 >= minD2)
+                    {
+                        float vx = dx - p0x;
+                        float vz = dz - p0z;
+                        float a = vx * vx + vz * vz;
+                        float b = p0x * vx + p0z * vz;
+                        if (a > 1e-8f && b < 0f)
+                        {
+                            float c = d02 - sweepR2;
+                            float disc = b * b - a * c;
+                            if (disc >= 0f)
+                            {
+                                float t = (-b - (float)Math.Sqrt(disc)) / a;
+                                if (t >= 0f && t < 1f)
+                                {
+                                    float cxp = p0x + t * vx;
+                                    float czp = p0z + t * vz;
+                                    float cl = (float)Math.Sqrt(cxp * cxp + czp * czp);
+                                    if (cl > 1e-6f)
+                                    {
+                                        nx = cxp / cl;
+                                        nz = czp / cl;
+                                        hit = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!hit) continue;
+
+                float proj = dx * nx + dz * nz;
+                float sep = minD - proj;
+                if (sep > 1e-6f)
+                {
+                    lx -= nx * sep;
+                    lz -= nz * sep;
+                    PutF32(_state, OffX, lx);
+                    PutF32(_state, OffZ, lz);
+                }
+
+                lspeed *= carLoss;
+                float closing = (lvx - ovx) * nx + (lvz - ovz) * nz;
+                if (closing > 0.05f)
+                {
+                    float jimp = closing * 0.9f;
+                    ApplyLocalCarImpulse(tuning, -jimp * nx, -jimp * nz, lyaw, ref lslip, ref lspeed);
+                }
+                PutF32(_state, OffSpeed, lspeed);
+                PutF32(_state, OffSlip, lslip);
+
+                byte f = _state[OffFlags];
+                if (lspeed < 0f) f |= 4;
+                else f &= unchecked((byte)~4);
+                _state[OffFlags] = f;
+            }
+        }
+
+        /// <summary>车车碰撞冲量施加到本机：前向分量改速度标量，侧向分量转 slip（同 sim.cpp apply_car_impulse）。</summary>
+        private static void ApplyLocalCarImpulse(byte[] tuning, float dvx, float dvz, float yaw,
+            ref float slip, ref float speed)
+        {
+            float velYaw = yaw - slip;
+            float fx = (float)Math.Sin(velYaw);
+            float fz = (float)Math.Cos(velYaw);
+            speed += dvx * fx + dvz * fz;
+            float rx = (float)Math.Cos(velYaw);
+            float rz = -(float)Math.Sin(velYaw);
+            float dvRight = dvx * rx + dvz * rz;
+            if (Math.Abs(speed) > 1f)
+            {
+                float slipMax = GetTuningFloat(tuning, TuningDriftSlipMaxOff, 0.7f);
+                float ns = slip - dvRight / speed;
+                if (ns < -slipMax) ns = -slipMax;
+                else if (ns > slipMax) ns = slipMax;
+                slip = ns;
+            }
+            float maxFwd = GetTuningFloat(tuning, TuningMaxSpeedOff, 30f)
+                * GetTuningFloat(tuning, TuningBoostSpeedFactorOff, 1.3f);
+            float maxRev = GetTuningFloat(tuning, TuningReverseMaxSpeedOff, 6f);
+            if (speed > maxFwd) speed = maxFwd;
+            if (speed < -maxRev) speed = -maxRev;
         }
 
         private float ChargeTimeSafe()

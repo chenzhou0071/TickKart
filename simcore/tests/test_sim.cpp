@@ -599,6 +599,64 @@ TEST(Vehicle, CarCollisionSideImpactDeflectsApart) {
     EXPECT_LT(std::fabs(k[0].slip), 0.35f);  // 侧滑偏转自然回正衰减
 }
 
+TEST(Vehicle, CarCollisionSweptCatchesHighSpeedGlancing) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
+    // 高速浅擦边隧穿：两车 30 m/s 对向，相对步长 2.0m，擦边距 b=2.3m。
+    // 弦长 2*sqrt(2.4²-2.3²)≈1.37m < 2.0m，步初/步末距圆心均 ≈2.508m > 2.4m，
+    // 旧静态重叠判定会漏检；扫掠圆应在帧内接触并减速/分离。
+    KartState k[2] = {MakeKart(0.f, 0.f, -1.5707964f, 30.f, 0), MakeKart(-1.0f, 2.3f, 1.5707964f, 30.f, 1)};
+    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    float gap = std::hypot(k[1].x - k[0].x, k[1].z - k[0].z);
+    EXPECT_GE(gap, 2.4f - 1e-3f);
+    EXPECT_GT(k[1].x - k[0].x, 0.f);             // 未互换左右（无隧穿）
+    EXPECT_LT(k[0].speed, 30.f * 0.85f + 0.1f);  // 双方 ×CAR_LOSS 并受回弹冲量
+    EXPECT_LT(k[1].speed, 30.f * 0.85f + 0.1f);
+    // 后续 tick 两车分开且不再重叠
+    float gap0 = gap;
+    ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+    EXPECT_GE(std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), gap0 - 1e-3f);
+    EXPECT_GE(std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), 2.4f - 1e-3f);
+}
+
+TEST(Vehicle, CarCollisionSweptRadiusConsistentNoGhostHit) {
+    auto track = MakeSquareTrack(500.f);
+    Tuning t = MakeTuning();
+    KartInput in[2] = {{0.f, 0.f, 0.f, 0}, {0.f, 0.f, 0.f, 0}};
+    KartInput in0{0.f, 0.f, 0.f, 0};
+    // 最近距离 2.9m：大于 min_d=2.4 而小于旧口径混用时的判定半径 ~3.38m → 不应触发幽灵碰撞
+    {
+        KartState k[2] = {MakeKart(0.f, 0.f, -1.5707964f, 30.f, 0), MakeKart(-1.0f, 2.9f, 1.5707964f, 30.f, 1)};
+        KartState ref0 = k[0], ref1 = k[1];
+        ASSERT_EQ(sim_step(&ref0, 1, &in0, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        ASSERT_EQ(sim_step(&ref1, 1, &in0, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        EXPECT_NEAR(k[0].x, ref0.x, 1e-5f);
+        EXPECT_NEAR(k[0].z, ref0.z, 1e-5f);
+        EXPECT_NEAR(k[1].x, ref1.x, 1e-5f);
+        EXPECT_NEAR(k[1].z, ref1.z, 1e-5f);
+        EXPECT_NEAR(k[0].speed, ref0.speed, 1e-6f);
+        EXPECT_NEAR(k[1].speed, ref1.speed, 1e-6f);
+        EXPECT_NEAR(k[0].speed, 30.f - 1.5f / 30.f, 1e-4f);
+    }
+    // 最近距离 2.45m：大于 min_d=2.4（步末不重叠），且大于扫掠进入半径 2.38 → 不触发
+    {
+        KartState k[2] = {MakeKart(0.f, 0.f, -1.5707964f, 30.f, 0), MakeKart(-1.0f, 2.45f, 1.5707964f, 30.f, 1)};
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        EXPECT_GT(k[0].speed, 29.9f);
+        EXPECT_GT(k[1].speed, 29.9f);
+    }
+    // 最近距离 2.35m：介于 sweep_enter_r=2.38 与 min_d=2.4 之间，步末不重叠但扫掠命中
+    {
+        KartState k[2] = {MakeKart(0.f, 0.f, -1.5707964f, 30.f, 0), MakeKart(-1.0f, 2.35f, 1.5707964f, 30.f, 1)};
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        EXPECT_GE(std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), 2.4f - 1e-3f);
+        EXPECT_LT(k[0].speed, 30.f * 0.85f + 0.1f);
+        EXPECT_LT(k[1].speed, 30.f * 0.85f + 0.1f);
+    }
+}
+
 TEST(Vehicle, HiddenKartSkipsCollisionAndKeepsFlag) {
     auto track = MakeSquareTrack(500.f);
     Tuning t = MakeTuning();
@@ -900,6 +958,14 @@ TEST(ItemPhysics, HitKartSkipsCarCollisionDuringSpinAndStun) {
         EXPECT_NEAR(1.f, std::hypot(k[1].x - k[0].x, k[1].z - k[0].z), 1e-5f);
         EXPECT_NEAR(k[0].z, 0.f, 1e-6f);
         EXPECT_NEAR(k[1].z, 1.f, 1e-6f);
+    }
+    // 扫掠路径同样跳过受击窗口：高速擦边布局（同 CarCollisionSweptCatchesHighSpeedGlancing）不触发
+    {
+        KartState k[2] = {MakeKart(0.f, 0.f, -1.5707964f, 30.f, 0), MakeKart(-1.0f, 2.3f, 1.5707964f, 30.f, 1)};
+        k[1].spin_t = 0.5f;
+        ASSERT_EQ(sim_step(k, 2, in, track.data(), (int)track.size(), &t, 1.f / 30.f), 0);
+        EXPECT_GT(k[0].speed, 29.5f);
+        EXPECT_GT(k[1].speed, 29.5f);
     }
 }
 

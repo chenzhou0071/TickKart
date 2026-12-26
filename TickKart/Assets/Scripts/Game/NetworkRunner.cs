@@ -184,6 +184,16 @@ namespace TickKart.Game
         private byte[] _trackBlob;
         private TrackData _trackBlobFor;
         private readonly SnapshotBuffer.SampledKart[] _followSample = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
+        private readonly SnapshotBuffer.KartKin[] _latestKin = new SnapshotBuffer.KartKin[SnapshotBuffer.MaxKarts];
+        private bool _netWarnFrame;
+        // 对手呈现平滑（预测/Follow 统一时间轴路径）：差分速度前馈 + 向采样目标指数收敛；观战/回退路径直接对齐
+        private const float OppSmoothTauSec = 0.09f;
+        private const float OppSnapDist = 2.5f;
+        private readonly float[] _oppSmoothX = new float[SnapshotBuffer.MaxKarts];
+        private readonly float[] _oppSmoothZ = new float[SnapshotBuffer.MaxKarts];
+        private readonly float[] _oppSmoothYaw = new float[SnapshotBuffer.MaxKarts];
+        private readonly bool[] _oppSmoothValid = new bool[SnapshotBuffer.MaxKarts];
+        private readonly double[] _oppSmoothLastNow = new double[SnapshotBuffer.MaxKarts];
         private float _lastSelfDisplayX;
         private float _lastSelfDisplayZ;
         // 连续有效 lead：预测推进目标与显示 tick 共用同一连续值，指数平滑追踪 NetClock.LeadTicks；
@@ -194,6 +204,16 @@ namespace TickKart.Game
         private bool _effLeadInit;
         private double _effLeadLastNow;
         private readonly List<double> _hardCorrTimes = new List<double>(8);
+
+        // 方案3：高速接近短暂切 Follow（本地检测状态机；原因位在 Predictor.ProximityFollow）
+        private const double ProxMinHoldSec = 0.2;   // 进入后最短保持（防一两帧抖动即退出）
+        private const double ProxClearHoldSec = 0.2; // Follow 中威胁消失并持续该时长才释放原因位
+        private const double ProxMaxHoldSec = 0.8;   // 最大保持上限（兜底强制释放，防冻结状态过久）
+        private const double ProxCooldownSec = 0.3;  // 释放后冷却，避免同一次接触反复进出
+        private bool _proxFollowActive;
+        private double _proxEnterAt;
+        private double _proxClearSince = -1.0;
+        private double _proxCooldownUntil;
 
         // S4：本机统一视图 + 网络统计面板（NetStatsModel 每帧填充，F1 开关）
         private struct SelfView
@@ -369,6 +389,7 @@ namespace TickKart.Game
             {
                 if (_spectating && !_raceOver) HandleSpectateMouse();
                 UpdateInput(now);
+                UpdateProximityFollow(now);
                 RefreshSelfView(now);
                 UpdateRacers(now);
                 LogStatus(now);
@@ -1106,6 +1127,7 @@ namespace TickKart.Game
                     _predictor.MarkOff();
                     _predictorEnabled = false;
                     _netClock.Reset();
+                    ResetProximityState();
                 }
                 else
                 {
@@ -1146,6 +1168,8 @@ namespace TickKart.Game
             _sampledCount = 0;
             _latestTick = 0;
             _latestKarts = null;
+            Array.Clear(_latestKin, 0, _latestKin.Length);
+            _netWarnFrame = false;
             ClearItemWorld();
             _sawSnapshot = false;
             _buf.Clear();
@@ -1168,6 +1192,7 @@ namespace TickKart.Game
             _warnFrames = 0;
             _lastKartCount = 0;
             Array.Clear(_prevValid, 0, _prevValid.Length);
+            ResetOppSmooth();
             _input.Reset();
             _pilot?.Reset();
             _selfFinished = false;
@@ -1183,6 +1208,7 @@ namespace TickKart.Game
             _resultsWaitDeadline = 0;
             _lastSelfDisplayX = 0f;
             _lastSelfDisplayZ = 0f;
+            ResetProximityState();
             if (spectator || slot < 0 || _track == null || slot >= _track.Spawns.Count)
             {
                 // 观战 / 无赛道 / 无有效槽位：不启用预测器
@@ -1520,12 +1546,122 @@ namespace TickKart.Game
             _udp.SendInput(now, ticks, steer, thr, brk, btn);
         }
 
+        /// <summary>EnterFollow 交接：按本机 delay-0 采样位置调 Predictor.OnEnterFollowHandoff，返回新显示位置。</summary>
+        private void EnterFollowHandoff(double serverTime, float oldX, float oldZ, out float newX, out float newZ)
+        {
+            newX = oldX;
+            newZ = oldZ;
+            int fn = _buf.SampleServerTime(serverTime, _followSample, SnapshotBuffer.PredictionExtrapolateSec);
+            for (int i = 0; i < fn && i < _followSample.Length; i++)
+            {
+                if (_followSample[i].Id == (byte)_slot)
+                {
+                    newX = _followSample[i].X;
+                    newZ = _followSample[i].Z;
+                    break;
+                }
+            }
+            _predictor.OnEnterFollowHandoff(oldX, oldZ, newX, newZ);
+        }
+
+        /// <summary>清空方案3 接近 Follow 状态机（开赛/清理/切观战）。</summary>
+        private void ResetProximityState()
+        {
+            _proxFollowActive = false;
+            _proxEnterAt = 0.0;
+            _proxClearSince = -1.0;
+            _proxCooldownUntil = 0.0;
+        }
+
+        /// <summary>
+        /// 方案3：高速接近检测与短暂 Follow 衔接（每帧 UpdateInput 后、RefreshSelfView 前调用）。
+        /// Predict：预测前沿位置/速度 + 对方最新快照外推扫掠圆，命中高速接近即切入 Follow（复用 EnterFollow 交接）；
+        /// 本机接近 Follow 期间：用 delay-0 本机视图（est 时刻）与对方外推复核威胁，满足最短保持且威胁消失
+        /// 持续 ProxClearHoldSec（或到 ProxMaxHoldSec 上限）后释放原因位，实际退出由下一帧无受击位快照的
+        /// ExitFollow 现有路径完成（含重放与退出交接）。
+        /// </summary>
+        private void UpdateProximityFollow(double now)
+        {
+            bool canRun = _predictorEnabled && !_spectating && !_raceOver && !_selfFinished
+                && !_predAbandoned && _netClock.Synced && _predictor.Synced
+                && _predictor.Mode != PredictorMode.Off
+                && _sawSnapshot && _latestKarts != null && _latestTick != 0;
+            if (!canRun)
+            {
+                if (_proxFollowActive || _predictor.ProximityFollow) _predictor.SetProximityThreat(false);
+                _proxFollowActive = false;
+                _proxClearSince = -1.0;
+                return;
+            }
+
+            if (_proxFollowActive)
+            {
+                if (!_predictor.ProximityFollow)
+                {
+                    // 原因位被外部清理（MarkOff/Init 等）
+                    _proxFollowActive = false;
+                    _proxClearSince = -1.0;
+                    return;
+                }
+                bool threat = false;
+                if (_selfView.Valid && !_selfView.FromPredict)
+                {
+                    float selfX = _selfView.X - _predictor.FollowOffX;
+                    float selfZ = _selfView.Z - _predictor.FollowOffZ;
+                    float svx = (float)Math.Sin(_selfView.Yaw) * _selfView.Speed;
+                    float svz = (float)Math.Cos(_selfView.Yaw) * _selfView.Speed;
+                    double estTick = _netClock.EstimatedServerTime(now) / NetClock.TickDt;
+                    ProximityDetector.Threat th = ProximityDetector.Evaluate(selfX, selfZ, svx, svz,
+                        estTick, _latestTick, _latestKarts, _slot, _latestKin);
+                    threat = th.Active;
+                }
+                if (threat) _proxClearSince = -1.0;
+                else if (_proxClearSince < 0.0) _proxClearSince = now;
+
+                double held = now - _proxEnterAt;
+                bool release = held >= ProxMaxHoldSec
+                    || (held >= ProxMinHoldSec && _proxClearSince >= 0.0 && now - _proxClearSince >= ProxClearHoldSec);
+                if (release)
+                {
+                    _predictor.SetProximityThreat(false);
+                    _proxFollowActive = false;
+                    _proxClearSince = -1.0;
+                    _proxCooldownUntil = now + ProxCooldownSec;
+                    Log(string.Format(CultureInfo.InvariantCulture,
+                        "[TK] PRED_FOLLOW release=prox hold={0:F2}s", held));
+                }
+                return;
+            }
+
+            // 仅 Predict（服务器受击 Follow 不叠加接近原因）且不在释放冷却期内检测进入
+            if (_predictor.Mode != PredictorMode.Predict || now < _proxCooldownUntil) return;
+
+            _predictor.GetVelocity(out float vx, out float vz);
+            ProximityDetector.Threat enter = ProximityDetector.Evaluate(_predictor.X, _predictor.Z, vx, vz,
+                (double)_predictor.CurTick, _latestTick, _latestKarts, _slot, _latestKin);
+            if (!enter.Active) return;
+            if (!_predictor.SetProximityThreat(true)) return;
+
+            float oldX = _lastSelfDisplayX;
+            float oldZ = _lastSelfDisplayZ;
+            EnterFollowHandoff(_netClock.EstimatedServerTime(now), oldX, oldZ, out float newX, out float newZ);
+            float hx = oldX - newX;
+            float hz = oldZ - newZ;
+            _proxFollowActive = true;
+            _proxEnterAt = now;
+            _proxClearSince = -1.0;
+            Log(string.Format(CultureInfo.InvariantCulture,
+                "[TK] PRED_FOLLOW enter=1 tick={0} snap={1:0.00}m reason=prox opp={2} close={3:0.0} ttc={4:0.00}s",
+                _latestTick, Math.Sqrt((double)hx * hx + (double)hz * hz), enter.OppId, enter.ClosingSpeed, enter.Ttc));
+        }
+
         private void HandleSnapshot(uint tick, Protocol.KartState[] karts, ushort boxMask,
             Protocol.SnapshotMissile[] missiles, Protocol.SnapshotBanana[] bananas, double localNow, uint seq, uint ack)
         {
             if (!_raceActive) return;
             if (_buf.Push(tick, karts, localNow, _udp.RttSec))
             {
+                _buf.CopyLatestKinematics(_latestKin);
                 // 下行缺口统计（spec §7.2：所有被接受的快照；首帧仅设基准不计缺口）
                 if (_dlPrevTick != 0)
                 {
@@ -1537,6 +1673,7 @@ namespace TickKart.Game
                 if (_predictorEnabled && !_spectating)
                 {
                     _netClock.OnSnapshot(tick, localNow, _udp.RttSec);
+                    _predictor.SetOpponentSnapshot(karts, tick, _latestKin);
                     Protocol.KartState self = default;
                     bool haveSelf = false;
                     if (_slot >= 0 && karts != null)
@@ -1575,21 +1712,11 @@ namespace TickKart.Game
                                     break;
                                 case Predictor.SnapshotResult.EnterFollow:
                                 {
-                                    float newX = _lastSelfDisplayX;
-                                    float newZ = _lastSelfDisplayZ;
-                                    int fn = _buf.SampleServerTime(_netClock.EstimatedServerTime(localNow), _followSample);
-                                    for (int i = 0; i < fn && i < _followSample.Length; i++)
-                                    {
-                                        if (_followSample[i].Id == (byte)_slot)
-                                        {
-                                            newX = _followSample[i].X;
-                                            newZ = _followSample[i].Z;
-                                            break;
-                                        }
-                                    }
-                                    _predictor.OnEnterFollowHandoff(_lastSelfDisplayX, _lastSelfDisplayZ, newX, newZ);
-                                    float hx = _lastSelfDisplayX - newX;
-                                    float hz = _lastSelfDisplayZ - newZ;
+                                    float oldX = _lastSelfDisplayX;
+                                    float oldZ = _lastSelfDisplayZ;
+                                    EnterFollowHandoff(_netClock.EstimatedServerTime(localNow), oldX, oldZ, out float newX, out float newZ);
+                                    float hx = oldX - newX;
+                                    float hz = oldZ - newZ;
                                     Log(string.Format(CultureInfo.InvariantCulture,
                                         "[TK] PRED_FOLLOW enter=1 tick={0} snap={1:0.00}m",
                                         tick, Math.Sqrt((double)hx * hx + (double)hz * hz)));
@@ -1718,19 +1845,13 @@ namespace TickKart.Game
             }
             if (predDisplay)
             {
-                // 显示插值：displayTick = 估算服务器连续 tick + _effLead − 1；与 UpdateInput 的预测目标
-                // floor(est/TickDt + _effLead) 共用同一连续有效 lead，显示始终落在预测状态环 [CurTick−1, CurTick)
-                // 内按小数相位插值，消除 30Hz 离散步进抖动；lead 升降只经 _effLead 平滑过渡，不越过前沿、不阶梯跳。
+                // 统一呈现时间轴 P = est：显示时刻直接取估算服务器时间（不再叠加 _effLead − 1 领先帧），
+                // 与对手 SampleServerTime(est) / Follow 采样处于同一时刻；预测前沿仍领先 est lead 帧供回滚重放。
+                // est/dt 始终落在预测状态环 [CurTick−(Capacity−1), CurTick) 内按小数相位插值，消除 30Hz 离散步进抖动。
                 double displayTick = 0.0;
                 if (_netClock.Synced)
                 {
-                    if (!_effLeadInit)
-                    {
-                        _effLeadInit = true;
-                        _effLead = _netClock.LeadTicks;
-                        _effLeadLastNow = now;
-                    }
-                    displayTick = _netClock.EstimatedServerTime(now) / NetClock.TickDt + _effLead - 1.0;
+                    displayTick = _netClock.EstimatedServerTime(now) / NetClock.TickDt;
                 }
                 _predictor.SampleDisplayAt(displayTick, out float dispX, out float dispZ, out float dispYaw);
                 _selfView.Valid = true;
@@ -1748,7 +1869,7 @@ namespace TickKart.Game
             {
                 SnapshotBuffer.SampledKart k = default;
                 bool found = false;
-                int n = _buf.SampleServerTime(_netClock.EstimatedServerTime(now), _followSample);
+                int n = _buf.SampleServerTime(_netClock.EstimatedServerTime(now), _followSample, SnapshotBuffer.PredictionExtrapolateSec);
                 for (int i = 0; i < n && i < _followSample.Length; i++)
                 {
                     if (_followSample[i].Id == (byte)_slot)
@@ -1795,14 +1916,91 @@ namespace TickKart.Game
             }
         }
 
+        private bool IsPredictPresentation()
+        {
+            return _predictorEnabled && !_spectating && !_selfFinished && !_raceOver
+                && _predictor.Synced
+                && (_predictor.Mode == PredictorMode.Predict || _predictor.Mode == PredictorMode.Follow);
+        }
+
+        private void ResetOppSmooth()
+        {
+            Array.Clear(_oppSmoothValid, 0, _oppSmoothValid.Length);
+            Array.Clear(_oppSmoothLastNow, 0, _oppSmoothLastNow.Length);
+        }
+
+        private void ApplyOpponentSmooth(int id, double now, ref SnapshotBuffer.SampledKart k,
+            out float drawX, out float drawZ, out float drawYaw)
+        {
+            drawX = k.X;
+            drawZ = k.Z;
+            drawYaw = k.Yaw;
+            if (id < 0 || id >= SnapshotBuffer.MaxKarts) return;
+            float dx = k.X - _oppSmoothX[id];
+            float dz = k.Z - _oppSmoothZ[id];
+            if (!_oppSmoothValid[id] || dx * dx + dz * dz > OppSnapDist * OppSnapDist)
+            {
+                // 首次 / 隐藏后恢复 / 大幅瞬移（回滚或长丢包恢复）：直接对齐，避免长距离滑移
+                _oppSmoothX[id] = k.X;
+                _oppSmoothZ[id] = k.Z;
+                _oppSmoothYaw[id] = k.Yaw;
+                _oppSmoothValid[id] = true;
+                _oppSmoothLastNow[id] = now;
+                return;
+            }
+            double dtD = now - _oppSmoothLastNow[id];
+            _oppSmoothLastNow[id] = now;
+            if (dtD < 0.0) dtD = 0.0;
+            if (dtD > 0.1) dtD = 0.1;
+            float dt = (float)dtD;
+            if (dt <= 0f)
+            {
+                drawX = _oppSmoothX[id];
+                drawZ = _oppSmoothZ[id];
+                drawYaw = _oppSmoothYaw[id];
+                return;
+            }
+            // 差分速度/角速度前馈 + 向采样目标指数收敛（tau=OppSmoothTauSec）
+            float predX = _oppSmoothX[id] + k.Vx * dt;
+            float predZ = _oppSmoothZ[id] + k.Vz * dt;
+            float predYaw = _oppSmoothYaw[id] + k.YawRate * dt;
+            float beta = 1f - (float)Math.Exp(-dt / OppSmoothTauSec);
+            float nx = predX + (k.X - predX) * beta;
+            float nz = predZ + (k.Z - predZ) * beta;
+            float ny = predYaw + Predictor.YawDelta(predYaw, k.Yaw) * beta;
+            _oppSmoothX[id] = nx;
+            _oppSmoothZ[id] = nz;
+            _oppSmoothYaw[id] = ny;
+            drawX = nx;
+            drawZ = nz;
+            drawYaw = ny;
+        }
+
         private void UpdateRacers(double now)
         {
             if (_buf.Count == 0)
             {
                 _sampledCount = 0;
+                _netWarnFrame = true;
                 return;
             }
-            int n = _buf.Sample(now, _sampled);
+            bool predPres = IsPredictPresentation();
+            int n;
+            bool warn;
+            if (predPres)
+            {
+                // 统一呈现时间轴 P = est：对手/本机 Follow 同轴采样；外推上限 0.4s 与 Predictor 对齐
+                double est = _netClock.EstimatedServerTime(now);
+                n = _buf.SampleServerTime(est, _sampled, SnapshotBuffer.PredictionExtrapolateSec, out bool freezeBeyond);
+                warn = freezeBeyond;
+            }
+            else
+            {
+                n = _buf.Sample(now, _sampled);
+                warn = _buf.NetworkWarning;
+                ResetOppSmooth();
+            }
+            _netWarnFrame = warn;
             if (n <= 0)
             {
                 _sampledCount = 0;
@@ -1811,11 +2009,10 @@ namespace TickKart.Game
             _sampledCount = n;
             _lastKartCount = n;
             if (_spectating) EnsureSpectateTarget();
-            bool warn = _buf.NetworkWarning;
             for (int id = 0; id < n; id++)
             {
                 SnapshotBuffer.SampledKart k = _sampled[id];
-                // S4：本机统一视图（预测/Follow）驱动 KartView，其他车走原插值路径
+                // S4：本机统一视图（预测/Follow）驱动 KartView，其他车走统一时间轴/回退采样
                 if (!_spectating && id == _slot && _selfView.Valid)
                 {
                     EnsureRacer((byte)id);
@@ -1850,21 +2047,26 @@ namespace TickKart.Game
                 KartView r = _racers[id];
                 if (r == null) continue;
                 if (!r.gameObject.activeSelf) r.gameObject.SetActive(true);
-                r.Apply(k.X, k.Y, k.Z, k.Yaw, k.Speed, k.Extrapolated, k.DriftState, k.Flags, k.DriftCharge);
+                float drawX = k.X, drawZ = k.Z, drawYaw = k.Yaw;
+                if (predPres)
+                {
+                    ApplyOpponentSmooth(id, now, ref k, out drawX, out drawZ, out drawYaw);
+                }
+                r.Apply(drawX, k.Y, drawZ, drawYaw, k.Speed, k.Extrapolated, k.DriftState, k.Flags, k.DriftCharge);
 
                 // 平滑度统计：逐渲染帧位移/转角（验收用）
-                var pos = new Vector3(k.X, k.Y, k.Z);
+                var pos = new Vector3(drawX, k.Y, drawZ);
                 if (_prevValid[id])
                 {
                     float step = Vector3.Distance(_prevPos[id], pos);
                     if (step > _maxStep) _maxStep = step;
                     if (step > _winMaxStep) _winMaxStep = step;
-                    float dyaw = Mathf.Abs(Mathf.DeltaAngle(_prevYaw[id] * Mathf.Rad2Deg, k.Yaw * Mathf.Rad2Deg));
+                    float dyaw = Mathf.Abs(Mathf.DeltaAngle(_prevYaw[id] * Mathf.Rad2Deg, drawYaw * Mathf.Rad2Deg));
                     if (dyaw > _maxYawStepDeg) _maxYawStepDeg = dyaw;
                     if (dyaw > _winMaxYawStepDeg) _winMaxYawStepDeg = dyaw;
                 }
                 _prevPos[id] = pos;
-                _prevYaw[id] = k.Yaw;
+                _prevYaw[id] = drawYaw;
                 _prevValid[id] = true;
                 if (k.Extrapolated) _extrapFrames++;
             }
@@ -1896,6 +2098,7 @@ namespace TickKart.Game
         private void HideRacer(int slot)
         {
             _prevValid[slot] = false;
+            if (slot >= 0 && slot < SnapshotBuffer.MaxKarts) _oppSmoothValid[slot] = false;
             KartView r = _racers[slot];
             if (r != null && r.gameObject.activeSelf) r.gameObject.SetActive(false);
         }
@@ -1956,9 +2159,13 @@ namespace TickKart.Game
             _predictor.MarkOff();
             _predictorEnabled = false;
             _predAbandoned = false;
+            ResetProximityState();
             _histCount = 0;
             _selfView.Valid = false;
             _selfView.FromPredict = false;
+            Array.Clear(_latestKin, 0, _latestKin.Length);
+            ResetOppSmooth();
+            _netWarnFrame = false;
             _effLead = 0.0;
             _effLeadInit = false;
             _effLeadLastNow = 0.0;
@@ -2121,7 +2328,7 @@ namespace TickKart.Game
             hm.SpectateWaitResults = _raceActive && !_raceOver && _resultsWaitCoast && _spectating;
             if (_raceActive)
             {
-                bool warn = _sampledCount > 0 && _buf.NetworkWarning && !_raceOver;
+                bool warn = _sampledCount > 0 && _netWarnFrame && !_raceOver;
                 hm.NetworkWarning = warn;
                 hm.WaitingForData = _sampledCount == 0 || warn;
                 hm.StatusText = warn ? "网络不稳定：等待数据..." : (_sampledCount == 0 && !_raceOver ? "等待数据..." : "");

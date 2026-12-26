@@ -17,6 +17,7 @@ constexpr uint8_t FLAG_HIDDEN = 8u;  // bit3：完赛隐藏（不参与车车碰
 constexpr uint8_t FLAG_SPIN = 0x10u; // bit4：香蕉失控中（spin_t > 0）
 constexpr uint8_t FLAG_SLOW = 0x20u; // bit5：减速中（slow_t > 0）
 constexpr uint8_t FLAG_STUN = 0x40u; // bit6：导弹晕眩中（spin_t < 0）
+constexpr int MAX_SWEEP_KARTS = 16;  // 扫掠检测需保存每车 tick 起点；超出则退化为静态判定
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -292,16 +293,33 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
     const TrackHeader* th = reinterpret_cast<const TrackHeader*>(track_blob);
     const float half_width = th->road_width * 0.5f;
 
+    // 扫掠圆需要每车本 tick 的起点位置（step_one 前）
+    const bool can_sweep = count <= MAX_SWEEP_KARTS;
+    float prev_x[MAX_SWEEP_KARTS] = {};
+    float prev_z[MAX_SWEEP_KARTS] = {};
+    if (can_sweep) {
+        for (int i = 0; i < count; ++i) {
+            prev_x[i] = karts[i].x;
+            prev_z[i] = karts[i].z;
+        }
+    }
+
     for (int i = 0; i < count; ++i) {
         step_one(karts[i], inputs[i], track_blob, track_len, half_width, *tuning, dt);
     }
 
     // 5) 车车碰撞：i<j 按槽位升序两两配对，每对一次；
     //    flags bit3（完赛隐藏）的车不参与碰撞，套圈时不会挡住仍在比赛的其他车。
-    //    重叠时沿法线等量分离，并按法线接近速度施加回弹冲量：前/后撞改速度标量（后车被弹慢、前车被顶快、
+    //    步末重叠时沿法线等量分离，并按法线接近速度施加回弹冲量：前/后撞改速度标量（后车被弹慢、前车被顶快、
     //    对撞反弹倒车），侧撞借 slip 侧滑偏转弹开（随后按正常回正衰减）；双方同时 ×CAR_LOSS 减速。
+    //    连续检测（扫掠圆）：步末不重叠时，再用本 tick 起点→终点的相对位移线段与半径 min_d 的圆求交；
+    //    高速浅擦边前后两个采样点都可能落在圆外（30Hz 离散隧穿），命中则按进入点法线分离并施加同一套响应。
     const float min_d = 2.f * tuning->CAR_RADIUS;
+    const float min_d2 = min_d * min_d;
     const float bounce = 0.9f;  // 法线回弹冲量系数（接近速度的 90%）
+    float sweep_enter_r = min_d - 0.02f;  // 擦入余量：相切/极浅擦过不触发
+    if (sweep_enter_r < 0.f) sweep_enter_r = 0.f;
+    const float sweep_enter_r2 = sweep_enter_r * sweep_enter_r;
     for (int i = 0; i < count; ++i) {
         if (karts[i].flags & FLAG_HIDDEN) continue;
         if (karts[i].spin_t != 0.f) continue;  // 受击窗口（香蕉失控/导弹晕眩）无碰撞
@@ -311,32 +329,72 @@ extern "C" int sim_step(KartState* karts, int count, const KartInput* inputs,
             float dx = karts[j].x - karts[i].x;
             float dz = karts[j].z - karts[i].z;
             float d2 = dx * dx + dz * dz;
-            if (d2 >= min_d * min_d) continue;
             const float yi = karts[i].yaw - karts[i].slip;
             const float yj = karts[j].yaw - karts[j].slip;
             const float vix = std::sin(yi) * karts[i].speed;
             const float viz = std::cos(yi) * karts[i].speed;
             const float vjx = std::sin(yj) * karts[j].speed;
             const float vjz = std::cos(yj) * karts[j].speed;
-            float d = std::sqrt(d2);
+            bool hit = false;
             float nx = 1.f, nz = 0.f;
-            if (d > 1e-6f) {
-                nx = dx / d;
-                nz = dz / d;
-            } else {
-                // 完全重叠：优先沿相对速度方向分离（相对速度也为 0 时退回固定 (1,0)）
-                float rvx = vix - vjx, rvz = viz - vjz;
-                float rv = std::sqrt(rvx * rvx + rvz * rvz);
-                if (rv > 1e-6f) {
-                    nx = rvx / rv;
-                    nz = rvz / rv;
+            if (d2 < min_d2) {
+                // 步末重叠：沿步末连线法线分离（完全重叠时优先沿相对速度方向，相对速度为 0 退回 (1,0)）
+                hit = true;
+                float d = std::sqrt(d2);
+                if (d > 1e-6f) {
+                    nx = dx / d;
+                    nz = dz / d;
+                } else {
+                    float rvx = vix - vjx, rvz = viz - vjz;
+                    float rv = std::sqrt(rvx * rvx + rvz * rvz);
+                    if (rv > 1e-6f) {
+                        nx = rvx / rv;
+                        nz = rvz / rv;
+                    }
+                }
+            } else if (can_sweep) {
+                // 步末不重叠：扫掠圆检查帧内隧穿；步初已重叠（上一 tick 处理过/正在分离）不再重复扫掠
+                float p0x = prev_x[j] - prev_x[i];
+                float p0z = prev_z[j] - prev_z[i];
+                float d02 = p0x * p0x + p0z * p0z;
+                if (d02 >= min_d2) {
+                    float vx = dx - p0x;
+                    float vz = dz - p0z;
+                    float a = vx * vx + vz * vz;
+                    float b = p0x * vx + p0z * vz;
+                    if (a > 1e-8f && b < 0.f) {  // b<0：相对距离正在缩小
+                        // 统一以进入半径 sweep_enter_r 求交：a·t² + 2b·t + c = 0，
+                        // c = |p0|² - r²；d02 >= min_d2 > r² 保证步初在圆外（c > 0）。
+                        float c = d02 - sweep_enter_r2;
+                        float disc = b * b - a * c;
+                        if (disc >= 0.f) {  // 最近距离 <= 进入半径
+                            float t = (-b - std::sqrt(disc)) / a;  // 进入圆的最早参数
+                            if (t >= 0.f && t < 1.f) {
+                                float cxp = p0x + t * vx;
+                                float czp = p0z + t * vz;
+                                float cl = std::sqrt(cxp * cxp + czp * czp);
+                                if (cl > 1e-6f) {
+                                    nx = cxp / cl;
+                                    nz = czp / cl;
+                                    hit = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            float push = (min_d - d) * 0.5f;
-            karts[i].x -= nx * push;
-            karts[i].z -= nz * push;
-            karts[j].x += nx * push;
-            karts[j].z += nz * push;
+            if (!hit) continue;
+            // 统一分离：把步末相对位置在法线上的投影推到 min_d。
+            // 静态重叠时 proj=d、sep=min_d-d，与原「重叠量各推一半」等价；扫掠时按进入点法线分离。
+            float proj = dx * nx + dz * nz;
+            float sep = min_d - proj;
+            if (sep > 1e-6f) {
+                float push = sep * 0.5f;
+                karts[i].x -= nx * push;
+                karts[i].z -= nz * push;
+                karts[j].x += nx * push;
+                karts[j].z += nz * push;
+            }
             karts[i].speed *= tuning->CAR_LOSS;
             karts[j].speed *= tuning->CAR_LOSS;
             // 法线接近速度（>0 表示相互靠近）；冲量 i 受 -n、j 受 +n

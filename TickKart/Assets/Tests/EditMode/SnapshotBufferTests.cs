@@ -281,5 +281,158 @@ namespace TickKart.EditModeTests
             Assert.AreEqual(warning, buf.NetworkWarning);
             Assert.AreEqual(lastRender, buf.LastRenderTime);
         }
+
+        // ---------- 运动学差分 / 外推上限 / CopyLatestKinematics ----------
+
+        // 两帧差分估计世界速度与角速度（含漂移滑角）；外推用差分速度并按角速度做圆弧近似
+        [Test]
+        public void ExtrapolatesWithDifferentialKinematicsAndYawRate()
+        {
+            var buf = new SnapshotBuffer();
+            const float rtt = 0.04f;
+            buf.Push(10, new[] { Kart(0, 0f, 0f, 0f, 30f) }, 1.0, rtt);
+            // dt = 1/30s：Vx = 1/(1/30) = 30，Vz = 0.5/(1/30) = 15，YawRate = 0.1/(1/30) = 3
+            buf.Push(11, new[] { Kart(0, 1f, 0.5f, 0.1f, 30f) }, 1.0 + 1f / 30f, rtt);
+
+            var sampled = new SnapshotBuffer.SampledKart[4];
+            int n = buf.SampleServerTime(11.0 / 30.0 + 0.05, sampled,
+                SnapshotBuffer.PredictionExtrapolateSec, out bool freezeBeyond);
+            Assert.AreEqual(1, n);
+            Assert.IsFalse(freezeBeyond);
+            Assert.IsTrue(sampled[0].Extrapolated);
+            float c = UnityEngine.Mathf.Cos(0.075f);
+            float s = UnityEngine.Mathf.Sin(0.075f);
+            Assert.AreEqual(1f + (30f * c + 15f * s) * 0.05f, sampled[0].X, 1e-3f);
+            Assert.AreEqual(0.5f + (15f * c - 30f * s) * 0.05f, sampled[0].Z, 1e-3f);
+            Assert.AreEqual(0.25f, sampled[0].Yaw, 1e-4f);
+            Assert.AreEqual(30f, sampled[0].Vx, 1e-3f);
+            Assert.AreEqual(15f, sampled[0].Vz, 1e-3f);
+            Assert.AreEqual(3f, sampled[0].YawRate, 1e-3f);
+
+            // 插值帧携带两帧运动学的线性插值（首帧无前帧 → 回退 yaw×speed = (0,30,0)）
+            n = buf.SampleServerTime(10.5 / 30.0, sampled);
+            Assert.AreEqual(1, n);
+            Assert.IsFalse(sampled[0].Extrapolated);
+            Assert.AreEqual(15f, sampled[0].Vx, 1e-3f);
+            Assert.AreEqual(22.5f, sampled[0].Vz, 1e-3f);
+            Assert.AreEqual(1.5f, sampled[0].YawRate, 1e-3f);
+        }
+
+        // 间隔过大或隐藏帧不做差分，回退朝向×速度（YawRate=0）
+        [Test]
+        public void FallsBackToYawSpeedWhenGapTooLargeOrHidden()
+        {
+            var buf = new SnapshotBuffer();
+            const float rtt = 0.04f;
+            buf.Push(10, new[] { Kart(0, 0f, 0f, 0f, 30f) }, 1.0, rtt);
+            // 间隔 10 tick > KinMaxGapTicks(6) → 回退 yaw×speed
+            buf.Push(20, new[] { Kart(0, 1f, 1f, 0.5f, 20f) }, 1.5, rtt);
+            var sampled = new SnapshotBuffer.SampledKart[4];
+            buf.SampleServerTime(20.0 / 30.0 + 0.1, sampled, SnapshotBuffer.PredictionExtrapolateSec);
+            float vx = UnityEngine.Mathf.Sin(0.5f) * 20f;
+            float vz = UnityEngine.Mathf.Cos(0.5f) * 20f;
+            Assert.AreEqual(vx, sampled[0].Vx, 1e-3f);
+            Assert.AreEqual(vz, sampled[0].Vz, 1e-3f);
+            Assert.AreEqual(0f, sampled[0].YawRate);
+            Assert.AreEqual(1f + vx * 0.1f, sampled[0].X, 1e-3f);
+            Assert.AreEqual(1f + vz * 0.1f, sampled[0].Z, 1e-3f);
+            Assert.AreEqual(0.5f, sampled[0].Yaw, 1e-5f);
+
+            // 当前帧隐藏（0x08）→ 回退
+            var hidden = Kart(0, 2f, 2f, 1f, 10f);
+            hidden.Flags = 0x08;
+            buf.Push(21, new[] { hidden }, 1.5333, rtt);
+            buf.SampleServerTime(21.0 / 30.0 + 0.05, sampled, SnapshotBuffer.PredictionExtrapolateSec);
+            float hvx = UnityEngine.Mathf.Sin(1f) * 10f;
+            float hvz = UnityEngine.Mathf.Cos(1f) * 10f;
+            Assert.AreEqual(hvx, sampled[0].Vx, 1e-3f);
+            Assert.AreEqual(hvz, sampled[0].Vz, 1e-3f);
+            Assert.AreEqual(0f, sampled[0].YawRate);
+            Assert.AreEqual(2f + hvx * 0.05f, sampled[0].X, 1e-3f);
+            Assert.AreEqual(2f + hvz * 0.05f, sampled[0].Z, 1e-3f);
+
+            // 前一帧隐藏 → 同样回退
+            var visible = Kart(0, 3f, 3f, 1.2f, 10f);
+            buf.Push(22, new[] { visible }, 1.5667, rtt);
+            buf.SampleServerTime(22.0 / 30.0 + 0.05, sampled, SnapshotBuffer.PredictionExtrapolateSec);
+            Assert.AreEqual(UnityEngine.Mathf.Sin(1.2f) * 10f, sampled[0].Vx, 1e-3f);
+            Assert.AreEqual(UnityEngine.Mathf.Cos(1.2f) * 10f, sampled[0].Vz, 1e-3f);
+            Assert.AreEqual(0f, sampled[0].YawRate);
+        }
+
+        // CopyLatestKinematics：按 id 复制最新帧运动学，缺失槽位 Valid=false 并清旧值
+        [Test]
+        public void CopyLatestKinematicsCopiesByIdAndClearsStaleSlots()
+        {
+            var buf = new SnapshotBuffer();
+            const float rtt = 0.04f;
+            buf.Push(10, new[] { Kart(0, 0f, 0f, 0f, 30f) }, 1.0, rtt);
+            buf.Push(11, new[]
+            {
+                Kart(0, 1f, 0.5f, 0.1f, 30f),
+                Kart(2, 3f, 3f, 0.2f, 10f),
+            }, 1.0 + 1f / 30f, rtt);
+
+            var kin = new SnapshotBuffer.KartKin[SnapshotBuffer.MaxKarts];
+            kin[5] = new SnapshotBuffer.KartKin { Vx = 99f, Vz = 99f, YawRate = 9f, Valid = true };
+            Assert.IsTrue(buf.CopyLatestKinematics(kin));
+            // id0：与上一帧差分 → Vx=30, Vz=15, YawRate=3
+            Assert.IsTrue(kin[0].Valid);
+            Assert.AreEqual(30f, kin[0].Vx, 1e-3f);
+            Assert.AreEqual(15f, kin[0].Vz, 1e-3f);
+            Assert.AreEqual(3f, kin[0].YawRate, 1e-3f);
+            // id1：最新帧不存在 → 无效
+            Assert.IsFalse(kin[1].Valid);
+            // id2：上一帧不存在 → 回退 yaw×speed（Valid=true）
+            Assert.IsTrue(kin[2].Valid);
+            Assert.AreEqual(UnityEngine.Mathf.Sin(0.2f) * 10f, kin[2].Vx, 1e-3f);
+            Assert.AreEqual(UnityEngine.Mathf.Cos(0.2f) * 10f, kin[2].Vz, 1e-3f);
+            Assert.AreEqual(0f, kin[2].YawRate, 1e-5f);
+            // 旧值被清除
+            Assert.IsFalse(kin[5].Valid);
+            Assert.AreEqual(0f, kin[5].Vx);
+
+            // 空缓冲返回 false
+            var empty = new SnapshotBuffer();
+            Assert.IsFalse(empty.CopyLatestKinematics(kin));
+        }
+
+        // 自定义外推上限与 freezeBeyond（预测/Follow 路径传 PredictionExtrapolateSec=0.4s）
+        [Test]
+        public void SampleServerTimeRespectsCustomExtrapolationCapAndReportsFreeze()
+        {
+            var buf = new SnapshotBuffer();
+            buf.Push(10, new[] { Kart(0, 0f, 0f, 0f, 30f) }, 1.0, 0.04f);
+            double latest = 10.0 / 30.0;
+            var sampled = new SnapshotBuffer.SampledKart[4];
+
+            // gap 0.2s：默认 0.1s 上限 → 定格（freezeBeyond=true，位置=最新帧）
+            int n = buf.SampleServerTime(latest + 0.2, sampled, SnapshotBuffer.MaxExtrapolateSec, out bool freeze);
+            Assert.AreEqual(1, n);
+            Assert.IsTrue(freeze);
+            Assert.AreEqual(0f, sampled[0].Z, 1e-4f);
+            Assert.IsTrue(sampled[0].Extrapolated);
+            Assert.IsFalse(buf.NetworkWarning);
+
+            // 放宽到 0.4s → 正常外推 30*0.2=6m（freezeBeyond=false）
+            n = buf.SampleServerTime(latest + 0.2, sampled, SnapshotBuffer.PredictionExtrapolateSec, out freeze);
+            Assert.AreEqual(1, n);
+            Assert.IsFalse(freeze);
+            Assert.AreEqual(6f, sampled[0].Z, 1e-3f);
+            Assert.IsTrue(sampled[0].Extrapolated);
+
+            // gap 0.5s > 0.4s → 定格并置 freezeBeyond=true
+            n = buf.SampleServerTime(latest + 0.5, sampled, SnapshotBuffer.PredictionExtrapolateSec, out freeze);
+            Assert.AreEqual(1, n);
+            Assert.IsTrue(freeze);
+            Assert.AreEqual(0f, sampled[0].Z, 1e-4f);
+            Assert.IsTrue(sampled[0].Extrapolated);
+
+            // 空缓冲：返回 0 且 freezeBeyond=false
+            var empty = new SnapshotBuffer();
+            Assert.AreEqual(0, empty.SampleServerTime(latest + 0.2, sampled,
+                SnapshotBuffer.PredictionExtrapolateSec, out freeze));
+            Assert.IsFalse(freeze);
+        }
     }
 }
