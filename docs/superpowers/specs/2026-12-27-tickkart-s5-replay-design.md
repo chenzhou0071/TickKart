@@ -110,7 +110,7 @@ Header 固定 38 B：
 - offset basis `0xcbf29ce484222325`（14695981039346656037），prime `0x100000001b3`（1099511628211）。
 - 算法：对每个字节 `h ^= byte; h = (h * prime) mod 2^64`。C++ 用 `uint64_t`；C# 用 `ulong` + `unchecked`；Lua 5.4 整数溢出按二补码回绕，`string.pack("<I8", h)` 取低 64 位。
 - 赛道 blob 来源：服务端 `rules/track.lua` 加载生成的 `track.blob`（`<I4I2I2I4I4ff>` 头 + 点数据）；客户端 `TrackData.BuildBlob()`。服务端在房间初始化时算一次并缓存。
-- 黄金向量：空串 → `0xcbf29ce484222325`；`"123456789"` → `0x06c622587a3c08bb`。C++/Lua/C# 三端用同一向量做单测。
+- 黄金向量：空串 → `0xcbf29ce484222325`；`"123456789"` → `0x06d5573923c6cdfc`。C++/Lua/C# 三端用同一向量做单测。
 
 ### 2.4 容量
 
