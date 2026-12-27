@@ -1,6 +1,6 @@
 # TickKart 服务端（skynet）
 
-基于 skynet（Lua 5.5 + C 服务）的游戏服务端（S4 客户端预测与校正 / 协议 v4）：TCP 9001 控制面（登录/房间/准备/完赛选择/观战/心跳）+ UDP 9002 实时面（HELLO/INPUT/SNAPSHOT v4、KCP 道具事件通道），逻辑 30Hz，权威模拟由 `luaclib/tickkart_core.so`（链接 `simcore`）完成：完整卡丁车物理（油门/刹车/倒车/转向随速衰减/漂移蓄力与单档 Boost/撞墙撞车减速）、赛道归一化进度 + 8 检查点 + 跨终点计圈、道具层（16 个道具箱拾取/冷却重生、按名次段加权的加速/追踪导弹/香蕉抽取、导弹追踪与命中打转减速）；房间为 2 圈比赛状态机（Ready→Countdown→Racing→Finished→Results），服务端实时排名、完赛结算、数值表（tuning 与 items 双通道）热重载。S4 服务端新增：每槽 64 帧输入环按 tick 消费（缺失沿用上一帧并累计 `dup`）、`input_stats` 诊断命令、正常开赛 `race_start` 附带 27 字段 `tuning`、hotfix 更新后向房内成员广播 `tuning_update{tuning}`。
+基于 skynet（Lua 5.5 + C 服务）的游戏服务端（S4 客户端预测与校正 / 协议 v4）：TCP 9001 控制面（登录/房间/准备/完赛选择/观战/心跳）+ UDP 9002 实时面（HELLO/INPUT/SNAPSHOT v4、KCP 道具事件通道），逻辑 30Hz，权威模拟由 `luaclib/tickkart_core.so`（链接 `simcore`）完成：完整卡丁车物理（油门/刹车/倒车/转向随速衰减/漂移蓄力与单档 Boost/撞墙撞车减速）、赛道归一化进度 + 8 检查点 + 跨终点计圈、道具层（16 个道具箱拾取/冷却重生、按名次段加权的加速/追踪导弹/香蕉抽取、导弹追踪与命中打转减速）；房间为 2 圈比赛状态机（Ready→Countdown→Racing→Finished→Results），服务端实时排名、完赛结算、数值表（tuning 与 items 双通道）热重载。S4 服务端新增：每槽 64 帧输入环按 tick 消费（缺失沿用上一帧并累计 `dup`）、`input_stats` 诊断命令、正常开赛 `race_start` 附带 27 字段 `tuning`、hotfix 更新后向房内成员广播 `tuning_update{tuning}`。12-26 增补（simcore 物理，随 `luaclib/tickkart_core.so` 生效，协议与 room.lua 无改动）：扫掠圆车车碰撞（最多 16 车，步初→步末相对位移与进入半径 `2*CAR_RADIUS−0.02` 求交；按法线接近速度与参考 15 m/s 比值缩放损失与回弹 `CAR_BOUNCE=0.20`，轻碰仅推开、快撞才掉速弹开；前向冲量改速度、侧向转侧滑且限幅 `CAR_SLIP_DEFLECT_MAX=0.25 rad`）、撞墙软模型（越界仅夹回；按撞击角缩放切向掉速：冷却 0.25s 外首次 `WALL_LOSS=0.75` + 持续擦墙摩擦 `WALL_SCRAPE_LOSS=0.60/s`；法向轻弹 `WALL_BOUNCE=0.15`（30 m/s 正撞约 −4.5 m/s 倒车编码）、车头限速 `WALL_ALIGN_RATE=2.0 rad/s` 向墙切线平滑对齐、墙角沿新切线滑出不卡死）、连续反打 4 tick 自动翻转甩尾方向并保留蓄力、`tuning.lua` 漂移减速 `DRIFT_DECEL_START/END` 调至 8→15 m/s²。
 
 ## 目录
 
@@ -114,7 +114,7 @@ SERVER_LOG=/tmp/server.log python3 tools/smoke/dod_s3.py
 
 `dod_s3.py` 需要把服务端日志重定向到文件并通过 `SERVER_LOG` 传入（如前台运行 `./skynet/skynet etc/config 2>&1 | tee /tmp/server.log`）；脚本在 `finally` 中恢复 `items.lua` 原字节，失败会打印 `DOD_S3_RESTORE_FAIL`。两个脚本均已适配协议 v4：包头 ver 4、输入 tick 对齐 `est_tick = max(est_tick, 快照 tick + 2)` 并随 30Hz 发送最近 5 帧冗余环，等待/保活期间 30Hz 节流发零输入（避免 `est_tick` 跑得比服务器 tick 快）。
 
-单测（gtest 67 例 + 8 个 Lua 规则测试）：
+单测（gtest 71 例 + 8 个 Lua 规则测试）：
 
 ```bash
 ./simcore/build/tests
