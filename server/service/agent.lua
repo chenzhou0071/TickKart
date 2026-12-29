@@ -6,6 +6,7 @@
 local skynet = require "skynet"
 local json = require "json"
 local cfg = require "config"
+local crypt = require "skynet.crypt"
 
 local conn_id, fd, name_, token, room, room_key
 local offline = false
@@ -161,6 +162,51 @@ local function handle_client_msg(msg)
 	elseif t == "ping" then
 		-- 客户端主动 ping：原样回 pong（t 回显）
 		push({ type = "pong", t = msg.t })
+	elseif t == "replay_list" then
+		-- 服务端回放列表（不要求已在房间、不改会话状态）
+		local ok, res = pcall(skynet.call, "replay", "lua", "list")
+		if ok and type(res) == "table" and type(res.items) == "table" then
+			push({ type = "replay_list", items = res.items })
+		else
+			push({ type = "error", code = "REPLAY_UNAVAILABLE" })
+		end
+	elseif t == "replay_download" then
+		-- 分块读取回放并以 base64 推 replay_chunk（不要求已在房间、不改会话状态）
+		local id = type(msg.id) == "string" and msg.id or ""
+		if not id:match("^[%w_]+$") then
+			push({ type = "error", code = "REPLAY_NOT_FOUND", id = id })
+			return
+		end
+		local ok_s, st = pcall(skynet.call, "replay", "lua", "stat", id)
+		if not ok_s then
+			push({ type = "error", code = "REPLAY_UNAVAILABLE" })
+			return
+		end
+		if type(st) ~= "table" or not st.ok or type(st.size) ~= "number" then
+			push({ type = "error", code = "REPLAY_NOT_FOUND", id = id })
+			return
+		end
+		local size = st.size
+		local chunk = cfg.REPLAY_CHUNK_SIZE
+		local total = math.max(1, math.ceil(size / chunk))
+		for seq = 0, total - 1 do
+			local offset = seq * chunk
+			local want = math.min(chunk, size - offset)
+			local ok_c, res = pcall(skynet.call, "replay", "lua", "read_chunk", id, offset, want)
+			if not ok_c or type(res) ~= "table" or not res.ok or type(res.data) ~= "string" then
+				push({ type = "error", code = "REPLAY_READ_FAILED", id = id })
+				return
+			end
+			push({
+				type = "replay_chunk",
+				id = id,
+				seq = seq,
+				total = total,
+				size = size,
+				data = crypt.base64encode(res.data),
+				eof = (seq == total - 1),
+			})
+		end
 	elseif t == "leave_room" then
 		leave_room()
 	else

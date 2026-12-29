@@ -8,6 +8,7 @@ local core = require "tickkart_core"
 local track_rules = require "rules.track"
 local race = require "rules.race"
 local items = require "rules.items"
+local replay_rules = require "rules.replay"
 
 local key = ... -- 房间 key
 local members = {} -- 数组：{ pid, name, token, ready, offline, animal }
@@ -15,6 +16,14 @@ local index = {} -- pid -> member
 local state = "Ready"
 local countdown_gen = 0 -- 倒计时/结算定时器代号：变化时 +1，旧定时器作废
 local RACE_TRACK = "track01"
+-- 回放录制（Racing 期间录 send_snapshot 产出的 blob 与 12B 事件字节；finish_race 开头落盘）
+local track_hash = nil
+local rec_active = false
+local rec_frames = {}
+local rec_events = {}
+local rec_first_tick = nil
+local rec_last_tick = nil
+local rec_roster = nil
 
 -- animal 白名单：成员携带的动物 ID（全房间可见；缺省/非法回退默认）
 local ANIMAL_SET = {}
@@ -124,6 +133,10 @@ local function cancel_countdown()
 	end
 end
 
+local function reset_recording()
+	rec_active, rec_frames, rec_events, rec_first_tick, rec_last_tick, rec_roster = false, {}, {}, nil, nil, nil
+end
+
 local function clear_race_data()
 	karts, slot_input, slot_of, spectator = {}, {}, {}, {}
 	input_buf, slot_consumed, slot_dup, slot_buffered = {}, {}, {}, {}
@@ -136,6 +149,7 @@ local function clear_race_data()
 	boxes_blob, missiles_blob, bananas_blob = nil, nil, nil
 	prev_item_btn = {}
 	next_entity_id, evt_seq = 1, 0
+	reset_recording()
 end
 
 local function remove_member(pid)
@@ -154,6 +168,7 @@ local function remove_member(pid)
 end
 
 local function quit_room()
+	reset_recording()
 	skynet.send("hotfix", "lua", "unsubscribe")
 	skynet.call("hotfix", "lua", "unsubscribe_items")
 	skynet.send("room_mgr", "lua", "empty", key, skynet.self())
@@ -204,6 +219,13 @@ local function send_snapshot()
 	local blob = base .. string.pack("<H", mask) ..
 		string.pack("<B", #mparts) .. table.concat(mparts) ..
 		string.pack("<B", #bparts) .. table.concat(bparts)
+	if rec_active and state == "Racing" then
+		rec_frames[#rec_frames + 1] = blob
+		if not rec_first_tick then
+			rec_first_tick = tick_count
+		end
+		rec_last_tick = tick_count
+	end
 	local pids = {}
 	for i, m in ipairs(members) do
 		pids[i] = m.pid
@@ -270,6 +292,41 @@ end
 -- 最后完赛者提前点「继续」时 on_finish_action("continue") 立即广播 results_show（幂等）。
 -- coast_s 缺省/0（超时等）：立即停 tick，停留 RESULTS_DURATION_S 后 Ready（与原先一致）。
 local function finish_race(reason, race_time_ms, coast_s)
+	-- 先落盘回放（必须在踢 offline 成员与 #members==0 判断之前：全员离线/被踢也能保存本局）
+	local replay_id = nil
+	if rec_active and rec_roster and #rec_frames > 0 then
+		local meta = {
+			tick_hz = cfg.TICK_HZ,
+			n_karts = #rec_roster,
+			total_laps = cfg.TOTAL_LAPS,
+			start_tick = rec_first_tick,
+			track_hash = track_hash,
+			seed = 0,
+			timeout_s = cfg.RACE_TIMEOUT_S,
+			track_id = RACE_TRACK,
+			room_key = key,
+			roster = rec_roster,
+		}
+		local ok_b, bytes_or_err, build_err = pcall(replay_rules.build, meta, rec_frames, rec_events)
+		if ok_b and type(bytes_or_err) == "string" then
+			local ok_c, res = pcall(skynet.call, "replay", "lua", "save", bytes_or_err)
+			if ok_c and type(res) == "table" and res.ok then
+				replay_id = res.id
+				skynet.error("ROOM_REPLAY_SAVED", "id=" .. tostring(res.id),
+					"frames=" .. tostring(#rec_frames), "events=" .. tostring(#rec_events),
+					"size=" .. tostring(res.size))
+			else
+				local code = ok_c and ((type(res) == "table" and res.code) or "BAD_RESULT") or tostring(res)
+				skynet.error("ROOM_REPLAY_SAVE_FAIL", "code=" .. tostring(code))
+			end
+		else
+			local err = ok_b and build_err or bytes_or_err
+			skynet.error("ROOM_REPLAY_SAVE_FAIL", "code=BUILD_FAILED", "err=" .. tostring(err))
+		end
+		reset_recording()
+	else
+		reset_recording()
+	end
 	state = "Finished"
 	countdown_gen = countdown_gen + 1
 	results_shown = false
@@ -317,6 +374,7 @@ local function finish_race(reason, race_time_ms, coast_s)
 		race_time_ms = race_time_ms,
 		coast_s = coast, -- 最后完赛者滑行/成绩弹窗展示期（秒）；0=直接出战绩面板
 		results = results,
+		replay_id = replay_id,
 	}
 	broadcast(race_end)
 	local parts = {}
@@ -571,6 +629,9 @@ tick = function()
 	for _, ev in ipairs(ev_list) do
 		evt_seq = evt_seq % 65535 + 1
 		local bytes = race.pack_event(ev.type, evt_seq, ev_tick, ev.slot, ev.a, ev.b, ev.c or 0)
+		if rec_active then
+			rec_events[#rec_events + 1] = bytes
+		end
 		if ev.type == race.EVENT_ITEM_GET then
 			skynet.error(string.format("ROOM_EVENT item_get slot=%d box=%d item=%d", ev.slot, ev.a, ev.b))
 		elseif ev.type == race.EVENT_ITEM_USE then
@@ -619,9 +680,12 @@ local function maybe_start()
 		end
 		clear_race_data()
 		local n = #members
+		rec_frames, rec_events, rec_first_tick, rec_last_tick = {}, {}, nil, nil
+		rec_roster = {}
 		for i, m in ipairs(members) do
 			slot_of[m.pid] = i
 			race_slots[i] = { pid = m.pid, name = m.name }
+			rec_roster[i] = { animal = m.animal or cfg.DEFAULT_ANIMAL, name = m.name or ("P" .. i) }
 			slot_input[i] = { steer = 0, throttle = 0, brake = 0, buttons = 0, tick = 0 }
 			input_buf[i] = {}
 			slot_consumed[i] = 0
@@ -639,6 +703,7 @@ local function maybe_start()
 		prev_item_btn = {}
 		next_entity_id, evt_seq = 1, 0
 		state = "Racing"
+		rec_active = true
 		skynet.error("ROOM_RACE_START", key, n)
 		-- 每人一条带自己槽位号的 race_start（slot = 快照里 SnapshotKart.id = 下标-1）；
 		-- 正常开赛附带当前生效 tuning（27 字段全量）；观战 race_start 不带
@@ -868,6 +933,7 @@ skynet.start(function()
 	-- 启动加载赛道并订阅数值表（hotfix 由 main 在 room_mgr 之前启动）
 	local tk = track_rules.load(RACE_TRACK)
 	track_blob = tk.blob
+	track_hash = replay_rules.fnv1a64(track_blob)
 	track_length = tk.length
 	spawns = tk.spawns
 	track_boxes = tk.item_boxes

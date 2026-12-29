@@ -3,6 +3,10 @@
 -- 因此启动扫描所需的 fixture 必须在启动 replay 服务之前铺到临时目录。
 local skynet = require "skynet"
 local rules = require "rules.replay"
+local track_rules = require "rules.track"
+local items_mod = require "rules.items"
+local race_rules = require "rules.race"
+local cfg = require "config"
 
 local function set_u8(s, pos, v)
 	return s:sub(1, pos - 1) .. string.char(v) .. s:sub(pos + 1)
@@ -111,6 +115,33 @@ local function count_suffix(path, suffix)
 		end
 	end
 	return n
+end
+
+local function wait_fn(pred, max_cs, what)
+	local waited = 0
+	while true do
+		local v = pred()
+		if v then
+			return v
+		end
+		if waited >= max_cs then
+			error("timeout waiting for " .. tostring(what))
+		end
+		skynet.sleep(1)
+		waited = waited + 1
+	end
+end
+
+local function base_items()
+	local t = { version = items_mod.version }
+	for _, k in ipairs(items_mod.CONFIG_FIELDS) do
+		t[k] = items_mod[k]
+	end
+	t.DRAW = {}
+	for seg, w in pairs(items_mod.DRAW) do
+		t.DRAW[seg] = { boost = w.boost, missile = w.missile, banana = w.banana }
+	end
+	return t
 end
 
 local function run_pure_tests()
@@ -285,6 +316,55 @@ end
 
 skynet.start(function()
 	run_pure_tests()
+
+	-- 收集 stub 回调（room 集成段用）
+	local stub_ready = {}
+	local kcp_events = {} -- token -> { 12B bytes, ... }
+	local snaps_by_room = {} -- room_addr -> { by_tick = {[tick]=blob}, count, max_tick }
+	local captured_push = {} -- pid -> { msg, ... }
+	local hotfix_unsub = {}
+	local room_empty_key = nil
+	skynet.dispatch("lua", function(_, _, cmd, ...)
+		if cmd == "stub_ready" then
+			local name = ...
+			stub_ready[name] = (stub_ready[name] or 0) + 1
+		elseif cmd == "kcp_send" then
+			local th, bytes = ...
+			local list = kcp_events[th]
+			if not list then
+				list = {}
+				kcp_events[th] = list
+			end
+			list[#list + 1] = bytes
+		elseif cmd == "udp_snapshot" then
+			local room_addr, blob = ...
+			local tick = string.unpack("<I4", blob, 1)
+			local rb = snaps_by_room[room_addr]
+			if not rb then
+				rb = { by_tick = {}, count = 0, max_tick = -1 }
+				snaps_by_room[room_addr] = rb
+			end
+			rb.by_tick[tick] = blob
+			rb.count = rb.count + 1
+			if tick > rb.max_tick then
+				rb.max_tick = tick
+			end
+		elseif cmd == "captured_push" then
+			local pid, msg = ...
+			local list = captured_push[pid]
+			if not list then
+				list = {}
+				captured_push[pid] = list
+			end
+			list[#list + 1] = msg
+		elseif cmd == "hotfix_unsub" then
+			local which = ...
+			hotfix_unsub[which] = (hotfix_unsub[which] or 0) + 1
+		elseif cmd == "room_empty" then
+			local k = ...
+			room_empty_key = k
+		end
+	end)
 
 	-- 准备启动扫描 fixture（必须在创建 replay 服务之前）
 	local tmpdir = "/tmp/tickkart_replay_test_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
@@ -469,7 +549,219 @@ skynet.start(function()
 	end
 	assert(read_all_svc(rb.id, 2795) == big_bytes, "big replay read back")
 
-	-- 清理临时目录
+	-- ===================== Task 3：room 录制集成段 =====================
+	-- 复用上面启动的唯一 replay 服务实例与同一临时目录（上一段结束时目录内仅剩 1 个 2795B 回放）
+	local me = skynet.self()
+	skynet.newservice("test_stub_hotfix", me)
+	skynet.newservice("test_stub_udp", me)
+	skynet.newservice("test_stub_kcp", me)
+	skynet.newservice("test_stub_room_mgr", me)
+	wait_fn(function()
+		return (stub_ready["hotfix"] or 0) >= 1 and (stub_ready["udp_rt"] or 0) >= 1
+			and (stub_ready["kcp_rt"] or 0) >= 1 and (stub_ready["room_mgr"] or 0) >= 1
+	end, 200, "room stubs ready")
+	local pids = {}
+	for i = 1, 4 do
+		pids[i] = skynet.newservice("test_stub_push", me)
+	end
+	wait_fn(function()
+		return (stub_ready["push"] or 0) == 4
+	end, 200, "push stubs ready")
+
+	local room = skynet.newservice("room", "replay_rec_test")
+	local tokens = { 3001, 3002, 3003, 3004 }
+	local names = { "A", "B", "C", "小四" }
+	local animals = { "fika", "mimi", "mochi", "pudding" }
+	for i = 1, 4 do
+		local r = skynet.call(room, "lua", "enter", pids[i], names[i], tokens[i], animals[i])
+		assert(type(r) == "table" and r.ok, "room1 enter " .. i .. " failed: " .. tostring(r and r.code))
+	end
+	for i = 1, 4 do
+		skynet.send(room, "lua", "ready", pids[i], true)
+	end
+	local room_items = base_items()
+	room_items.PICKUP_RADIUS = 200
+	room_items.BOX_RESPAWN_S = 1000
+	skynet.send(room, "lua", "items_update", room_items)
+	skynet.sleep(330)
+	local info = skynet.call(room, "lua", "info")
+	assert(info.state == "Racing", "room1 expected Racing, got " .. tostring(info.state))
+
+	wait_fn(function()
+		local list = kcp_events[tokens[1]]
+		return list and #list >= 1
+	end, 300, "first item event")
+	wait_fn(function()
+		local rb1 = snaps_by_room[room]
+		return rb1 and rb1.count >= 30
+	end, 300, "room1 30 snapshots")
+
+	-- 触发 finish_race：等到刚收到一条新快照，在同一协程内连发 offline×4 + online×4
+	local rb1 = snaps_by_room[room]
+	local seen_before = rb1.count
+	wait_fn(function()
+		local r1 = snaps_by_room[room]
+		return r1 and r1.count > seen_before
+	end, 200, "fresh snapshot before finish trigger")
+	for i = 1, 4 do
+		skynet.send(room, "lua", "offline", pids[i])
+	end
+	for i = 1, 4 do
+		skynet.send(room, "lua", "online", pids[i])
+	end
+	skynet.call(room, "lua", "info") -- 栅栏：确保 offline/online 已按序处理
+
+	local function find_race_end(pid)
+		local list = captured_push[pid] or {}
+		for _, msg in ipairs(list) do
+			if type(msg) == "table" and msg.type == "race_end" then
+				return msg
+			end
+		end
+		return nil
+	end
+	wait_fn(function()
+		for i = 1, 4 do
+			local re = find_race_end(pids[i])
+			if not (re and re.replay_id) then
+				return false
+			end
+		end
+		return true
+	end, 400, "race_end with replay_id for all 4 members")
+	local rid = nil
+	for i = 1, 4 do
+		local re = find_race_end(pids[i])
+		assert(type(re.replay_id) == "string" and match_id(re.replay_id),
+			"bad replay_id: " .. tostring(re.replay_id))
+		if i == 1 then
+			rid = re.replay_id
+		else
+			assert(re.replay_id == rid, "race_end replay_id mismatch")
+		end
+	end
+
+	-- 读出并校验回放文件
+	local st = call("stat", rid)
+	assert(type(st) == "table" and st.ok == true and type(st.size) == "number", "stat room replay")
+	local file_parts = {}
+	local offset = 0
+	while offset < st.size do
+		local want = math.min(cfg.REPLAY_CHUNK_SIZE, st.size - offset)
+		local res = call("read_chunk", rid, offset, want)
+		assert(type(res) == "table" and res.ok == true and type(res.data) == "string" and #res.data == want,
+			"read_chunk room replay at " .. offset)
+		file_parts[#file_parts + 1] = res.data
+		offset = offset + #res.data
+	end
+	local bytes = table.concat(file_parts)
+	assert(#bytes == st.size, "room replay bytes size")
+	local meta, merr = rules.parse_meta(bytes)
+	assert(meta ~= nil, "room replay parse failed: " .. tostring(merr))
+	assert(meta.version == 1 and meta.tick_hz == 30, "meta version/tick_hz")
+	assert(meta.n_karts == 4 and meta.total_laps == cfg.TOTAL_LAPS, "meta karts/laps")
+	assert(meta.timeout_s == cfg.RACE_TIMEOUT_S and meta.seed == 0, "meta timeout/seed")
+	assert(meta.track_id == "track01" and meta.room_key == "replay_rec_test", "meta track/room")
+	local track_blob = track_rules.load("track01").blob
+	assert(meta.track_hash == rules.fnv1a64(track_blob), "meta track_hash")
+	assert(meta.size == #bytes, "meta size")
+	assert(#meta.roster == 4, "meta roster count")
+	for i = 1, 4 do
+		assert(meta.roster[i].animal == animals[i], "roster animal " .. i)
+		assert(meta.roster[i].name == names[i], "roster name " .. i)
+	end
+	assert(meta.roster[4].name == "小四" and #meta.roster[4].name == 6, "utf8 roster name")
+	assert(meta.frame_count >= 31, "frame_count >= 31 got " .. tostring(meta.frame_count))
+	assert(meta.end_tick - meta.start_tick + 1 == meta.frame_count, "end_tick span")
+
+	-- 等 coast 期快照到达（tick > end_tick）确保所有 Racing 期快照已转发到测试进程
+	wait_fn(function()
+		local r = snaps_by_room[room]
+		return r and r.max_tick > meta.end_tick
+	end, 300, "coast snapshot tick > end_tick")
+	local snaps_room = snaps_by_room[room]
+	local pos = meta.header_size + 1 -- 1 基
+	for i = 1, meta.frame_count do
+		local plen = string.unpack("<H", bytes, pos)
+		local payload_pos = pos + 2
+		assert(payload_pos + plen - 1 <= #bytes, "frame bounds " .. i)
+		local payload = bytes:sub(payload_pos, payload_pos + plen - 1)
+		local tick, n = string.unpack("<I4B", payload, 1)
+		local pos_nm = 5 + 31 * n + 2
+		local nm = payload:byte(pos_nm + 1)
+		local pos_nb = pos_nm + 1 + 14 * nm
+		local nb = payload:byte(pos_nb + 1)
+		assert(plen == 9 + 31 * n + 14 * nm + 10 * nb, "plen formula @" .. i)
+		assert(n == 4, "frame n @" .. i)
+		assert(tick == meta.start_tick + i - 1, "frame tick @" .. i)
+		local captured = snaps_room.by_tick[tick]
+		assert(captured ~= nil, "missing captured snapshot tick " .. tostring(tick))
+		assert(payload == captured, "snapshot payload mismatch tick " .. tostring(tick))
+		pos = payload_pos + plen
+	end
+	local ev_off = pos -- 事件区起点（1 基）
+	assert(ev_off + meta.event_count * 12 + 15 == #bytes, "event/footer layout")
+	-- 事件区与 KCP 下发字节完全一致；4 个 token 事件流一致；至少 1 条 item_get
+	local ev1 = kcp_events[tokens[1]]
+	assert(type(ev1) == "table", "kcp events missing")
+	assert(meta.event_count == #ev1, "event_count mismatch " .. tostring(meta.event_count) .. " vs " .. tostring(#ev1))
+	for i = 2, 4 do
+		local ei = kcp_events[tokens[i]]
+		assert(type(ei) == "table" and #ei == #ev1, "event stream count token " .. i)
+		for j = 1, #ev1 do
+			assert(ei[j] == ev1[j], "event stream mismatch token " .. i .. " @" .. j)
+		end
+	end
+	local has_get = false
+	for j = 1, #ev1 do
+		local ev_bytes = ev1[j]
+		assert(#ev_bytes == 12, "event width @" .. j)
+		assert(bytes:sub(ev_off + (j - 1) * 12, ev_off + j * 12 - 1) == ev_bytes, "event bytes mismatch @" .. j)
+		if ev_bytes:byte(1) == race_rules.EVENT_ITEM_GET then
+			has_get = true
+		end
+	end
+	assert(has_get, "expected at least one item_get event")
+	-- coast 不录：末帧 tick == end_tick，coast 帧（tick > end_tick）未入文件
+	assert(meta.frame_count == meta.end_tick - meta.start_tick + 1, "coast frames must not be recorded")
+
+	-- 8) quit_room 不落盘：新房间 Racing 录满 >=20 帧后全员 leave → 整房销毁不保存
+	local n_before = count_suffix(tmpdir, ".tkr")
+	assert(n_before == 1, "expected 1 tkr after room1, got " .. tostring(n_before))
+	local list_before = call("list")
+	assert(#list_before.items == 1, "expected 1 list item before quit test")
+	local unsub_tuning_before = hotfix_unsub["tuning"] or 0
+	local unsub_items_before = hotfix_unsub["items"] or 0
+	local room2 = skynet.newservice("room", "replay_quit_test")
+	local tokens2 = { 3101, 3102, 3103, 3104 }
+	for i = 1, 4 do
+		local r = skynet.call(room2, "lua", "enter", pids[i], names[i], tokens2[i], animals[i])
+		assert(type(r) == "table" and r.ok, "room2 enter " .. i .. " failed: " .. tostring(r and r.code))
+	end
+	for i = 1, 4 do
+		skynet.send(room2, "lua", "ready", pids[i], true)
+	end
+	skynet.sleep(330)
+	local info2 = skynet.call(room2, "lua", "info")
+	assert(info2.state == "Racing", "room2 expected Racing, got " .. tostring(info2.state))
+	wait_fn(function()
+		local r2 = snaps_by_room[room2]
+		return r2 and r2.count >= 20
+	end, 300, "room2 20 snapshots")
+	for i = 1, 4 do
+		skynet.send(room2, "lua", "leave", pids[i])
+	end
+	wait_fn(function()
+		return room_empty_key == "replay_quit_test"
+			and (hotfix_unsub["tuning"] or 0) > unsub_tuning_before
+			and (hotfix_unsub["items"] or 0) > unsub_items_before
+	end, 300, "room2 quit cleanup")
+	assert(count_suffix(tmpdir, ".tkr") == n_before, "quit_room must not save replay")
+	assert(count_suffix(tmpdir, ".tmp") == 0, "quit_room must not leave tmp")
+	local list_after = call("list")
+	assert(#list_after.items == #list_before.items, "list count unchanged after quit_room")
+
+	-- 清理临时目录（原 Task 2 清理移到所有 room 段之后）
 	for _, name in ipairs(dir_names(tmpdir)) do
 		assert(os.remove(tmpdir .. "/" .. name), "cleanup " .. name)
 	end
