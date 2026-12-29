@@ -49,6 +49,8 @@ ssh "${SSH_OPTS[@]}" "$TARGET" "set -e
 sudo -n mkdir -p '$REMOTE_ROOT/server'
 sudo -n rm -rf '$REMOTE_ROOT/server'
 sudo -n mkdir -p '$REMOTE_ROOT/server'
+sudo -n mkdir -p '$REMOTE_ROOT/runtime-data/replays'
+sudo -n chmod 755 '$REMOTE_ROOT/runtime-data/replays'
 sudo -n tar -xzf /tmp/tickkart-server.tar.gz -C '$REMOTE_ROOT/server'
 sudo -n chmod +x '$REMOTE_ROOT/server/skynet/skynet'
 sudo -n install -m 644 /tmp/tickkart.service /etc/systemd/system/tickkart.service

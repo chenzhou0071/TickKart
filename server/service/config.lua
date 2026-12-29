@@ -18,4 +18,8 @@ return {
 	ITEMS_PATH = "service/rules/items.lua", -- 道具数值/权重表路径（相对 server/ 运行目录）
 	ANIMALS = { "fika", "mimi", "mochi", "pudding" }, -- 可选角色动物白名单（全房间可见的 animal）
 	DEFAULT_ANIMAL = "fika", -- 缺省/非法时的默认动物
+	REPLAY_DIR = "../runtime-data/replays", -- 回放文件目录（相对 server/ 运行目录；位于 server/ 外避免升级清空）
+	REPLAY_MAX_BYTES = 200 * 1024 * 1024, -- 回放目录总大小上限（超出按最旧裁剪，永不删最新一局）
+	REPLAY_LIST_MAX = 50, -- replay list 最多返回条数
+	REPLAY_CHUNK_SIZE = 32768, -- read_chunk 单次最大字节数（下载分块大小）
 }
