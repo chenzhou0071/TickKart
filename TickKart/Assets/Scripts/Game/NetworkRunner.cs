@@ -150,6 +150,19 @@ namespace TickKart.Game
         private bool[] _dlHave;
         private string _replayDirCache;
 
+        // S5：回放播放状态机（Task 9）
+        private bool _autoJoinBeforeReplay;
+        private string _replayId = "";
+        private ReplayFile _replayFile;
+        private ReplayPlayback _replayPlayback;
+        private ReplayCameraController _replayCamera;
+        private readonly ReplayPanelModel _replayPanelModel = new ReplayPanelModel();
+        private ReplayPanel _replayPanel;
+        private int _replayBaseTickIndex = -1;
+        private int _replaySampledCount;
+        private readonly List<Protocol.TkEvent> _replayEvents = new List<Protocol.TkEvent>();
+        private readonly SnapshotBuffer.SampledKart[] _replaySampledKarts = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
+
         // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者；
         // 最后完赛者（all_finished）：「继续」弹窗 + 倒计时，点击/到点发 finish_action continue；
         // 全员完赛滑行展示期（coast_s）内所有客户端暂存 race_end，收到服务端 results_show 后同时显示战绩面板
@@ -358,6 +371,20 @@ namespace TickKart.Game
             _replayDialog.OnReplayPlayPick = TryEnterReplay;
             _replayDialog.OnReplayDialogRefresh = RefreshReplayDialog;
             _replayDialog.OnReplayDialogClose = () => { _replayDialogModel.Visible = false; };
+            _replayPanel = gameObject.AddComponent<ReplayPanel>();
+            _replayPanel.Model = _replayPanelModel;
+            _replayPanel.OnTogglePlay = () => { if (_replayPlayback != null) _replayPlayback.TogglePlay(); };
+            _replayPanel.OnSeek = sec =>
+            {
+                if (_replayPlayback != null)
+                {
+                    _replayPlayback.Seek(sec);
+                    _replayBaseTickIndex = -1;
+                }
+            };
+            _replayPanel.OnCycleSpeed = () => { if (_replayPlayback != null) _replayPlayback.CycleSpeed(); };
+            _replayPanel.OnExitReplay = ExitReplay;
+            _replayPanel.OnSelectSlot = slot => { if (_replayCamera != null) _replayCamera.SelectSlot(slot); };
 
             _netStatsModel = new NetStatsModel();
             _netStatsPanel = gameObject.AddComponent<NetStatsPanel>();
@@ -378,6 +405,28 @@ namespace TickKart.Game
                 _netStatsModel.Visible = !_netStatsModel.Visible;
             }
             PumpTcp(now);
+            if (_inReplay)
+            {
+                // S5 回放：不跑 UDP/KCP 与实时比赛/大厅逻辑；TCP 断线/重连照常保持控制面
+                if ((_phase == Phase.Online || _phase == Phase.Connecting) && !_tcp.IsConnected)
+                {
+                    HandleDisconnect(now);
+                }
+                else if (_phase == Phase.Reconnecting && now >= _reconnectAt)
+                {
+                    _reconnectAttempts++;
+                    Log($"[TK] reconnect attempt #{_reconnectAttempts}");
+                    ConnectAndLogin();
+                }
+                UpdateReplay(Time.deltaTime);
+                SyncModels(now);
+                UpdateNetStats(now);
+                if (runSeconds > 0f && now - _startedAt >= runSeconds)
+                {
+                    FinishAndQuit();
+                }
+                return;
+            }
             _udp.Poll(now);
             if (_kcp != null) _kcp.Update(now);
 
@@ -697,17 +746,21 @@ namespace TickKart.Game
                 return;
             }
             // 新 token → 重开 UDP 端点（seq 从 HELLO=0 重新开始）并重建 KCP 会话
-            if (!_udp.Open(EffectiveUdpHost, _udpPort, _tokenHash))
+            // 回放中重连仅恢复 TCP 会话，不打开 UDP/KCP、不发 HELLO
+            if (!_inReplay)
             {
-                Log($"[TK] udp open failed: {EffectiveUdpHost}:{_udpPort} {_udp.LastError}");
-            }
-            else
-            {
-                OpenKcp();
+                if (!_udp.Open(EffectiveUdpHost, _udpPort, _tokenHash))
+                {
+                    Log($"[TK] udp open failed: {EffectiveUdpHost}:{_udpPort} {_udp.LastError}");
+                }
+                else
+                {
+                    OpenKcp();
+                }
             }
             _keepaliveHelloSent = false;
             _nextKeepaliveAt = 0;
-            if (autoJoin || _wantRoom)
+            if ((autoJoin || _wantRoom) && !_inReplay)
             {
                 SendJoinRoom();
             }
@@ -791,6 +844,16 @@ namespace TickKart.Game
         {
             _slotNames.Clear();
             _slotAnimals.Clear();
+            if (_inReplay && _replayFile != null)
+            {
+                // 回放中（含重连触发的 ClearRaceState）：名册固定取回放文件 roster
+                for (int i = 0; i < _replayFile.Roster.Length; i++)
+                {
+                    _slotNames.Add(_replayFile.Roster[i].Name ?? "");
+                    _slotAnimals.Add(NormalizeAnimal(_replayFile.Roster[i].Animal));
+                }
+                return;
+            }
             for (int i = 0; i < _roomMembers.Count; i++)
             {
                 _slotNames.Add(_roomMembers[i].Name);
@@ -1338,7 +1401,7 @@ namespace TickKart.Game
             }
         }
 
-        /// <summary>播放回放：本任务只做校验+提示并返回（Task 9 在校验通过后接入回放状态机）。</summary>
+        /// <summary>播放回放：校验文件与赛道指纹（TrackHash + TrackId 双重比对），通过后离开房间/清实时状态并进入回放状态机。</summary>
         private void TryEnterReplay(string path)
         {
             if (_raceActive || _inReplay)
@@ -1377,7 +1440,283 @@ namespace TickKart.Game
                 Log($"[TK] REPLAY_REJECT id={id} reason=track_hash");
                 return;
             }
-            // Task 9 在此接入进入回放状态机
+            // 校验通过：进入回放状态机
+            if (_raceActive || _inReplay || file == null) return;
+            _autoJoinBeforeReplay = _inRoom || _wantRoom || autoJoin;
+            if (_inRoom || _wantRoom)
+            {
+                SendTcp("{\"type\":\"leave_room\"}");
+                _wantRoom = false;
+                _joinPending = false;
+                _retryJoinAt = 0;
+                _inRoom = false;
+                _roomState = "";
+                _joinedKey = "";
+                _roomMembers.Clear();
+                _notice = "";
+                _renameReconnectAt = 0;
+                _kcp?.Close();
+                _udp.Close();
+            }
+            _replayId = id;
+            _replayFile = file;
+            _inReplay = true;
+            ClearRaceState();
+            ClearItemWorld();
+            for (int i = 0; i < _racers.Length; i++)
+            {
+                if (_racers[i] != null)
+                {
+                    Destroy(_racers[i].gameObject);
+                    _racers[i] = null;
+                }
+            }
+            RebuildSlotNames();
+            _replayPlayback = new ReplayPlayback(file);
+            _replayCamera = new ReplayCameraController(file.NKarts, _baseFov);
+            _replayBaseTickIndex = -1;
+            _replaySampledCount = 0;
+            _replayEvents.Clear();
+            _itemToast = "";
+            _itemToastRemaining = 0f;
+            _lobbyModel.Visible = false;
+            _replayDialogModel.Visible = false;
+            _replayDialogModel.StatusText = "";
+            _replayPanelModel.Visible = true;
+            _replayPanelModel.Cars.Clear();
+            _replayPanelModel.Time = 0f;
+            _replayPanelModel.Duration = _replayPlayback.Duration;
+            _replayPanelModel.Playing = true;
+            _replayPanelModel.Speed = 1;
+            _replayPanelModel.FreeMode = false;
+            _replayPanelModel.FocusSlot = 0;
+            Cursor.lockState = CursorLockMode.None;
+            Cursor.visible = true;
+            if (_cam != null) _cam.fieldOfView = _baseFov;
+            Log($"[TK] REPLAY_START id={id} frames={file.FrameCount} events={file.EventCount} hash={file.TrackHash:x16}");
+        }
+
+        /// <summary>S5：回放播放每帧驱动——时间轴推进/采样/基帧道具/HUD/车辆/事件 toast/输入（跟车·自由视角）/面板模型。</summary>
+        private void UpdateReplay(float dt)
+        {
+            if (_replayPlayback == null || _replayFile == null || _replayCamera == null) return;
+            // Slider 拖动中不 Advance：时间由 OnSeek 驱动（OnSeek 内已 Seek 并置 _replayBaseTickIndex = -1）
+            if (_replayPanel == null || !_replayPanel.Dragging) _replayPlayback.Advance(dt);
+            int n = _replayPlayback.Sample(_replaySampledKarts);
+            _replaySampledCount = n;
+            int nk = _replayFile.NKarts;
+            int baseIdx = _replayPlayback.BaseFrameIndex;
+            if (_replayBaseTickIndex != baseIdx)
+            {
+                if (_replayPlayback.TryGetBaseFrame(out uint bTick, out Protocol.KartState[] bKarts, out ushort bBox,
+                        out Protocol.SnapshotMissile[] bMis, out Protocol.SnapshotBanana[] bBan))
+                {
+                    _replayBaseTickIndex = baseIdx;
+                    _latestTick = bTick;
+                    if (_itemVisual != null) _itemVisual.ApplySnapshot(bBox, bMis, bBan, bKarts, _replayPlayback.Time);
+                }
+            }
+            int nev = _replayPlayback.UpdateEvents(_replayEvents);
+            for (int i = 0; i < nev; i++)
+            {
+                Protocol.TkEvent ev = _replayEvents[i];
+                Log($"[TK] REPLAY_EVENT t={_replayPlayback.Time:0.000} type={ev.Type} slot={ev.Slot} a={ev.A} b={ev.B} c={ev.C} tick={ev.Tick}");
+                if (ev.Slot == _replayCamera.FollowSlot)
+                {
+                    string toast = null;
+                    switch (ev.Type)
+                    {
+                        case Protocol.EvtItemGet: toast = "获得 " + HudMath.ItemDisplayName(ev.B); break;
+                        case Protocol.EvtItemUse: toast = "使用了 " + HudMath.ItemDisplayName(ev.A); break;
+                        case Protocol.EvtHit: toast = "被 " + HudMath.ItemDisplayName(ev.A) + " 命中！"; break;
+                    }
+                    if (!string.IsNullOrEmpty(toast))
+                    {
+                        _itemToast = toast;
+                        _itemToastRemaining = 2f;
+                    }
+                }
+            }
+            _replayEvents.Clear();
+            if (_itemToastRemaining > 0f && _replayPlayback.Playing)
+            {
+                _itemToastRemaining -= dt * _replayPlayback.Speed;
+                if (_itemToastRemaining <= 0f)
+                {
+                    _itemToastRemaining = 0f;
+                    _itemToast = "";
+                }
+            }
+
+            // 车辆渲染：所有车全流程可见（不调用 IsKartHidden，忽略 flags bit3 完赛隐藏位）
+            for (int slot = 0; slot < nk; slot++)
+            {
+                EnsureRacer((byte)slot);
+                KartView r = _racers[slot];
+                if (r == null) continue;
+                if (!r.gameObject.activeSelf) r.gameObject.SetActive(true);
+                if (slot < n)
+                {
+                    SnapshotBuffer.SampledKart k = _replaySampledKarts[slot];
+                    r.Apply(k.X, k.Y, k.Z, k.Yaw, k.Speed, k.Extrapolated, k.DriftState, k.Flags, k.DriftCharge);
+                }
+            }
+            if (_itemVisual != null)
+            {
+                _itemVisual.Tick(_replayPlayback.Time, _replayPlayback.Playing ? dt * _replayPlayback.Speed : 0f);
+            }
+
+            // 输入（仅新 Input System）
+            Keyboard kb = Keyboard.current;
+            Mouse ms = Mouse.current;
+            Vector2 mousePos = ms != null ? ms.position.ReadValue() : Vector2.zero;
+            bool overUi = _replayPanel != null && _replayPanel.IsPointerOverUi(mousePos);
+            bool wasd = kb != null && (kb.wKey.isPressed || kb.aKey.isPressed || kb.sKey.isPressed || kb.dKey.isPressed);
+            bool enteredFreeThisFrame = false;
+            if (_replayCamera.Mode == ReplayCameraMode.Follow)
+            {
+                if (wasd && _cam != null)
+                {
+                    _replayCamera.EnterFree(_cam.transform.position, _cam.transform.forward);
+                    enteredFreeThisFrame = true;
+                }
+                else if (ms != null && !overUi)
+                {
+                    if (ms.leftButton.wasPressedThisFrame) _replayCamera.StepFollow(-1);
+                    else if (ms.rightButton.wasPressedThisFrame) _replayCamera.StepFollow(+1);
+                }
+            }
+            if (_replayCamera.Mode == ReplayCameraMode.Free)
+            {
+                if (ms != null && !overUi && (ms.leftButton.wasPressedThisFrame || ms.rightButton.wasPressedThisFrame))
+                {
+                    _replayCamera.ExitFreeToReturn();
+                }
+                else if (!enteredFreeThisFrame && ms != null && !overUi)
+                {
+                    Vector2 d = ms.delta.ReadValue();
+                    _replayCamera.ApplyFreeMouse(d.x, d.y, overUi);
+                }
+                if (_replayCamera.Mode == ReplayCameraMode.Free)
+                {
+                    float fwdIn = kb != null ? ((kb.wKey.isPressed ? 1f : 0f) - (kb.sKey.isPressed ? 1f : 0f)) : 0f;
+                    float strafeIn = kb != null ? ((kb.dKey.isPressed ? 1f : 0f) - (kb.aKey.isPressed ? 1f : 0f)) : 0f;
+                    bool asc = kb != null && kb.spaceKey.isPressed;
+                    bool desc = kb != null && kb.leftShiftKey.isPressed;
+                    _replayCamera.MoveFree(dt, fwdIn, strafeIn, asc, desc);
+                }
+            }
+            if (_cam != null)
+            {
+                if (_replayCamera.Mode == ReplayCameraMode.Free)
+                {
+                    _cam.transform.position = _replayCamera.FreePosition;
+                    _cam.transform.rotation = _replayCamera.FreeRotation;
+                    _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, _baseFov, 1f - Mathf.Exp(-5f * dt));
+                    Cursor.lockState = CursorLockMode.Confined;
+                    Cursor.visible = true;
+                }
+                else
+                {
+                    int fs = Mathf.Clamp(_replayCamera.FollowSlot, 0, Mathf.Max(0, nk - 1));
+                    if (fs < n)
+                    {
+                        SnapshotBuffer.SampledKart k = _replaySampledKarts[fs];
+                        Vector3 pos = new Vector3(k.X, k.Y, k.Z);
+                        Vector3 fwd = new Vector3(Mathf.Sin(k.Yaw), 0f, Mathf.Cos(k.Yaw));
+                        Vector3 camPos = _cam.transform.position;
+                        Quaternion camRot = _cam.transform.rotation;
+                        _replayCamera.UpdateFollowPose(dt, pos, fwd, k.DriftState, ref camPos, ref camRot);
+                        _cam.transform.position = camPos;
+                        _cam.transform.rotation = camRot;
+                        _cam.fieldOfView = _replayCamera.CurrentFov;
+                    }
+                    Cursor.lockState = CursorLockMode.None;
+                    Cursor.visible = true;
+                }
+            }
+
+            // 刷新面板模型：车辆列表按 (名次, slot) 升序（名次缺失排最后）
+            ReplayPanelModel pm = _replayPanelModel;
+            pm.Visible = true;
+            pm.Time = _replayPlayback.Time;
+            pm.Duration = _replayPlayback.Duration;
+            pm.Playing = _replayPlayback.Playing;
+            pm.Speed = _replayPlayback.Speed;
+            pm.FreeMode = _replayCamera.Mode == ReplayCameraMode.Free;
+            pm.FocusSlot = _replayCamera.FollowSlot;
+            pm.Cars.Clear();
+            for (int slot = 0; slot < nk; slot++)
+            {
+                byte item = slot < n ? _replaySampledKarts[slot].Item : (byte)0;
+                byte rank = slot < n ? _replaySampledKarts[slot].Rank : (byte)0;
+                string name = slot < _slotNames.Count ? _slotNames[slot] : "";
+                pm.Cars.Add(new ReplayCarRow { Slot = slot, Rank = rank, Name = name, Item = item });
+            }
+            pm.Cars.Sort((a, b) =>
+            {
+                int ra = a.Rank > 0 ? a.Rank : int.MaxValue;
+                int rb = b.Rank > 0 ? b.Rank : int.MaxValue;
+                int c = ra.CompareTo(rb);
+                return c != 0 ? c : a.Slot.CompareTo(b.Slot);
+            });
+        }
+
+        /// <summary>S5：退出回放——销毁回放车辆/道具，复原相机与大厅，并按进入前是否自动进房重新进房。</summary>
+        private void ExitReplay()
+        {
+            if (!_inReplay) return;
+            string id = _replayId;
+            float t = _replayPlayback != null ? _replayPlayback.Time : 0f;
+            if (_replayPlayback != null) _replayPlayback.Playing = false;
+            for (int i = 0; i < _racers.Length; i++)
+            {
+                if (_racers[i] != null)
+                {
+                    Destroy(_racers[i].gameObject);
+                    _racers[i] = null;
+                }
+            }
+            ClearItemWorld();
+            _replayBaseTickIndex = -1;
+            _replaySampledCount = 0;
+            _replayEvents.Clear();
+            _replayFile = null;
+            _replayPlayback = null;
+            _replayCamera = null;
+            _replayId = "";
+            _inReplay = false;
+            _replayPanelModel.Visible = false;
+            _replayPanelModel.Cars.Clear();
+            _replayDialogModel.Visible = false;
+            _itemToast = "";
+            _itemToastRemaining = 0f;
+            SetOverviewCamera();
+            if (_cam != null) _cam.fieldOfView = _baseFov;
+            Cursor.lockState = CursorLockMode.None;
+            Cursor.visible = true;
+            _lobbyModel.Visible = true;
+            _hudModel.RaceVisible = false;
+            _minimapModel.Visible = false;
+            _minimapModel.Karts.Clear();
+            _minimapModel.LocalSlot = -1;
+            _minimapModel.ViewSlot = -1;
+            _minimapModel.Spectating = false;
+            _inRoom = false;
+            _roomState = "";
+            _joinedKey = "";
+            _roomMembers.Clear();
+            _notice = "";
+            _joinPending = false;
+            _retryJoinAt = 0;
+            _manualReadyCancel = false;
+            RebuildSlotNames();
+            _wantRoom = _autoJoinBeforeReplay;
+            if (_phase == Phase.Online && _wantRoom && !_inRoom)
+            {
+                SendJoinRoom();
+            }
+            Log($"[TK] REPLAY_EXIT id={id} t={t:0.0}");
         }
 
         /// <summary>从回放 id（r&lt;epoch&gt;_&lt;seq&gt;）解析时间戳；格式不符返回 0。</summary>
@@ -2826,6 +3165,11 @@ namespace TickKart.Game
 
         private void SyncModels(double now)
         {
+            if (_inReplay)
+            {
+                SyncReplayModels(now);
+                return;
+            }
             HudModel hm = _hudModel;
             hm.RaceVisible = _raceActive;
             hm.TotalLaps = 2;
@@ -2959,6 +3303,85 @@ namespace TickKart.Game
             lm.CanToggleReady = _inRoom && (_roomState == "Ready" || _roomState == "Countdown");
             lm.CanReplay = !_raceActive && !_inReplay;
             lm.StatusText = BuildStatusText();
+        }
+
+        /// <summary>S5：回放期间只同步回放相关 HUD/小地图/面板模型（不显示结算/倒计时/计时器/网络警告等实时元素）。</summary>
+        private void SyncReplayModels(double now)
+        {
+            HudModel hm = _hudModel;
+            hm.RaceVisible = true;
+            hm.TotalLaps = _replayFile != null ? _replayFile.TotalLaps : 2;
+            hm.TimeoutSeconds = _replayFile != null ? _replayFile.TimeoutS : 240;
+            hm.ShowTimer = false;
+            hm.WaitingForData = false;
+            hm.NetworkWarning = false;
+            hm.StatusText = "";
+            hm.CountdownText = "";
+            hm.RaceEnd = null;
+            hm.Spectating = false;
+            hm.SpectateName = "";
+            hm.LocalPid = -1;
+            hm.FinishPopupVisible = false;
+            hm.FinishWaitResults = false;
+            hm.SpectateWaitResults = false;
+            hm.HitFlash = false;
+            hm.IncomingMissile = false;
+            hm.FinishRank = 0;
+            hm.FinishTimeMs = 0;
+            hm.FinishPopupContinue = false;
+            hm.FinishCountdownSeconds = 0;
+            hm.ItemHeld = 0;
+            hm.Spinning = false;
+            hm.Slowed = false;
+            hm.Stunned = false;
+            int fs = _replayCamera != null ? _replayCamera.FollowSlot : 0;
+            int nk = _replayFile != null ? _replayFile.NKarts : 0;
+            if (fs >= 0 && fs < _replaySampledCount)
+            {
+                SnapshotBuffer.SampledKart k = _replaySampledKarts[fs];
+                hm.LapDisplay = HudMath.LapDisplay(k.LapsDone, hm.TotalLaps);
+                hm.Rank = k.Rank > 0 ? k.Rank : 1;
+                hm.KartCount = nk;
+                hm.SpeedMps = k.Speed;
+                hm.Drifting = k.DriftState == 1;
+                hm.Boosting = k.DriftState == 2;
+                hm.DriftCharge = HudMath.ChargeRatio(k.DriftCharge);
+                hm.ItemHeld = k.Item;
+                hm.Spinning = (k.Flags & 0x10) != 0;
+                hm.Slowed = (k.Flags & 0x20) != 0;
+                hm.Stunned = (k.Flags & 0x40) != 0;
+            }
+            else
+            {
+                hm.LapDisplay = 1;
+                hm.Rank = 1;
+                hm.KartCount = nk;
+                hm.SpeedMps = 0f;
+                hm.Drifting = false;
+                hm.Boosting = false;
+                hm.DriftCharge = 0f;
+            }
+            hm.LastSnapshotTick = _latestTick;
+            hm.ItemToast = _itemToast;
+            hm.ItemToastRemaining = _itemToastRemaining;
+
+            MinimapModel mm = _minimapModel;
+            mm.Track = _track;
+            mm.Visible = _track != null;
+            mm.ViewSlot = fs;
+            mm.LocalSlot = -1;
+            mm.Spectating = false;
+            mm.Karts.Clear();
+            for (int i = 0; i < _replaySampledCount; i++)
+            {
+                SnapshotBuffer.SampledKart k = _replaySampledKarts[i];
+                mm.Karts.Add(new MinimapKart { Slot = i, X = k.X, Z = k.Z, Yaw = k.Yaw });
+            }
+
+            LobbyModel lm = _lobbyModel;
+            lm.Visible = false;
+            lm.CanReplay = false;
+            _replayPanelModel.Visible = true;
         }
 
         /// <summary>S4：HardPerMin = 60s 滑窗硬校正次数 / 累计 raceSeconds（不足 60s 按分钟折算；顺带淘汰窗口外样本）。</summary>
