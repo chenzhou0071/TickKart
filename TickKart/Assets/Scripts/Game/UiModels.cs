@@ -28,6 +28,7 @@ namespace TickKart.Game
     {
         public string Reason = "";
         public int RaceTimeMs;
+        public string ReplayId = ""; // race_end.replay_id；无则空串
         public readonly List<ResultRow> Results = new List<ResultRow>();
     }
 
@@ -105,8 +106,88 @@ namespace TickKart.Game
         public readonly List<MemberRow> Members = new List<MemberRow>();
         public long LocalPid = -1;
         public bool CanToggleReady;   // RoomState 为 Ready/Countdown
+        public bool CanReplay;        // !_raceActive && !_inReplay（回放按钮可用）
         public bool LocalReady;
         public string SelectedAnimal = "fika";
         public static readonly string[] AnimalChoices = { "fika", "mimi", "mochi", "pudding" };
+    }
+
+    // ---------- S5 回放 UI 模型（纯数据；ReplayPanel/ReplayDialog 只读绘制，NetworkRunner 填充） ----------
+
+    public enum ReplayDialogMode
+    {
+        None,
+        Download,
+        Play,
+    }
+
+    public enum ReplayRowState
+    {
+        None,
+        Downloading,
+        Downloaded,
+        Failed,
+    }
+
+    /// <summary>回放弹窗·服务端列表行（来自 replay_list 响应 + 本地已下载判定 + 下载进度）。</summary>
+    public sealed class ReplayServerRow
+    {
+        public string Id = "";
+        public long Time;
+        public string Room = "";
+        public string Track = "";
+        public string Players = "";
+        public int DurationMs;
+        public long Size;
+        public ReplayRowState State;
+        public float Progress;
+        public string Error = "";
+    }
+
+    /// <summary>回放弹窗·本地列表行（扫描 runtime-data/replays/*.tkr + ReadMeta）。</summary>
+    public sealed class ReplayLocalRow
+    {
+        public string Id = "";
+        public string Path = "";
+        public long Time;
+        public string Room = "";
+        public string Track = "";
+        public string Players = "";
+        public int DurationMs;
+        public long Size;
+        public bool Valid;
+        public string Error = "";
+    }
+
+    /// <summary>回放列表弹窗模型（下载模式列服务端、播放模式列本地）。</summary>
+    public sealed class ReplayDialogModel
+    {
+        public bool Visible;
+        public ReplayDialogMode Mode = ReplayDialogMode.None;
+        public string StatusText = "";
+        public readonly List<ReplayServerRow> ServerRows = new List<ReplayServerRow>();
+        public readonly List<ReplayLocalRow> LocalRows = new List<ReplayLocalRow>();
+    }
+
+    /// <summary>回放画面左下角车辆列表的一行：名次 + 昵称 + 道具名（不显示动物/颜色）。</summary>
+    public sealed class ReplayCarRow
+    {
+        public int Slot;
+        public int Rank;
+        public string Name = "";
+        public byte Item;
+    }
+
+    /// <summary>回放控制条 + 车辆列表面板模型（ReplayPanel 只读绘制，NetworkRunner.UpdateReplay 刷新）。</summary>
+    public sealed class ReplayPanelModel
+    {
+        public bool Visible;
+        public float Time;
+        public float Duration;
+        public bool Playing;
+        public int Speed = 1;
+        public bool FreeMode;
+        public int FocusSlot;
+        public readonly List<ReplayCarRow> Cars = new List<ReplayCarRow>();
     }
 }

@@ -17,6 +17,8 @@ namespace TickKart.Game
         public Action<string, string> OnJoin;
         public Action<bool> OnReady;
         public Action<string> OnAnimalChanged;
+        public Action OnReplayDownload;
+        public Action OnReplayPlay;
 
         private Font _font;
         private Texture2D _bgTex;
@@ -92,7 +94,7 @@ namespace TickKart.Game
             const float w = 360f;
             int rows = Model.Members.Count;
             bool hasStatus = !string.IsNullOrEmpty(Model.StatusText);
-            float h = 162f + rows * 26f + (hasStatus ? 28f : 0f);
+            float h = 162f + rows * 26f + 42f + (hasStatus ? 28f : 0f);
             var panel = new Rect(16f, Mathf.Max(16f, Screen.height - h - 16f), w, h);
             DrawPanel(panel, new Color(0.05f, 0.06f, 0.09f, 0.82f));
             _title.normal.textColor = Color.white;
@@ -130,6 +132,21 @@ namespace TickKart.Game
             }
             GUI.enabled = oldEnabled;
             y += 52f;
+
+            // 回放按钮行（下载回放 / 播放回放）：比赛中/回放中禁用
+            float bw = (w - 28f - 8f) * 0.5f;
+            oldEnabled = GUI.enabled;
+            GUI.enabled = Model.CanReplay;
+            if (GUI.Button(new Rect(panel.x + 14f, y, bw, 34f), "下载回放", _button))
+            {
+                if (OnReplayDownload != null) OnReplayDownload();
+            }
+            if (GUI.Button(new Rect(panel.x + 14f + bw + 8f, y, bw, 34f), "播放回放", _button))
+            {
+                if (OnReplayPlay != null) OnReplayPlay();
+            }
+            GUI.enabled = oldEnabled;
+            y += 42f;
 
             if (hasStatus)
             {
