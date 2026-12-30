@@ -6,6 +6,7 @@ using System.Text;
 using TickKart.Dev;
 using TickKart.Interp;
 using TickKart.Net;
+using TickKart.Replay;
 using TickKart.Sim;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -134,6 +135,20 @@ namespace TickKart.Game
         private int _autoItemTicks;
         private int _incomingMissileId = -1; // 本机被锁定的来袭导弹实体 id（-1=无）：他人 ITEM_USE 导弹目标为本站时记录，快照中消失/本地命中清除；S6 预警音效预留
         private double _incomingMissileAt;   // 收到导弹锁定事件的本地时刻（调试/S6 音效预留）
+
+        // S5：回放下载/列表弹窗（Task 8；播放状态机由 Task 9 接在 TryEnterReplay 之后）
+        private const int ReplayChunkSize = 32768;
+        private readonly ReplayDialogModel _replayDialogModel = new ReplayDialogModel();
+        private ReplayDialog _replayDialog;
+        private bool _inReplay;
+        private bool _dlActive;
+        private string _dlId = "";
+        private int _dlTotal;
+        private long _dlSize;
+        private long _dlReceived;
+        private byte[][] _dlChunks;
+        private bool[] _dlHave;
+        private string _replayDirCache;
 
         // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者；
         // 最后完赛者（all_finished）：「继续」弹窗 + 倒计时，点击/到点发 finish_action continue；
@@ -335,6 +350,14 @@ namespace TickKart.Game
             _lobby.OnJoin = OnLobbyJoin;
             _lobby.OnReady = OnLobbyReady;
             _lobby.OnAnimalChanged = OnLobbyAnimalChanged;
+            _lobby.OnReplayDownload = OnReplayDownloadClicked;
+            _lobby.OnReplayPlay = OnReplayPlayClicked;
+            _replayDialog = gameObject.AddComponent<ReplayDialog>();
+            _replayDialog.Model = _replayDialogModel;
+            _replayDialog.OnReplayDownloadPick = StartReplayDownload;
+            _replayDialog.OnReplayPlayPick = TryEnterReplay;
+            _replayDialog.OnReplayDialogRefresh = RefreshReplayDialog;
+            _replayDialog.OnReplayDialogClose = () => { _replayDialogModel.Visible = false; };
 
             _netStatsModel = new NetStatsModel();
             _netStatsPanel = gameObject.AddComponent<NetStatsPanel>();
@@ -640,6 +663,8 @@ namespace TickKart.Game
                 case "error": OnServerError(msg, now); break;
                 case "ping": OnServerPing(msg); break;
                 case "pong": break; // 客户端主动 ping 的回包（S2 客户端不主动发，忽略）
+                case "replay_list": OnReplayList(msg); break;
+                case "replay_chunk": OnReplayChunk(msg); break;
                 default: Log("[TK] tcp msg " + json); break;
             }
         }
@@ -855,6 +880,16 @@ namespace TickKart.Game
         {
             string code = MiniJson.Str(msg, "code", "?");
             Log($"[TK] error code={code} phase={_phase} race={_raceActive}");
+            // S5：回放错误码路由（下载/列表弹窗状态提示；不进入下面的 join/notice 分支）
+            if (code == "REPLAY_NOT_FOUND" || code == "REPLAY_UNAVAILABLE" || code == "REPLAY_READ_FAILED")
+            {
+                string zh = code == "REPLAY_NOT_FOUND" ? "未找到回放" : (code == "REPLAY_UNAVAILABLE" ? "回放服务不可用" : "读取回放失败");
+                string errId = MiniJson.Str(msg, "id", "");
+                Log($"[TK] REPLAY_DL_ERR code={code} id={errId}");
+                if (_dlActive) FailReplayDownload(zh);
+                else _replayDialogModel.StatusText = zh;
+                return;
+            }
             _joinPending = false;
             if (_animalSetPending)
             {
@@ -912,6 +947,469 @@ namespace TickKart.Game
             }
         }
 
+        // ---------------- S5 回放：下载 / 列表 / 弹窗数据 ----------------
+
+        /// <summary>回放本地目录：与 FindRuntimeConfig 同样从 Application.dataPath 向上最多 5 层找 runtime-data（或 client.json），
+        /// 命中则用其下 replays；未命中用 cwd/runtime-data/replays；异常回退 persistentDataPath/replays；结果缓存，不抛异常。</summary>
+        private string ResolveReplayDir()
+        {
+            if (!string.IsNullOrEmpty(_replayDirCache)) return _replayDirCache;
+            string p = null;
+            try
+            {
+                var dir = new DirectoryInfo(Application.dataPath);
+                for (int i = 0; i < 5 && dir != null; i++, dir = dir.Parent)
+                {
+                    string rd = Path.Combine(dir.FullName, "runtime-data");
+                    if (Directory.Exists(rd) || File.Exists(Path.Combine(rd, "client.json")))
+                    {
+                        p = Path.Combine(rd, "replays");
+                        break;
+                    }
+                }
+                if (p == null) p = Path.Combine(Directory.GetCurrentDirectory(), "runtime-data", "replays");
+                Directory.CreateDirectory(p);
+                _replayDirCache = p;
+                return p;
+            }
+            catch
+            {
+                p = Path.Combine(Application.persistentDataPath, "replays");
+                try { Directory.CreateDirectory(p); } catch { }
+                _replayDirCache = p;
+                return p;
+            }
+        }
+
+        /// <summary>回放 id 白名单校验（仅 a-z、0-9、_，防路径穿越），非法返回 null。</summary>
+        private static string ReplayLocalPath(string dir, string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            for (int i = 0; i < id.Length; i++)
+            {
+                char c = id[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+                if (!ok) return null;
+            }
+            return Path.Combine(dir, id + ".tkr");
+        }
+
+        private ReplayServerRow FindReplayServerRow(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            for (int i = 0; i < _replayDialogModel.ServerRows.Count; i++)
+            {
+                if (_replayDialogModel.ServerRows[i].Id == id) return _replayDialogModel.ServerRows[i];
+            }
+            return null;
+        }
+
+        private void OnReplayDownloadClicked()
+        {
+            _replayDialogModel.Mode = ReplayDialogMode.Download;
+            _replayDialogModel.ServerRows.Clear();
+            _replayDialogModel.LocalRows.Clear();
+            _replayDialogModel.StatusText = "正在获取列表…";
+            _replayDialogModel.Visible = true;
+            SendTcp("{\"type\":\"replay_list\"}");
+        }
+
+        private void OnReplayPlayClicked()
+        {
+            _replayDialogModel.Mode = ReplayDialogMode.Play;
+            _replayDialogModel.ServerRows.Clear();
+            _replayDialogModel.Visible = true;
+            ScanLocalReplays();
+            _replayDialogModel.StatusText = "";
+        }
+
+        private void StartReplayDownload(string id)
+        {
+            if (_dlActive)
+            {
+                _replayDialogModel.StatusText = "正在下载中";
+                return;
+            }
+            string dir = ResolveReplayDir();
+            if (ReplayLocalPath(dir, id) == null)
+            {
+                _replayDialogModel.StatusText = "无效的回放编号";
+                return;
+            }
+            _dlTotal = 0;
+            _dlSize = 0;
+            _dlReceived = 0;
+            _dlChunks = null;
+            _dlHave = null;
+            _dlActive = true;
+            _dlId = id;
+            ReplayServerRow row = FindReplayServerRow(id);
+            if (row == null)
+            {
+                row = new ReplayServerRow { Id = id };
+                _replayDialogModel.ServerRows.Add(row);
+            }
+            row.State = ReplayRowState.Downloading;
+            row.Progress = 0f;
+            row.Error = "";
+            _replayDialogModel.StatusText = "正在下载 " + id + "…";
+            // id 已过白名单（仅 a-z0-9_），可直接拼 JSON
+            SendTcp("{\"type\":\"replay_download\",\"id\":\"" + id + "\"}");
+        }
+
+        private void OnReplayList(Dictionary<string, object> msg)
+        {
+            _replayDialogModel.ServerRows.Clear();
+            List<object> arr = MiniJson.AsArray(msg != null && msg.ContainsKey("items") ? msg["items"] : null);
+            string dir = ResolveReplayDir();
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    Dictionary<string, object> it = MiniJson.AsObject(arr[i]);
+                    if (it == null) continue;
+                    string id = MiniJson.Str(it, "id", "");
+                    if (string.IsNullOrEmpty(id)) continue;
+                    string players;
+                    List<object> pl = it.ContainsKey("players") ? MiniJson.AsArray(it["players"]) : null;
+                    if (pl != null)
+                    {
+                        var psb = new StringBuilder();
+                        for (int j = 0; j < pl.Count; j++)
+                        {
+                            if (j > 0) psb.Append(',');
+                            string pn = pl[j] as string;
+                            if (pn != null) psb.Append(pn);
+                        }
+                        players = psb.ToString();
+                    }
+                    else
+                    {
+                        players = MiniJson.Str(it, "players", "");
+                    }
+                    var row = new ReplayServerRow
+                    {
+                        Id = id,
+                        Time = MiniJson.Long(it, "time", 0),
+                        Room = MiniJson.Str(it, "room", ""),
+                        Track = MiniJson.Str(it, "track", ""),
+                        Players = players,
+                        DurationMs = (int)MiniJson.Long(it, "duration_ms", 0),
+                        Size = MiniJson.Long(it, "size", 0),
+                    };
+                    if (_dlActive && id == _dlId)
+                    {
+                        // 正在下载的行：保留 Downloading 状态与进度
+                        row.State = ReplayRowState.Downloading;
+                        row.Progress = _dlSize > 0 ? Mathf.Clamp01((float)_dlReceived / _dlSize) : 0f;
+                    }
+                    else
+                    {
+                        string lp = ReplayLocalPath(dir, id);
+                        if (lp != null && File.Exists(lp) && ReplayFile.ReadMeta(lp, out _, out _))
+                        {
+                            row.State = ReplayRowState.Downloaded;
+                            row.Progress = 1f;
+                        }
+                        else
+                        {
+                            row.State = ReplayRowState.None;
+                            row.Progress = 0f;
+                        }
+                    }
+                    _replayDialogModel.ServerRows.Add(row);
+                }
+            }
+            if (_dlActive)
+            {
+                float dlProgress = _dlSize > 0 ? Mathf.Clamp01((float)_dlReceived / _dlSize) : 0f;
+                _replayDialogModel.StatusText = _dlSize > 0
+                    ? "正在下载 " + Mathf.RoundToInt(dlProgress * 100f) + "%…"
+                    : "正在下载 " + _dlId + "…";
+            }
+            else
+            {
+                _replayDialogModel.StatusText = _replayDialogModel.ServerRows.Count == 0 ? "暂无可用回放" : "";
+            }
+        }
+
+        private void OnReplayChunk(Dictionary<string, object> msg)
+        {
+            if (!_dlActive || MiniJson.Str(msg, "id", "") != _dlId) return;
+            long seqL = MiniJson.Long(msg, "seq", -1);
+            long totalL = MiniJson.Long(msg, "total", 0);
+            long sizeL = MiniJson.Long(msg, "size", -1);
+            if (totalL < 1 || totalL > 100000 || seqL < 0 || seqL >= totalL || sizeL < 0 || sizeL > int.MaxValue)
+            {
+                FailReplayDownload("BAD_CHUNK");
+                return;
+            }
+            if (_dlChunks == null || _dlHave == null)
+            {
+                _dlTotal = (int)totalL;
+                _dlSize = sizeL;
+                _dlChunks = new byte[_dlTotal][];
+                _dlHave = new bool[_dlTotal];
+                _dlReceived = 0;
+            }
+            else if ((int)totalL != _dlTotal || sizeL != _dlSize)
+            {
+                FailReplayDownload("BAD_CHUNK");
+                return;
+            }
+            int seq = (int)seqL;
+            if (_dlHave[seq]) return; // 重复块：忽略，不重复累计
+            string b64 = MiniJson.Str(msg, "data", "");
+            byte[] raw;
+            try
+            {
+                raw = Convert.FromBase64String(b64);
+            }
+            catch
+            {
+                FailReplayDownload("BAD_BASE64");
+                return;
+            }
+            long chunkOff = seq * (long)ReplayChunkSize;
+            int expect = (int)Math.Min((long)ReplayChunkSize, _dlSize - chunkOff);
+            if (raw.Length != expect)
+            {
+                FailReplayDownload("BAD_CHUNK_LEN");
+                return;
+            }
+            _dlChunks[seq] = raw;
+            _dlHave[seq] = true;
+            _dlReceived += raw.Length;
+            float progress = _dlSize > 0 ? Mathf.Clamp01((float)_dlReceived / _dlSize) : 1f;
+            ReplayServerRow row = FindReplayServerRow(_dlId);
+            if (row != null) row.Progress = progress;
+            _replayDialogModel.StatusText = "正在下载 " + Mathf.RoundToInt(progress * 100f) + "%…";
+            if (_dlReceived != _dlSize) return;
+            // 收齐判定：全块到位才拼装，缺块继续等待
+            for (int i = 0; i < _dlHave.Length; i++)
+            {
+                if (!_dlHave[i]) return;
+            }
+            byte[] all = new byte[(int)_dlSize];
+            long off = 0;
+            for (int i = 0; i < _dlTotal; i++)
+            {
+                byte[] part = _dlChunks[i];
+                if (part == null)
+                {
+                    FailReplayDownload("BAD_CHUNK");
+                    return;
+                }
+                Buffer.BlockCopy(part, 0, all, (int)off, part.Length);
+                off += part.Length;
+            }
+            if (off != _dlSize)
+            {
+                FailReplayDownload("BAD_CHUNK");
+                return;
+            }
+            ReplayFile file;
+            string perr;
+            if (!ReplayFile.Parse(all, out file, out perr))
+            {
+                FailReplayDownload("PARSE_FAIL");
+                return;
+            }
+            string target = ReplayLocalPath(ResolveReplayDir(), _dlId);
+            if (target == null)
+            {
+                FailReplayDownload("BAD_CHUNK");
+                return;
+            }
+            string tmp = target + ".tmp";
+            try
+            {
+                File.WriteAllBytes(tmp, all);
+                // File.Move(src, dst, overwrite) 不在 .NET Standard 2.1：Copy+Delete 等价覆盖已有同名文件
+                File.Copy(tmp, target, true);
+                File.Delete(tmp);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                FailReplayDownload("WRITE_FAILED");
+                return;
+            }
+            ReplayServerRow done = FindReplayServerRow(_dlId);
+            if (done != null)
+            {
+                done.State = ReplayRowState.Downloaded;
+                done.Progress = 1f;
+                done.Error = "";
+            }
+            _replayDialogModel.StatusText = "下载完成：" + _dlId;
+            Log($"[TK] REPLAY_DL_OK id={_dlId} size={all.Length} frames={file.FrameCount} events={file.EventCount}");
+            _dlActive = false;
+            _dlId = "";
+            _dlChunks = null;
+            _dlHave = null;
+        }
+
+        private void FailReplayDownload(string reason)
+        {
+            string id = _dlId;
+            if (!string.IsNullOrEmpty(id))
+            {
+                ReplayServerRow row = FindReplayServerRow(id);
+                if (row == null)
+                {
+                    row = new ReplayServerRow { Id = id };
+                    _replayDialogModel.ServerRows.Add(row);
+                }
+                row.State = ReplayRowState.Failed;
+                row.Error = reason;
+                _replayDialogModel.StatusText = "下载失败：" + reason;
+                Log($"[TK] REPLAY_DL_FAIL id={id} reason={reason}");
+                string lp = ReplayLocalPath(ResolveReplayDir(), id);
+                if (lp != null)
+                {
+                    try { if (File.Exists(lp + ".tmp")) File.Delete(lp + ".tmp"); } catch { }
+                }
+            }
+            _dlActive = false;
+            _dlId = "";
+            _dlChunks = null;
+            _dlHave = null;
+        }
+
+        private void ScanLocalReplays()
+        {
+            _replayDialogModel.LocalRows.Clear();
+            string dir = ResolveReplayDir();
+            string[] files;
+            try { files = Directory.GetFiles(dir, "*.tkr"); }
+            catch { files = new string[0]; }
+            for (int i = 0; i < files.Length; i++)
+            {
+                string path = files[i];
+                string id = Path.GetFileNameWithoutExtension(path);
+                ReplayMeta meta;
+                string err;
+                bool ok = ReplayFile.ReadMeta(path, out meta, out err);
+                long time = ParseReplayIdTime(id);
+                if (time <= 0)
+                {
+                    try { time = new DateTimeOffset(File.GetLastWriteTimeUtc(path)).ToUnixTimeSeconds(); }
+                    catch { time = 0; }
+                }
+                _replayDialogModel.LocalRows.Add(new ReplayLocalRow
+                {
+                    Id = id,
+                    Path = path,
+                    Time = time,
+                    Room = ok ? meta.RoomKey : "",
+                    Track = ok ? meta.TrackId : "",
+                    Players = ok ? JoinRosterNames(meta.Roster) : "",
+                    DurationMs = ok ? meta.DurationMs : 0,
+                    Size = ok ? meta.Size : SafeFileLength(path),
+                    Valid = ok,
+                    Error = ok ? "" : (string.IsNullOrEmpty(err) ? "损坏的回放文件" : err),
+                });
+            }
+            _replayDialogModel.LocalRows.Sort((a, b) =>
+            {
+                int c = b.Time.CompareTo(a.Time);
+                return c != 0 ? c : string.CompareOrdinal(b.Id, a.Id);
+            });
+        }
+
+        private void RefreshReplayDialog()
+        {
+            if (_replayDialogModel.Mode == ReplayDialogMode.Download)
+            {
+                if (_dlActive)
+                {
+                    _replayDialogModel.StatusText = "正在下载…";
+                    return;
+                }
+                _replayDialogModel.ServerRows.Clear();
+                _replayDialogModel.StatusText = "正在获取列表…";
+                SendTcp("{\"type\":\"replay_list\"}");
+            }
+            else if (_replayDialogModel.Mode == ReplayDialogMode.Play)
+            {
+                ScanLocalReplays();
+                _replayDialogModel.StatusText = "";
+            }
+        }
+
+        /// <summary>播放回放：本任务只做校验+提示并返回（Task 9 在校验通过后接入回放状态机）。</summary>
+        private void TryEnterReplay(string path)
+        {
+            if (_raceActive || _inReplay)
+            {
+                _replayDialogModel.StatusText = "比赛中无法播放回放";
+                return;
+            }
+            string id = Path.GetFileNameWithoutExtension(path);
+            byte[] data;
+            try
+            {
+                data = File.ReadAllBytes(path);
+            }
+            catch
+            {
+                _replayDialogModel.StatusText = "回放文件损坏：读取失败";
+                return;
+            }
+            ReplayFile file;
+            string perr;
+            if (!ReplayFile.Parse(data, out file, out perr))
+            {
+                _replayDialogModel.StatusText = "回放文件损坏：" + perr;
+                Log($"[TK] REPLAY_REJECT id={id} reason=parse");
+                return;
+            }
+            if (_track == null)
+            {
+                _replayDialogModel.StatusText = "赛道未加载，无法播放";
+                return;
+            }
+            ulong blobHash = ReplayFile.ComputeTrackHash(_track.BuildBlob());
+            if (blobHash != file.TrackHash || !string.Equals(file.TrackId, _track.Id, StringComparison.Ordinal))
+            {
+                _replayDialogModel.StatusText = "赛道不匹配，无法播放";
+                Log($"[TK] REPLAY_REJECT id={id} reason=track_hash");
+                return;
+            }
+            // Task 9 在此接入进入回放状态机
+        }
+
+        /// <summary>从回放 id（r&lt;epoch&gt;_&lt;seq&gt;）解析时间戳；格式不符返回 0。</summary>
+        private static long ParseReplayIdTime(string id)
+        {
+            if (string.IsNullOrEmpty(id) || id[0] != 'r') return 0L;
+            int us = id.IndexOf('_', 1);
+            if (us <= 1) return 0L;
+            long epoch;
+            if (long.TryParse(id.Substring(1, us - 1), NumberStyles.None, CultureInfo.InvariantCulture, out epoch) && epoch > 0L)
+                return epoch;
+            return 0L;
+        }
+
+        private static string JoinRosterNames(RosterEntry[] roster)
+        {
+            if (roster == null || roster.Length == 0) return "";
+            var sb = new StringBuilder();
+            for (int i = 0; i < roster.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                if (roster[i] != null && roster[i].Name != null) sb.Append(roster[i].Name);
+            }
+            return sb.ToString();
+        }
+
+        private static long SafeFileLength(string path)
+        {
+            try { return new FileInfo(path).Length; }
+            catch { return 0L; }
+        }
+
         private void LogRankChange(Dictionary<string, object> msg)
         {
             var sb = new StringBuilder();
@@ -934,7 +1432,7 @@ namespace TickKart.Game
             ClearItemWorld();
             string reason = MiniJson.Str(msg, "reason", "?");
             int raceTimeMs = (int)MiniJson.Long(msg, "race_time_ms", 0);
-            var view = new RaceEndView { Reason = reason, RaceTimeMs = raceTimeMs };
+            var view = new RaceEndView { Reason = reason, RaceTimeMs = raceTimeMs, ReplayId = MiniJson.Str(msg, "replay_id", "") };
             List<object> arr = MiniJson.AsArray(msg.ContainsKey("results") ? msg["results"] : null);
             if (arr != null)
             {
@@ -984,7 +1482,7 @@ namespace TickKart.Game
                     _finishPopup = true;
                     _resultsWaitCoast = false;
                     _resultsWaitDeadline = 0;
-                    Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} final_coaster=1 coast_s={coastS} (results deferred)");
+                    Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} final_coaster=1 coast_s={coastS} (results deferred) replay_id={view.ReplayId}");
                     if (_finishChoiceAuto == "continue")
                     {
                         FinishContinue("auto");
@@ -997,7 +1495,7 @@ namespace TickKart.Game
                     _finishFinalDeadline = 0;
                     _resultsWaitCoast = true;
                     _resultsWaitDeadline = Now + coastS + 0.5;
-                    Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} coast_s={coastS} (results wait)");
+                    Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} coast_s={coastS} (results wait) replay_id={view.ReplayId}");
                 }
                 return;
             }
@@ -1017,7 +1515,7 @@ namespace TickKart.Game
                 if (i > 0) sb.Append(',');
                 sb.Append(r.Name).Append(':').Append(r.Rank).Append(':').Append(r.Laps).Append(':').Append(r.TimeMs).Append(':').Append(r.Finished ? "1" : "0");
             }
-            Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} results={sb}");
+            Log($"[TK] race_end reason={reason} race_time_ms={raceTimeMs} results={sb} replay_id={view.ReplayId}");
         }
 
         private void OnFinishMsg(Dictionary<string, object> msg)
@@ -2459,6 +2957,7 @@ namespace TickKart.Game
             }
             lm.LocalReady = _inRoom && localReady;
             lm.CanToggleReady = _inRoom && (_roomState == "Ready" || _roomState == "Countdown");
+            lm.CanReplay = !_raceActive && !_inReplay;
             lm.StatusText = BuildStatusText();
         }
 
