@@ -7,8 +7,7 @@ namespace TickKart.Replay
 {
     /// <summary>
     /// 回放画面 IMGUI 面板（仅 Model.Visible 时绘制）：
-    /// 顶部控制条（播放/暂停、进度 Slider、时间 mm:ss、倍速 x1/x2/x4、退出回放、操作提示）+
-    /// 左下角车辆列表（名次 + 昵称 + 道具名，点击切车，聚焦高亮，不显示动物/颜色）；
+    /// 顶部控制条（播放/暂停、进度 Slider、时间 mm:ss、倍速 x1/x2/x4、退出回放、操作提示）+ 左下角车辆列表（名次 + 昵称 + 道具名，点击切车，聚焦高亮，不显示动物/颜色；已完赛车灰显不可点）+ 自由视角中心准星（FPS 式）；
     /// IsPointerOverUi 供相机/点击判定复用同一组 BarRect()/ListRect()。
     /// </summary>
     public sealed class ReplayPanel : MonoBehaviour
@@ -65,6 +64,7 @@ namespace TickKart.Replay
             EnsureBuilt();
             DrawBar();
             DrawCarList();
+            if (Model.FreeMode) DrawCrosshair();
         }
 
         private void DrawBar()
@@ -135,8 +135,8 @@ namespace TickKart.Replay
 
             // 第二行小字操作提示
             string hint = Model.FreeMode
-                ? "WASD 移动 · 空格 上升 · Shift 下降 · 鼠标转视角 · 左键/右键 回原车 · 点击列表切车"
-                : "左键 上一辆 · 右键 下一辆 · WASD 自由视角 · 点击列表切车";
+                ? "按 W 朝视角方向移动 · S 后退 · A/D 平移 · 空格 上升 · 左 Shift 下降 · 鼠标转视角 · 左键/右键 回原车 · 按 · 显示鼠标"
+                : "左键 上一辆 · 右键 下一辆 · 按 WASD 进入自由视角 · 点击列表切车 · 灰显为已完赛车";
             _hint.normal.textColor = new Color(0.75f, 0.80f, 0.88f);
             GUI.Label(new Rect(bar.x + 12f, bar.y + 36f, bar.width - 24f, 18f), hint, _hint);
         }
@@ -151,22 +151,50 @@ namespace TickKart.Replay
             for (int i = 0; i < Model.Cars.Count; ++i)
             {
                 ReplayCarRow row = Model.Cars[i];
-                bool focused = row.Slot == Model.FocusSlot;
+                bool finished = row.Finished;
+                bool focused = row.Slot == Model.FocusSlot && !finished;
                 string itemText = HudMath.ItemDisplayName(row.Item);
                 if (string.IsNullOrEmpty(itemText)) itemText = "—";
                 string name = string.IsNullOrEmpty(row.Name) ? ("车 " + row.Slot) : row.Name;
                 int rank = row.Rank > 0 ? row.Rank : row.Slot + 1;
                 string line = (focused ? "▶ " : "  ") + rank + "  " + name + "  " + itemText;
-                Color color = focused ? new Color(1f, 0.85f, 0.3f) : new Color(0.9f, 0.92f, 0.96f);
+                Color color = finished ? new Color(0.55f, 0.58f, 0.62f, 0.75f)
+                    : (focused ? new Color(1f, 0.85f, 0.3f) : new Color(0.9f, 0.92f, 0.96f));
                 _carButton.normal.textColor = color;
                 _carButton.hover.textColor = color;
                 _carButton.active.textColor = color;
                 if (GUI.Button(new Rect(list.x + 8f, y, list.width - 16f, 24f), line, _carButton))
                 {
-                    if (OnSelectSlot != null) OnSelectSlot(row.Slot);
+                    if (!finished && OnSelectSlot != null) OnSelectSlot(row.Slot);
                 }
                 y += 26f;
             }
+        }
+
+        private void DrawCrosshair()
+        {
+            float cx = Screen.width * 0.5f;
+            float cy = Screen.height * 0.5f;
+            const float arm = 9f;
+            const float gap = 4f;
+            const float thick = 2f;
+            Color old = GUI.color;
+            GUI.color = new Color(0f, 0f, 0f, 0.65f);
+            DrawCrossArm(cx - gap - arm, cy - thick * 0.5f, arm, thick, 1f);
+            DrawCrossArm(cx + gap, cy - thick * 0.5f, arm, thick, 1f);
+            DrawCrossArm(cx - thick * 0.5f, cy - gap - arm, thick, arm, 1f);
+            DrawCrossArm(cx - thick * 0.5f, cy + gap, thick, arm, 1f);
+            GUI.color = new Color(1f, 1f, 1f, 0.95f);
+            DrawCrossArm(cx - gap - arm, cy - thick * 0.5f, arm, thick, 0f);
+            DrawCrossArm(cx + gap, cy - thick * 0.5f, arm, thick, 0f);
+            DrawCrossArm(cx - thick * 0.5f, cy - gap - arm, thick, arm, 0f);
+            DrawCrossArm(cx - thick * 0.5f, cy + gap, thick, arm, 0f);
+            GUI.color = old;
+        }
+
+        private void DrawCrossArm(float x, float y, float w, float h, float pad)
+        {
+            GUI.DrawTexture(new Rect(x - pad, y - pad, w + pad * 2f, h + pad * 2f), _bgTex);
         }
 
         private void DrawPanel(Rect rect, Color color)

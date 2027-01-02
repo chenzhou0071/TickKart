@@ -69,6 +69,62 @@ namespace TickKart.Replay
             FollowSlot = ((FollowSlot + dir) % KartCount + KartCount) % KartCount;
         }
 
+        /// <summary>跟车切车（跳过已完赛车）：在 1..KartCount 循环，跳过 finished 为 true 的槽位；全部完赛保持原车；finished==null 等价 StepFollow。</summary>
+        public void StepFollowSkipping(int dir, bool[] finished)
+        {
+            if (dir == 0) return;
+            if (finished == null)
+            {
+                StepFollow(dir);
+                return;
+            }
+            int next = FollowSlot;
+            for (int i = 0; i < KartCount; ++i)
+            {
+                next = ((next + dir) % KartCount + KartCount) % KartCount;
+                if (next >= finished.Length || !finished[next])
+                {
+                    FollowSlot = next;
+                    return;
+                }
+            }
+        }
+
+        /// <summary>选车（带已完赛过滤）：越界或已完赛（finished[slot]==true）忽略并返回 false；否则同 SelectSlot 并返回 true。</summary>
+        public bool TrySelectSlot(int slot, bool[] finished)
+        {
+            if (slot < 0 || slot >= KartCount) return false;
+            if (finished != null && slot < finished.Length && finished[slot]) return false;
+            SelectSlot(slot);
+            return true;
+        }
+
+        /// <summary>
+        /// 跟车目标已完赛时自动切到名次最靠前的未完赛车（ranks 越小越靠前，0/越界视为最末）；
+        /// 仅 Follow 模式生效；当前本就未完赛或没有未完赛车时返回 false 且不改变状态。
+        /// </summary>
+        public bool EnsureFollowUnfinished(bool[] finished, byte[] ranks)
+        {
+            if (Mode != ReplayCameraMode.Follow || finished == null) return false;
+            if (FollowSlot < 0 || FollowSlot >= finished.Length || !finished[FollowSlot]) return false;
+            int best = -1;
+            int bestRank = int.MaxValue;
+            for (int i = 0; i < KartCount; ++i)
+            {
+                if (i < finished.Length && finished[i]) continue;
+                int r = ranks != null && i < ranks.Length ? ranks[i] : 0;
+                if (r <= 0) r = int.MaxValue;
+                if (r < bestRank)
+                {
+                    bestRank = r;
+                    best = i;
+                }
+            }
+            if (best < 0 || best == FollowSlot) return false;
+            FollowSlot = best;
+            return true;
+        }
+
         /// <summary>
         /// 进入自由视角（仅 Follow 时生效）：记录 FreeReturnSlot = FollowSlot、当前位置，
         /// 由当前相机前向反解 FreeYaw/FreePitch，保证 FreeRotation * forward ≈ camForward 无缝接管。

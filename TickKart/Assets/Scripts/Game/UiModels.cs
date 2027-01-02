@@ -169,13 +169,14 @@ namespace TickKart.Game
         public readonly List<ReplayLocalRow> LocalRows = new List<ReplayLocalRow>();
     }
 
-    /// <summary>回放画面左下角车辆列表的一行：名次 + 昵称 + 道具名（不显示动物/颜色）。</summary>
+    /// <summary>回放画面左下角车辆列表的一行：名次 + 昵称 + 道具名（不显示动物/颜色）；Finished=当前回放时刻该车已完赛（灰显、不可选）。</summary>
     public sealed class ReplayCarRow
     {
         public int Slot;
         public int Rank;
         public string Name = "";
         public byte Item;
+        public bool Finished;
     }
 
     /// <summary>回放控制条 + 车辆列表面板模型（ReplayPanel 只读绘制，NetworkRunner.UpdateReplay 刷新）。</summary>

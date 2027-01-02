@@ -162,6 +162,14 @@ namespace TickKart.Game
         private int _replaySampledCount;
         private readonly List<Protocol.TkEvent> _replayEvents = new List<Protocol.TkEvent>();
         private readonly SnapshotBuffer.SampledKart[] _replaySampledKarts = new SnapshotBuffer.SampledKart[SnapshotBuffer.MaxKarts];
+        // 回放当前时刻每槽是否已完赛（flags bit3 或 LapsDone>=TotalLaps）与名次：跟车切车跳过完赛车、3D/小地图隐藏、列表灰显
+        private readonly bool[] _replayFinished = new bool[SnapshotBuffer.MaxKarts];
+        private readonly byte[] _replayRanks = new byte[SnapshotBuffer.MaxKarts];
+
+        // 鼠标光标：实时比赛开赛后锁屏幕中心+隐藏（FPS 式），按 `（Backquote/·）切换显示；本机完赛弹窗出现自动显示。
+        // 回放跟车鼠标始终可见（直接操作控制条/车辆列表）；自由视角默认锁中心+隐藏（中心准星），按 ` 临时呼出鼠标。
+        private bool _cursorShownInGame;
+        private bool _replayCursorShown;
 
         // 完赛交互（跑完 2 圈后）：服务端 finish 事件 → 滑行特写 + 成绩弹窗 → 点击观战后自身建模隐藏并观战未完赛者；
         // 最后完赛者（all_finished）：「继续」弹窗 + 倒计时，点击/到点发 finish_action continue；
@@ -384,7 +392,7 @@ namespace TickKart.Game
             };
             _replayPanel.OnCycleSpeed = () => { if (_replayPlayback != null) _replayPlayback.CycleSpeed(); };
             _replayPanel.OnExitReplay = ExitReplay;
-            _replayPanel.OnSelectSlot = slot => { if (_replayCamera != null) _replayCamera.SelectSlot(slot); };
+            _replayPanel.OnSelectSlot = slot => { if (_replayCamera != null) _replayCamera.TrySelectSlot(slot, _replayFinished); };
 
             _netStatsModel = new NetStatsModel();
             _netStatsPanel = gameObject.AddComponent<NetStatsPanel>();
@@ -427,6 +435,7 @@ namespace TickKart.Game
                 }
                 return;
             }
+            UpdateGameplayCursor();
             _udp.Poll(now);
             if (_kcp != null) _kcp.Update(now);
 
@@ -1477,6 +1486,11 @@ namespace TickKart.Game
             _replayBaseTickIndex = -1;
             _replaySampledCount = 0;
             _replayEvents.Clear();
+            for (int i = 0; i < _replayFinished.Length; i++)
+            {
+                _replayFinished[i] = false;
+                _replayRanks[i] = 0;
+            }
             _itemToast = "";
             _itemToastRemaining = 0f;
             _lobbyModel.Visible = false;
@@ -1490,6 +1504,7 @@ namespace TickKart.Game
             _replayPanelModel.Speed = 1;
             _replayPanelModel.FreeMode = false;
             _replayPanelModel.FocusSlot = 0;
+            _replayCursorShown = false;
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
             if (_cam != null) _cam.fieldOfView = _baseFov;
@@ -1505,6 +1520,21 @@ namespace TickKart.Game
             int n = _replayPlayback.Sample(_replaySampledKarts);
             _replaySampledCount = n;
             int nk = _replayFile.NKarts;
+            int totalLaps = _replayFile.TotalLaps > 0 ? _replayFile.TotalLaps : 2;
+            for (int slot = 0; slot < _replayFinished.Length; slot++)
+            {
+                if (slot < nk && slot < n)
+                {
+                    SnapshotBuffer.SampledKart fk = _replaySampledKarts[slot];
+                    _replayFinished[slot] = (fk.Flags & KartFlagHidden) != 0 || fk.LapsDone >= totalLaps;
+                    _replayRanks[slot] = fk.Rank;
+                }
+                else
+                {
+                    _replayFinished[slot] = slot < nk;
+                    _replayRanks[slot] = 0;
+                }
+            }
             int baseIdx = _replayPlayback.BaseFrameIndex;
             if (_replayBaseTickIndex != baseIdx)
             {
@@ -1548,9 +1578,26 @@ namespace TickKart.Game
                 }
             }
 
-            // 车辆渲染：所有车全流程可见（不调用 IsKartHidden，忽略 flags bit3 完赛隐藏位）
+            // 当前跟车目标刚完赛 → 自动切到名次最靠前的未完赛车（实时观战同款逻辑）；自由视角不打断
+            if (_replayCamera.Mode == ReplayCameraMode.Follow)
+            {
+                int oldFollow = _replayCamera.FollowSlot;
+                if (_replayCamera.EnsureFollowUnfinished(_replayFinished, _replayRanks))
+                {
+                    Log($"[TK] REPLAY_FOLLOW_AUTO from={oldFollow} to={_replayCamera.FollowSlot} reason=finished");
+                }
+            }
+
+            // 车辆渲染：按当前回放时刻，已完赛车不再显示（与实时客户端一致：flags bit3 / 圈数达标）；
+            // 未完赛车正常显示；拖动进度条/回退到完赛前时完赛车会重新出现
             for (int slot = 0; slot < nk; slot++)
             {
+                if (_replayFinished[slot])
+                {
+                    KartView fr = _racers[slot];
+                    if (fr != null && fr.gameObject.activeSelf) fr.gameObject.SetActive(false);
+                    continue;
+                }
                 EnsureRacer((byte)slot);
                 KartView r = _racers[slot];
                 if (r == null) continue;
@@ -1569,6 +1616,17 @@ namespace TickKart.Game
             // 输入（仅新 Input System）
             Keyboard kb = Keyboard.current;
             Mouse ms = Mouse.current;
+            // 跟车鼠标始终可见；自由视角默认锁中心+隐藏，按 ` 临时呼出鼠标操作控制条/车辆列表
+            bool freeAtStart = _replayCamera.Mode == ReplayCameraMode.Free;
+            if (!freeAtStart)
+            {
+                _replayCursorShown = false;
+            }
+            else if (kb != null && kb.backquoteKey.wasPressedThisFrame)
+            {
+                _replayCursorShown = !_replayCursorShown;
+                Log($"[TK] cursor toggle show={(_replayCursorShown ? 1 : 0)} mode=replay");
+            }
             Vector2 mousePos = ms != null ? ms.position.ReadValue() : Vector2.zero;
             bool overUi = _replayPanel != null && _replayPanel.IsPointerOverUi(mousePos);
             bool wasd = kb != null && (kb.wKey.isPressed || kb.aKey.isPressed || kb.sKey.isPressed || kb.dKey.isPressed);
@@ -1582,8 +1640,8 @@ namespace TickKart.Game
                 }
                 else if (ms != null && !overUi)
                 {
-                    if (ms.leftButton.wasPressedThisFrame) _replayCamera.StepFollow(-1);
-                    else if (ms.rightButton.wasPressedThisFrame) _replayCamera.StepFollow(+1);
+                    if (ms.leftButton.wasPressedThisFrame) _replayCamera.StepFollowSkipping(-1, _replayFinished);
+                    else if (ms.rightButton.wasPressedThisFrame) _replayCamera.StepFollowSkipping(+1, _replayFinished);
                 }
             }
             if (_replayCamera.Mode == ReplayCameraMode.Free)
@@ -1591,8 +1649,13 @@ namespace TickKart.Game
                 if (ms != null && !overUi && (ms.leftButton.wasPressedThisFrame || ms.rightButton.wasPressedThisFrame))
                 {
                     _replayCamera.ExitFreeToReturn();
+                    int oldFollow = _replayCamera.FollowSlot;
+                    if (_replayCamera.EnsureFollowUnfinished(_replayFinished, _replayRanks))
+                    {
+                        Log($"[TK] REPLAY_FOLLOW_AUTO from={oldFollow} to={_replayCamera.FollowSlot} reason=exit_free");
+                    }
                 }
-                else if (!enteredFreeThisFrame && ms != null && !overUi)
+                else if (!enteredFreeThisFrame && !_replayCursorShown && ms != null && !overUi)
                 {
                     Vector2 d = ms.delta.ReadValue();
                     _replayCamera.ApplyFreeMouse(d.x, d.y, overUi);
@@ -1613,8 +1676,6 @@ namespace TickKart.Game
                     _cam.transform.position = _replayCamera.FreePosition;
                     _cam.transform.rotation = _replayCamera.FreeRotation;
                     _cam.fieldOfView = Mathf.Lerp(_cam.fieldOfView, _baseFov, 1f - Mathf.Exp(-5f * dt));
-                    Cursor.lockState = CursorLockMode.Confined;
-                    Cursor.visible = true;
                 }
                 else
                 {
@@ -1631,9 +1692,18 @@ namespace TickKart.Game
                         _cam.transform.rotation = camRot;
                         _cam.fieldOfView = _replayCamera.CurrentFov;
                     }
-                    Cursor.lockState = CursorLockMode.None;
-                    Cursor.visible = true;
                 }
+            }
+            // 回放：跟车鼠标可见（直接点控制条/车辆列表/左右键切车）；自由视角默认锁中心+隐藏（中心准星），按 ` 临时呼出鼠标
+            if (_replayCamera.Mode == ReplayCameraMode.Free && !_replayCursorShown)
+            {
+                Cursor.lockState = CursorLockMode.Locked;
+                Cursor.visible = false;
+            }
+            else
+            {
+                Cursor.lockState = CursorLockMode.None;
+                Cursor.visible = true;
             }
 
             // 刷新面板模型：车辆列表按 (名次, slot) 升序（名次缺失排最后）
@@ -1651,7 +1721,7 @@ namespace TickKart.Game
                 byte item = slot < n ? _replaySampledKarts[slot].Item : (byte)0;
                 byte rank = slot < n ? _replaySampledKarts[slot].Rank : (byte)0;
                 string name = slot < _slotNames.Count ? _slotNames[slot] : "";
-                pm.Cars.Add(new ReplayCarRow { Slot = slot, Rank = rank, Name = name, Item = item });
+                pm.Cars.Add(new ReplayCarRow { Slot = slot, Rank = rank, Name = name, Item = item, Finished = _replayFinished[slot] });
             }
             pm.Cars.Sort((a, b) =>
             {
@@ -1686,6 +1756,7 @@ namespace TickKart.Game
             _replayCamera = null;
             _replayId = "";
             _inReplay = false;
+            _replayCursorShown = false;
             _replayPanelModel.Visible = false;
             _replayPanelModel.Cars.Clear();
             _replayDialogModel.Visible = false;
@@ -1717,6 +1788,30 @@ namespace TickKart.Game
                 SendJoinRoom();
             }
             Log($"[TK] REPLAY_EXIT id={id} t={t:0.0}");
+        }
+
+        /// <summary>
+        /// 实时比赛光标：开赛后 CursorLockMode.Locked + 隐藏（FPS 式锁屏幕中心）；本机完赛自动显示鼠标便于点「观战/继续」；
+        /// 按 `（Backquote/·，Esc 下方 / 1 左侧）切换显示/隐藏；非比赛期（大厅/倒计时/结算后回 Ready）始终可见。
+        /// </summary>
+        private void UpdateGameplayCursor()
+        {
+            Keyboard kb = Keyboard.current;
+            if (_raceActive && kb != null && kb.backquoteKey.wasPressedThisFrame)
+            {
+                _cursorShownInGame = !_cursorShownInGame;
+                Log($"[TK] cursor toggle show={(_cursorShownInGame ? 1 : 0)} mode=race");
+            }
+            if (_raceActive && !_cursorShownInGame)
+            {
+                Cursor.lockState = CursorLockMode.Locked;
+                Cursor.visible = false;
+            }
+            else
+            {
+                Cursor.lockState = CursorLockMode.None;
+                Cursor.visible = true;
+            }
         }
 
         /// <summary>从回放 id（r&lt;epoch&gt;_&lt;seq&gt;）解析时间戳；格式不符返回 0。</summary>
@@ -1874,6 +1969,7 @@ namespace TickKart.Game
                 _finishTimeMs = timeMs;
                 _finishChoice = "";
                 _finishPopup = true;
+                _cursorShownInGame = true; // 完赛弹窗需要鼠标点击：自动显示光标
                 _finishCamStart = Now;
                 Log($"[TK] self finished rank={rank} time_ms={timeMs} popup=1");
                 if (!string.IsNullOrEmpty(_finishChoiceAuto))
@@ -2000,6 +2096,7 @@ namespace TickKart.Game
             _raceOver = false;
             _raceEndView = null;
             _raceActive = true;
+            _cursorShownInGame = false;
             _roomState = "Racing";
             _timeoutSeconds = timeoutS > 0 ? timeoutS : 240;
             _countdownStart = -1;
@@ -3031,6 +3128,7 @@ namespace TickKart.Game
             bool wasActive = _raceActive;
             _raceActive = false;
             _raceOver = false;
+            _cursorShownInGame = false;
             _spectating = false;
             _slot = -1;
             _spectateSlot = -1;
@@ -3368,12 +3466,13 @@ namespace TickKart.Game
             MinimapModel mm = _minimapModel;
             mm.Track = _track;
             mm.Visible = _track != null;
-            mm.ViewSlot = fs;
+            mm.ViewSlot = fs >= 0 && fs < _replayFinished.Length && _replayFinished[fs] ? -1 : fs;
             mm.LocalSlot = -1;
             mm.Spectating = false;
             mm.Karts.Clear();
             for (int i = 0; i < _replaySampledCount; i++)
             {
+                if (_replayFinished[i]) continue; // 已完赛车 3D 不显示，小地图同样不画
                 SnapshotBuffer.SampledKart k = _replaySampledKarts[i];
                 mm.Karts.Add(new MinimapKart { Slot = i, X = k.X, Z = k.Z, Yaw = k.Yaw });
             }

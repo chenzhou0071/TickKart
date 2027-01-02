@@ -63,6 +63,65 @@ namespace TickKart.Tests
         }
 
         [Test]
+        public void FinishedAwareFollowHelpersSkipAndAutoSwitch()
+        {
+            // StepFollowSkipping：跳过已完赛车循环，全部完赛保持原车，finished==null 等价 StepFollow
+            var cam = new ReplayCameraController(4, 60f);
+            bool[] finished = { false, true, false, true };
+            cam.SelectSlot(0);
+            cam.StepFollowSkipping(1, finished); // 0 → 1(完赛) → 2
+            Assert.AreEqual(2, cam.FollowSlot);
+            cam.StepFollowSkipping(1, finished); // 2 → 3(完赛) → 0
+            Assert.AreEqual(0, cam.FollowSlot);
+            cam.StepFollowSkipping(-1, finished); // 0 → 3(完赛) → 2
+            Assert.AreEqual(2, cam.FollowSlot);
+            cam.StepFollowSkipping(0, finished); // dir=0 忽略
+            Assert.AreEqual(2, cam.FollowSlot);
+            bool[] allFinished = { true, true, true, true };
+            cam.StepFollowSkipping(1, allFinished);
+            Assert.AreEqual(2, cam.FollowSlot);
+            cam.StepFollowSkipping(1, null);
+            Assert.AreEqual(3, cam.FollowSlot);
+
+            // TrySelectSlot：越界/已完赛忽略；未完赛车正常选（自由视角下退出自由并跟随）
+            Assert.IsFalse(cam.TrySelectSlot(1, finished));
+            Assert.AreEqual(3, cam.FollowSlot);
+            Assert.IsFalse(cam.TrySelectSlot(-1, finished));
+            Assert.IsFalse(cam.TrySelectSlot(4, finished));
+            cam.EnterFree(Vector3.zero, Vector3.forward);
+            Assert.IsFalse(cam.TrySelectSlot(1, finished)); // 完赛车不可点，保持自由
+            Assert.AreEqual(ReplayCameraMode.Free, cam.Mode);
+            Assert.IsTrue(cam.TrySelectSlot(2, finished));
+            Assert.AreEqual(ReplayCameraMode.Follow, cam.Mode);
+            Assert.AreEqual(2, cam.FollowSlot);
+
+            // EnsureFollowUnfinished：当前车完赛 → 切到名次最靠前的未完赛车（rank 小优先，0 视为最末）
+            var cam2 = new ReplayCameraController(4, 60f);
+            bool[] fin2 = { true, false, false, true };
+            byte[] ranks = { 1, 3, 2, 4 };
+            cam2.SelectSlot(0);
+            Assert.IsTrue(cam2.EnsureFollowUnfinished(fin2, ranks));
+            Assert.AreEqual(2, cam2.FollowSlot);
+            Assert.IsFalse(cam2.EnsureFollowUnfinished(fin2, ranks)); // 已未完赛：不动
+            Assert.AreEqual(2, cam2.FollowSlot);
+            byte[] ranksZero = { 1, 0, 2, 4 }; // slot1 rank=0 视为最末，仍选 rank=2 的 slot2
+            cam2.SelectSlot(1);
+            bool[] fin3 = { true, true, false, true };
+            Assert.IsTrue(cam2.EnsureFollowUnfinished(fin3, ranksZero));
+            Assert.AreEqual(2, cam2.FollowSlot);
+            // 全部完赛：保持不变并返回 false
+            cam2.SelectSlot(0);
+            Assert.IsFalse(cam2.EnsureFollowUnfinished(allFinished, ranks));
+            Assert.AreEqual(0, cam2.FollowSlot);
+            // 自由视角下不触发
+            var cam3 = new ReplayCameraController(4, 60f);
+            cam3.SelectSlot(0);
+            cam3.EnterFree(Vector3.zero, Vector3.forward);
+            Assert.IsFalse(cam3.EnsureFollowUnfinished(fin2, ranks));
+            Assert.AreEqual(0, cam3.FollowSlot);
+        }
+
+        [Test]
         public void EnterFreeRecordsReturnSlotAndInverseRotation()
         {
             var cam = new ReplayCameraController(4, 60f);
