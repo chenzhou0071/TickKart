@@ -36,7 +36,7 @@
 
 ### 2.1 固定部分（38 B）
 
-Lua pack 格式：`<c4HHBBBBI4I8I8HHH>`（4+2+2+1+1+1+1+4+8+8+2+2+2 = 38）。Python 等价：`<4sHHBBBBIQQQHHH>`。
+Lua pack 格式：`<c4HHBBBBI4I8I8HHH>`（4+2+2+1+1+1+1+4+8+8+2+2+2 = 38）。Python 等价：`<4sHHBBBBIQQHHH>`（38）。
 
 | 偏移 | 类型 | 字段 | 说明 |
 |---|---|---|---|

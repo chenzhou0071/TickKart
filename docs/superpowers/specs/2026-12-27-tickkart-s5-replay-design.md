@@ -1,7 +1,7 @@
 # TickKart S5「快照回放」规格
 
 - 日期：2026-12-27
-- 状态：待用户审阅（审阅通过后再用 writing-plans 生成 S5 实施计划；沿用 S3/S4 约定，实施计划只写任务拆分、接口、行为约束与验证标准，不预写完整代码）
+- 状态：已完成（2026-12-27，见 docs/superpowers/reports/2026-12-27-s5-acceptance.md）
 - 设计依据：`docs/superpowers/specs/2026-12-13-tickkart-server-design.md` §4.1/§6.4、`docs/superpowers/plans/2026-12-13-tickkart-s2-s6-roadmap.md` S5 任务与「spec 展开时需敲定」、S1–S4 已验收实现（30Hz 全量快照 v4、KCP 12B 道具事件、`race_end`、`tcp_gate` 长度前缀 JSON 通道、`SnapshotBuffer` 插值、`KartView`/`ItemVisual`/`MinimapPanel`/`HudPanel`/`LobbyPanel`、bot/smoke 工具）
 - 适用范围：S5（回放文件格式 v1、服务端自动录制与保存/列表/分块下载、客户端大厅下载与本地播放、Unity 回放播放器与自由镜头、测试与端到端验收），含因 30Hz 决策对设计文档/roadmap 中 15Hz 描述的同步修正；不含登录/账号/大厅三界面拆分/历史战绩页面（S6）
 
@@ -9,7 +9,7 @@
 
 ## 1. 目标与范围
 
-**目标**：每一局正常开赛并产生比赛结果的房间对局，服务端自动以 30Hz 录制快照帧 + 道具事件，在该局结束时保存为单个 `.tkr` 回放文件（含赛道 hash 与玩家名册）；大厅「下载回放」弹出服务端回放列表，挑一局经现有 TCP 通道分块下载到本地 `runtime-data/replays/`；「播放回放」从本地已下载文件挑一局进入回放模式，以与实时一致的插值渲染管线重放整局（全部车辆、道具箱/导弹/香蕉、HUD、小地图），支持暂停、进度条拖动、倍速（x1/x2/x4）、左下角车辆列表（名次 + 昵称 + 道具名）点击切车、左键上一辆/右键下一辆、WASD 自由视角（空格升/Shift 降/鼠标直接转视角/左右键均回到进自由视角前那辆车/自由视角下点列表也能切过去）；赛道 hash 与当前客户端赛道不一致或文件损坏时拒绝播放并提示；服务端回放总量 200MB 封顶，超限自动删除最旧的回放。
+**目标**：每一局正常开赛并产生比赛结果的房间对局，服务端自动以 30Hz 录制快照帧 + 道具事件，在该局结束时保存为单个 `.tkr` 回放文件（含赛道 hash 与玩家名册）；大厅「下载回放」弹出服务端回放列表，挑一局经现有 TCP 通道分块下载到本地 `runtime-data/replays/`；「播放回放」从本地已下载文件挑一局进入回放模式，以与实时一致的插值渲染管线重放整局（未完赛车辆、道具箱/导弹/香蕉、HUD、小地图），支持暂停、进度条拖动、倍速（x1/x2/x4）、左下角车辆列表（名次 + 昵称 + 道具名）点击切车、左键上一辆/右键下一辆、WASD 自由视角（空格升/Shift 降/鼠标直接转视角/左右键均回到进自由视角前那辆车/自由视角下点列表也能切过去）；赛道 hash 与当前客户端赛道不一致或文件损坏时拒绝播放并提示；服务端回放总量 200MB 封顶，超限自动删除最旧的回放。
 
 **不在 S5**：确定性输入回放（仍采用快照回放）；登录/账号/正式三界面拆分/左下角显示自己昵称/历史战绩页面（S6）；回放中的实时联机/观战；录制滑行期（`FINISH_COAST_S`）与倒计时；多赛道（S6-7）；移动端专项；回放上传/分享。
 
@@ -27,13 +27,14 @@
 | 大厅入口 | 现有大厅/房间面板（`LobbyPanel.DrawInRoom`，默认直接进房）在准备按钮下方新增「下载回放」「播放回放」两个按钮，仅未在比赛/回放中可用。点「下载回放」弹服务端列表弹窗（每行：时间/房间/赛道/玩家/时长/大小 + 状态：未下载/下载中 x%/已下载/失败；点未下载或失败行下载；带「刷新」「关闭」）；点「播放回放」弹本地列表弹窗（扫描本地 `*.tkr` 头尾元数据按时间倒序；点合法行进入回放，损坏/赛道 hash 不匹配的行标注并拒绝） |
 | 下载实现 | 客户端发 `replay_list` 取服务端列表；点行发 `replay_download`；按 `id/seq/total` 拼块（`Convert.FromBase64String`），收齐且长度等于 `size` 后 `ReplayFile.Parse` 校验，写 `.tmp` 后覆盖目标文件；失败在行上标失败并记日志；`REPLAY_NOT_FOUND/REPLAY_UNAVAILABLE/REPLAY_READ_FAILED` 错误路由到回放弹窗模型，不污染进房流程 |
 | 回放入口与网络 | 回放为离线播放：仅 `!_raceActive` 可进入；若当前在房或正在进房，进入前先 `leave_room` 并暂停自动进房（记 `_autoJoinBeforeReplay`），`OnSession` 的 `SendJoinRoom` 加 `!_inReplay` 守卫；回放期间只保留 `PumpTcp`（保持心跳与断线重连），跳过房间保活/UDP 保活/实时比赛分支；退出回放后恢复自动进房（`_wantRoom = _autoJoinBeforeReplay`，在线时 `SendJoinRoom()`）并恢复光标 |
-| 播放渲染 | 复用同一条插值渲染管线：`ReplayPlayback` 维护虚拟播放时间与 `SnapshotBuffer`（`Push` 严格递增帧、`SampleServerTime` 100ms 插值 + 0.1s 外推），每渲染帧采样后与实时相同地驱动 `KartView.Apply`、`ItemVisual.ApplySnapshot/Tick`；**回放中忽略快照 flags bit3(0x08) 完赛隐藏位**，所有车全流程可见；名册的动物用于 `AttachCharacter` 还原建模，配色仍按 `slot % 4`（Red/Blue/Green/Yellow）；不启用预测器（无本地输入、无网络发包） |
+| 播放渲染 | 复用同一条插值渲染管线：`ReplayPlayback` 维护虚拟播放时间与 `SnapshotBuffer`（`Push` 严格递增帧、`SampleServerTime` 100ms 插值 + 0.1s 外推），每渲染帧采样后与实时相同地驱动 `KartView.Apply`、`ItemVisual.ApplySnapshot/Tick`；**按当前回放时刻判断每车是否已完赛（`flags bit3(0x08)` 或 `LapsDone >= TotalLaps`）**：已完赛车与实时客户端一致不再显示（3D `SetActive(false)`、小地图不画），未完赛车正常显示，拖动进度条/回退到完赛前会重新出现；名册的动物用于 `AttachCharacter` 还原建模，配色仍按 `slot % 4`（Red/Blue/Green/Yellow）；不启用预测器（无本地输入、无网络发包） |
 | 播放控制 | 控制条（`ReplayPanel`，屏幕顶部居中）：播放/暂停、进度条 Slider（拖动定位，重建插值缓冲并对齐事件游标、不补发历史提示）、当前/总时长、倍速按钮 x1/x2/x4 循环、退出回放、操作提示；播放到末尾停住，再按播放从头开始 |
-| 车辆列表 | 左下角始终显示（跟车与自由视角均显示），每车一行「名次 + 昵称 + 道具名（加速/追踪导弹/香蕉，无道具显示 —）」，按名次升序（并列按 slot），高亮当前聚焦车；取当前采样帧（道具名取该车当前持有道具）与名册昵称；不显示动物/颜色；点击行切换到该车视角（自由视角下点击也退出自由并跟到点中的车） |
-| 切换与自由视角 | 跟车模式：左键上一辆、右键下一辆（循环全部车，不区分是否完赛）；按 WASD 任一键进入自由视角（从当前镜头位置/朝向无缝接管，记住进入前的聚焦车 `ReturnSlot`）；自由视角：W/S 沿相机朝向（仰视时 W 带上飞）、A/D 水平平移、空格世界上升、左 Shift 世界下降、速度 20m/s、Y 下限 0.5；鼠标移动直接转视角（灵敏度 0.12°/px、俯仰 ±85°）；光标在跟车模式为 `CursorLockMode.None` 且可见，自由视角为 `CursorLockMode.Confined` 且可见；自由视角下左键和右键**都**回到进入自由视角前的那辆车（`ReturnSlot`）；自由视角下点车辆列表正常切到点中的车；指针位于车辆列表/控制条矩形内时不转视角且那次点击不触发切车/退出自由 |
+| 车辆列表 | 左下角始终显示（跟车与自由视角均显示），每车一行「名次 + 昵称 + 道具名（加速/追踪导弹/香蕉，无道具显示 —）」，按名次升序（并列按 slot），高亮当前聚焦车；取当前采样帧（道具名取该车当前持有道具）与名册昵称；不显示动物/颜色；**当前回放时刻已完赛的车保留行但灰显不可点**（完赛标记留给 S6）；点击未完赛车行切换到该车视角（自由视角下点击也退出自由并跟到点中的车），点击已完赛车行忽略 |
+| 切换与自由视角 | 跟车模式：左键上一辆、右键下一辆（循环但跳过当前回放时刻已完赛的车；全部完赛保持原车）；正在跟的车完赛时自动切到名次最靠前的未完赛车；按 WASD 任一键进入自由视角（从当前镜头位置/朝向无缝接管，记住进入前的聚焦车 `ReturnSlot`）；自由视角：W/S 沿相机朝向（仰视时 W 带上飞）、A/D 水平平移、空格世界上升、左 Shift 世界下降、速度 20m/s、Y 下限 0.5；鼠标移动直接转视角（灵敏度 0.12°/px、俯仰 ±85°）；**跟车时鼠标始终可见（`None` + 可见，可直接操作控制条/车辆列表）**；自由视角默认 `CursorLockMode.Locked` 且隐藏（FPS 式锁屏幕中心）并在画面中心显示准星，按 `·`（Backquote）临时显示鼠标（`None` 且可见，显示鼠标时自由视角不转视角）以操作控制条/车辆列表；自由视角下左键和右键**都**回到进入自由视角前的那辆车（`ReturnSlot`），若该车已完赛则改切到名次最靠前的未完赛车；自由视角下点车辆列表正常切到点中的未完赛车；指针位于车辆列表/控制条矩形内时不转视角且那次点击不触发切车/退出自由 |
 | 跟车镜头 | 复用实时跟车公式（漂移/Boost FOV +8/+14 指数平滑、距离 10/11.5 指数插值、后方 10m 上方 4.6m 位置平滑、看向车头上方前向 3m、旋转 Slerp）；回放中禁用完赛特写镜头 |
 | 协议版本 | `TC_VERSION` 保持 4 不变（快照 v4 原样复用；新增仅是 TCP JSON 消息类型 `replay_list`/`replay_download`/`replay_chunk`/错误码与 `race_end.replay_id` 字段，均为向后兼容的增量） |
 | 调试分工 | 沿用 S3/S4：本地编译/单测/EditMode 由实现方执行；skynet Lua 测试、bot/smoke 联调、Unity 实机验收由用户执行（实现方给步骤卡并分析日志）；用户另行授权时再代跑 |
+| 鼠标光标（2027-01-02 实机反馈补充） | 实时比赛开赛后光标 `CursorLockMode.Locked` + 隐藏（FPS 式锁屏幕中心）；本机完赛弹窗出现时自动显示鼠标（便于点「观战/继续」），下一局开赛再自动隐藏；比赛中按 `·`（Backquote，Esc 下方 / 1 左侧）切换显示/隐藏鼠标；大厅/倒计时/结算后回 Ready 始终可见。**回放跟车时鼠标始终可见（`None` + 可见）**，直接操作控制条/车辆列表；按 WASD 进入自由视角后自动锁中心 + 隐藏并在中心显示准星，按 `·` 临时呼出鼠标操作 UI（显示鼠标时自由视角不转视角）；退回跟车/退出回放恢复可见 |
 
 ### 1.2 全局约束（沿用设计文档 + S2/S3/S4）
 
@@ -80,7 +81,7 @@ Header 固定 38 B：
 - 名册条目：`animal_len` 1..32，`name_len` 0..64（UTF-8）；名册解析完的偏移必须恰好等于 `header_size`（不允许多余字节）。
 - 帧区：`frame_count` 帧顺序排列，每帧 `u16 payload_len + payload`（`payload_len` 为该帧 payload 字节数）。
   - payload 为服务端 `room.send_snapshot()` 产出的 v4 快照 blob（`u32 tick + u8 n + n × 31 B SnapshotKart + u16 box_mask + u8 n_missiles + n × 14 B + u8 n_bananas + n × 10 B`），客户端直接用 `Protocol.DecodeSnapshot` 解码。
-  - 校验：`n == header.n_karts`；`payload_len` 必须精确等于按内容计算的字节数（最小 `9 + 31n`，4 车 133 B；最大 `201 + 31n`，4 车 325 B；4 车无实体满帧 135 B，最大帧 327 B）；帧 tick 严格递增且连续（`tick[i] == start_tick + i`，录制每 tick 一帧不跳帧）；首帧 tick == `header.start_tick`，末帧 tick == `footer.end_tick`；`last_input_tick` 透传不消费。
+  - 校验：`n == header.n_karts`；`payload_len` 必须精确等于按内容计算的字节数（最小 `9 + 31n`，4 车 133 B；最大 `201 + 31n`，4 车 325 B；4 车无实体 payload 133 B（含 2B 长度前缀整帧 135 B），最大 payload 325 B（整帧 327 B））；帧 tick 严格递增且连续（`tick[i] == start_tick + i`，录制每 tick 一帧不跳帧）；首帧 tick == `header.start_tick`，末帧 tick == `footer.end_tick`；`last_input_tick` 透传不消费。
 - 事件区：`event_count × 12 B`，每条与 `race.pack_event` / KCP 下发字节完全一致：`<BBBBHI4BB>`（type/a/b/c/seq(u16)/tick(u32)/slot/pad），按录制发生时序排列。
 - Footer 16 B：`u32 frame_count, u32 event_count, u32 end_tick, char[4] "TKRE"`（小端；Lua pack `<I4I4I4c4`；顺序追加写，结束时封口写入；无正确 Footer 即视为不完整文件拒绝）。
 - 文件大小公式：`header_size + Σ(2 + payload_len) + event_count × 12 + 16`。
@@ -114,7 +115,7 @@ Header 固定 38 B：
 
 ### 2.4 容量
 
-- 单帧 payload：4 车无实体 135 B，最大 327 B（4 车 + 8 导弹 + 8 香蕉）。180 s 的 4 车局（5400 帧）约 0.71–1.77 MB，典型 1 MB 量级；240 s 上限局约 0.95–2.34 MB。
+- 单帧 payload：4 车无实体 133 B，最大 325 B（4 车 + 8 导弹 + 8 香蕉；含 2B 长度前缀整帧 135 B/327 B）。180 s 的 4 车局（5400 帧）约 0.71–1.77 MB，典型 1 MB 量级；240 s 上限局约 0.95–2.34 MB。
 - 本阶段不新增 `shared/vectors/` 二进制回放样本（由测试现造）；`shared/replay_format.md` 是唯一格式文档，与三端实现一一对应。
 
 > **大白话**：回放文件就是「一个头 + 一串服务器当时发出的车辆快照 + 一串道具事件 + 一个结尾标记」。头里记着这局是哪个赛道（用赛道数据的哈希值认，换图或改图就会对不上，直接拒绝播放）、有哪几个玩家、圈数、30Hz；结尾标记用来判断文件有没有下完整。C++/服务端/客户端三处各写一份编解码，用同一组测试数据互相核对，保证字节完全一致。
@@ -260,25 +261,26 @@ Header 固定 38 B：
   - 采样的离散字段（`Rank/LapsDone/Item/DriftState/Flags/DriftCharge`）取较早帧，是车辆列表与 HUD 的数据来源；`last_input_tick` 透传不消费。
 - `ReplayCameraController.cs`（UnityEngine 数学，EditMode 可测）：
   - 状态：`Mode = Follow | Free`、`FollowSlot`、`FreeReturnSlot`、`FreePosition/FreeYaw/FreePitch`、跟车平滑当前距离/FOV；常量 `FreeMoveSpeed = 20f`、`MouseSensitivity = 0.12f`（度/像素）、`PitchLimit = 85f`、`MinY = 0.5f`。
-  - `SelectSlot(int slot)`：Follow 直接切 `FollowSlot = slot`；Free 时先退出自由（光标恢复 `CursorLockMode.None`）并 `FollowSlot = slot`。
-  - `StepFollow(int dir)`：`FollowSlot = ((FollowSlot + dir) % n + n) % n`（左键 dir=-1 上一辆，右键 dir=+1 下一辆），循环全部车，不区分是否完赛。
-  - `EnterFree()`：Follow 下按 WASD 任一键触发；`FreeReturnSlot = FollowSlot`；`FreePosition = 当前相机位置`；由当前相机前向反解 `FreeYaw = atan2(fwd.x, fwd.z) * Rad2Deg`、`FreePitch = -asin(fwd.y) * Rad2Deg`（无缝接管）；光标 `CursorLockMode.Confined` 且可见；`Mode = Free`。
-  - `ExitFreeToReturn()`：自由视角下左键或右键**都**调用 → `FollowSlot = FreeReturnSlot`，恢复 `CursorLockMode.None`，`Mode = Follow`。
+  - `SelectSlot(int slot)`：Follow 直接切 `FollowSlot = slot`；Free 时先退出自由并 `FollowSlot = slot`。
+  - `StepFollow(int dir)`：`FollowSlot = ((FollowSlot + dir) % n + n) % n`（左键 dir=-1 上一辆，右键 dir=+1 下一辆）。
+  - `StepFollowSkipping(int dir, bool[] finished)` / `TrySelectSlot(int slot, bool[] finished)` / `EnsureFollowUnfinished(bool[] finished, byte[] ranks)`：按当前回放时刻已完赛表跳过完赛车（左右键循环跳过、点列表/点完赛车行忽略、全部完赛保持原车）；跟车目标完赛时自动切到名次最靠前的未完赛车（rank 小优先，0 视为最末；仅 Follow 模式生效）。
+  - `EnterFree()`：Follow 下按 WASD 任一键触发；`FreeReturnSlot = FollowSlot`；`FreePosition = 当前相机位置`；由当前相机前向反解 `FreeYaw = atan2(fwd.x, fwd.z) * Rad2Deg`、`FreePitch = -asin(fwd.y) * Rad2Deg`（无缝接管）；`Mode = Free`（进入自由后由 `NetworkRunner` 统一锁中心+隐藏鼠标，自由视角中心绘制准星）。
+  - `ExitFreeToReturn()`：自由视角下左键或右键**都**调用 → `FollowSlot = FreeReturnSlot`，`Mode = Follow`；若 `ReturnSlot` 已完赛则 `NetworkRunner` 调 `EnsureFollowUnfinished` 改切未完赛车。
   - 自由移动：`forward = Quaternion.Euler(FreePitch, FreeYaw, 0) * Vector3.forward`（仰视时 forward.y > 0）；W/S 沿 `±forward`，`right = Quaternion.Euler(0, FreeYaw, 0) * Vector3.right`，A/D 沿 `±right`；空格 `FreePosition.y += speed*dt`；左 Shift `FreePosition.y -= speed*dt`；最后 `FreePosition.y = max(FreePosition.y, MinY)`；相机旋转 `Quaternion.Euler(FreePitch, FreeYaw, 0)`。
   - 自由鼠标：指针不在 UI 矩形内时 `FreeYaw += dx * sens`、`FreePitch = clamp(FreePitch - dy * sens, -PitchLimit, PitchLimit)`（`Mouse.current.delta`）；在 UI 矩形内不旋转。
   - 跟车镜头（纯函数 `UpdateFollowPose(dt, pos, forward, driftState, baseFov)`）：`wantFov = baseFov + (driftState == 1 ? 8 : (driftState == 2 ? 14 : 0))`，FOV `Lerp(cur, wantFov, 1 - exp(-5*dt))`；`camDist = Lerp(cur, driftState == 2 ? 11.5 : 10, 1 - exp(-5*dt))`；`desired = pos - forward * camDist + up * 4.6f`，位置 `Lerp(cur, desired, 1 - exp(-6*dt))`；`look = pos + up * 1.1f + forward * 3f`；旋转 `Slerp(cur, LookRotation(look - camPos), 1 - exp(-8*dt))`；禁用完赛特写分支。
 - `ReplayPanel.cs`（IMGUI，`OnGUI`）+ `ReplayPanelModel`：
-  - 仅 `_inReplay` 显示。控制条（屏幕顶部居中，宽约 760 高约 56）：播放/暂停按钮、`Slider` 进度条（0..`Duration`，拖动时 `Seek`，拖动中不被 `Advance` 覆盖）、`mm:ss / mm:ss` 时间、倍速按钮（x1/x2/x4 循环）、「退出回放」按钮、当前模式操作提示（跟车：「左键 上一辆 · 右键 下一辆 · WASD 自由视角 · 点击列表切车」；自由：「WASD 移动 · 空格 上升 · Shift 下降 · 鼠标转视角 · 左键/右键 回原车 · 点击列表切车」）。
-  - 左下角车辆列表（宽约 300，标题「车辆」）：每行「名次 昵称 道具名」，道具名用 `HudMath.ItemDisplayName(item)`（0 显示「—」），按名次升序（并列按 slot），当前聚焦车高亮（`▶` 前缀或底色）；点击行 → `OnSelectSlot(slot)`（自由视角下同样生效，退出自由并跟随该车）。不显示动物/颜色。
-  - 列表数据由 `ReplayPanelModel.Cars`（每项 `Slot, Rank, Name, Item`）提供；`NetworkRunner` 每次采样后按当前采样帧（`Rank`/`Item`）与名册昵称刷新（排序：`Rank` 升序、并列 `Slot` 升序）。
+  - 仅 `_inReplay` 显示。控制条（屏幕顶部居中，宽约 760 高约 56）：播放/暂停按钮、`Slider` 进度条（0..`Duration`，拖动时 `Seek`，拖动中不被 `Advance` 覆盖）、`mm:ss / mm:ss` 时间、倍速按钮（x1/x2/x4 循环）、「退出回放」按钮、当前模式操作提示（跟车：「左键 上一辆 · 右键 下一辆 · 按 WASD 进入自由视角 · 点击列表切车 · 灰显为已完赛车」；自由：「按 W 朝视角方向移动 · S 后退 · A/D 平移 · 空格 上升 · 左 Shift 下降 · 鼠标转视角 · 左键/右键 回原车 · 按 · 显示鼠标」）；自由视角中心绘制细十字准星（带深色描边）。
+  - 左下角车辆列表（宽约 300，标题「车辆」）：每行「名次 昵称 道具名」，道具名用 `HudMath.ItemDisplayName(item)`（0 显示「—」），按名次升序（并列按 slot），当前聚焦车高亮（`▶` 前缀或底色）；**已完赛车保留行但灰显、不显示高亮箭头、点击不触发**；点击未完赛车行 → `OnSelectSlot(slot)`（自由视角下同样生效，退出自由并跟随该车）。不显示动物/颜色。
+  - 列表数据由 `ReplayPanelModel.Cars`（每项 `Slot, Rank, Name, Item, Finished`）提供；`NetworkRunner` 每次采样后按当前采样帧（`Rank`/`Item`/`Finished`）与名册昵称刷新（排序：`Rank` 升序、并列 `Slot` 升序）。
   - `IsPointerOverUi(Vector2 screenPos)`（供相机/点击判定）：把 Input System 鼠标位置（左下原点）换算为 GUI 坐标（`y = Screen.height - screenPos.y`）后，判断是否落在车辆列表/控制条矩形内；为 true 或 `GUIUtility.hotControl != 0` 时：自由视角不转视角，左/右键不触发切车/退出自由（该次点击留给 IMGUI 控件）；在 `Update` 读 `wasPressedThisFrame` 之前先判，避免同帧双重消费。
   - 控制条操作：`OnTogglePlay()`、`OnSeek(sec)`、`OnCycleSpeed()`、`OnExitReplay()`。
 - `NetworkRunner` 回放接线：
   - 新字段：`_inReplay, _autoJoinBeforeReplay, _replayFile, _replayPlayback, _replayCamera, _replayPanelModel, _replayPanel, _replayDialogModel`、下载状态（当前下载 id/块数组/已收字节/total/size）。
   - `HudModel`（回放中）：`RaceVisible = true`、`TotalLaps = file.TotalLaps`、`TimeoutSeconds = file.TimeoutS`、`ShowTimer = false`、`WaitingForData = false`、`NetworkWarning = false`、`StatusText = ""`、`CountdownText = ""`、`RaceEnd = null`、`Spectating = false`、`SpectateName = ""`、`LocalPid = -1`、`FinishPopupVisible = false`、`FinishWaitResults = false`、`SpectateWaitResults = false`、`HitFlash = false`、`IncomingMissile = false`；聚焦车字段（`LapDisplay`、`Rank`、`KartCount`、`SpeedMps`、`DriftCharge`、`Drifting`、`Boosting`、`ItemHeld`、`Spinning`、`Slowed`、`Stunned`）由当前采样帧的聚焦车填充（语义同实时 `SyncModels`，`KartCount = file.NKarts`）；`LastSnapshotTick` = 当前基帧 tick；`ItemToast/ItemToastRemaining` 由回放事件驱动。
-  - `MinimapModel`（回放中）：`Visible = _track != null`、`Track = _track`、`ViewSlot = _replayCamera.FollowSlot`、`LocalSlot = -1`、`Spectating = false`、`Karts` = 当前采样帧全部车（不跳过隐藏位，含 X/Z/Yaw）。
+  - `MinimapModel`（回放中）：`Visible = _track != null`、`Track = _track`、`ViewSlot = _replayCamera.FollowSlot`（已完赛则 -1）、`LocalSlot = -1`、`Spectating = false`、`Karts` = 当前采样帧未完赛车（已完赛车不画，含 X/Z/Yaw）。
   - `LobbyModel.Visible = false`。
-  - 每渲染帧 `UpdateReplay(dt)`：`_replayPlayback.Advance(dt)`；采样 `karts` 与基帧实体；`_replayPlayback.UpdateEvents(dt)`；对每个 slot 0..n-1：`EnsureRacer(slot)`（按 `_slotNames`/`_slotAnimals` 生成 `KartView` + `AttachCharacter`）并 `r.Apply(x, y, z, yaw, speed, extrapolated, driftState, flags, driftCharge)`；**回放中不走 `IsKartHidden`（忽略 flags bit3 0x08 完赛隐藏位）**，所有车始终显示；基帧变化时 `_itemVisual.ApplySnapshot(boxMask, missiles, bananas, baseFrameKarts, playbackTimeSec)`；`_itemVisual.Tick(playbackTimeSec, playing ? dt * speed : 0)`（暂停时动画暂停）；输入采样先判 `IsPointerOverUi`：自由模式鼠标转视角，跟车/自由左键右键逻辑（跟车 `StepFollow`，自由 `ExitFreeToReturn`，详见 §5.1 相机控制器），WASD 进自由；`_replayCamera` 更新主相机位置/旋转/FOV（跟车姿态或自由姿态）；刷新 `ReplayPanelModel` 车辆列表/时间/进度/倍速状态。
+  - 每渲染帧 `UpdateReplay(dt)`：`_replayPlayback.Advance(dt)`；采样 `karts` 与基帧实体；按当前采样帧填每槽已完赛表（`flags bit3(0x08)` 或 `LapsDone >= TotalLaps`）与名次；`_replayPlayback.UpdateEvents(dt)`；跟车目标已完赛时自动切到名次最靠前的未完赛车（日志 `[TK] REPLAY_FOLLOW_AUTO from=.. to=.. reason=..`）；对每个未完结 slot 0..n-1：`EnsureRacer(slot)`（按 `_slotNames`/`_slotAnimals` 生成 `KartView` + `AttachCharacter`）并 `r.Apply(x, y, z, yaw, speed, extrapolated, driftState, flags, driftCharge)`，已完赛 slot 隐藏（`SetActive(false)`）；基帧变化时 `_itemVisual.ApplySnapshot(boxMask, missiles, bananas, baseFrameKarts, playbackTimeSec)`；`_itemVisual.Tick(playbackTimeSec, playing ? dt * speed : 0)`（暂停时动画暂停）；输入采样先判 `IsPointerOverUi`：自由模式鼠标转视角，跟车/自由左键右键逻辑（跟车 `StepFollowSkipping`，自由 `ExitFreeToReturn` + 回原车已完赛改切未完赛车，详见 §5.1 相机控制器），WASD 进自由；光标：跟车 `None`+可见（`_replayCursorShown` 复位），自由默认 `Locked`+隐藏，自由中按 `·` 切换 `_replayCursorShown` 临时显示鼠标；`_replayCamera` 更新主相机位置/旋转/FOV（跟车姿态或自由姿态）；刷新 `ReplayPanelModel` 车辆列表（含 `Finished`）/时间/进度/倍速状态。
   - `OnRaceEnd`（实时）：`RaceEndView` 增加 `string ReplayId`（解析 `replay_id`，无则 null），日志输出 `replay_id=<...>`。
   - `OnSession`、`OnServerError`、`Update` 的守卫见 §4.3/§4.4；`UpdateNetStats` 保持可用。
 
@@ -318,7 +320,7 @@ Header 固定 38 B：
 
 - 新增 `ReplayFileTests.cs`：`TrackHash` 黄金向量；合成合法回放 → `Parse` 全字段/帧定位/事件/名册（含 UTF-8 昵称）；覆盖 §2.2 各类拒绝（magic/version/截断/越界/坏 Footer/长度不符/n 不符/tick 非连续/首末 tick 不符/hz 错）均返回 error 且不抛异常；`ReadMeta` 字段解析。
 - 新增 `ReplayPlaybackTests.cs`：时长公式；`Advance` 推进与倍速 x1/x2/x4；末尾停住、再播从头；`Seek` 重建插值并正确采样（中间/末尾/负数/超界钳制）；只 push 严格递增帧；事件游标只在播放头跨过事件 tick 时消费一次、Seek 后不补发历史事件。
-- 新增 `ReplayCameraTests.cs`：Follow/Free 切换状态；进入自由记录 `ReturnSlot`；自由中左键/右键都回 `ReturnSlot`；`SelectSlot` 在 Follow/Free 均生效且 Free 退出自由；`StepFollow` 循环上/下一辆；自由移动向量（W 沿相机前向含仰视 Y 上升、S 反向、A/D 水平平移、空格 +Y、Shift −Y、Y 下限 0.5）；鼠标转视角增量与俯仰 ±85° 限幅；指针在 UI 上时不旋转。
+- 新增 `ReplayCameraTests.cs`：Follow/Free 切换状态；进入自由记录 `ReturnSlot`；自由中左键/右键都回 `ReturnSlot`；`SelectSlot` 在 Follow/Free 均生效且 Free 退出自由；`StepFollow` 循环上/下一辆；`StepFollowSkipping`/`TrySelectSlot`/`EnsureFollowUnfinished` 跳过/忽略已完赛车与自动切到名次最靠前的未完赛车；自由移动向量（W 沿相机前向含仰视 Y 上升、S 反向、A/D 水平平移、空格 +Y、Shift −Y、Y 下限 0.5）；鼠标转视角增量与俯仰 ±85° 限幅；指针在 UI 上时不旋转。
 - 现有 11 个测试文件、132 例 EditMode 保持全绿。
 
 ### 6.4 端到端 smoke（`tools/smoke/dod_s5.py`）
@@ -409,8 +411,8 @@ docs/superpowers/
 
 - 回放帧与快照 v4 强耦合：未来改快照格式需升级回放 `version` 或保持旧版解析兼容；本阶段 `TC_VERSION` 不变。
 - 自由视角点列表与鼠标转视角冲突：指针落在列表/控制条矩形内时禁用转视角与切车/退出点击，且 `GUIUtility.hotControl != 0` 同样拦截；需注意 `Update`（Input System）与 `OnGUI` 的时序，避免同一次点击既点按钮又触发相机逻辑。
-- 光标状态：项目目前不锁定光标；回放跟车用 `CursorLockMode.None` + 可见（才能点列表），自由视角用 `CursorLockMode.Confined` + 可见；退出回放恢复 `CursorLockMode.None` + 可见。
-- 完赛隐藏位（flags bit3 0x08）：实时 `IsKartHidden` 会隐藏完赛车辆，回放必须绕过，否则完赛后车消失/列表点不到。
+- 光标状态（2027-01-02 实机反馈补充）：实时比赛开赛后 `CursorLockMode.Locked` + 隐藏（FPS 式锁屏幕中心），本机完赛弹窗出现自动显示，按 `·`（Backquote）切换显示/隐藏；大厅/倒计时/结算后回 Ready 始终 `None` + 可见。回放跟车鼠标始终 `None` + 可见（直接操作控制条/车辆列表）；自由视角默认 `Locked` + 隐藏（中心有准星），按 `·` 临时显示鼠标（`None` + 可见，自由视角显示鼠标时暂停鼠标转视角）；退回跟车/退出回放恢复 `None` + 可见。
+- 完赛隐藏位（flags bit3 0x08，2027-01-02 实机反馈调整）：回放按当前回放时刻判断完赛车（`flags bit3` 或 `LapsDone >= TotalLaps`），已完赛车 3D/小地图不再显示、列表保留行但灰显不可点、左右键与点列表跳过它；跟车目标完赛/自由视角回原车已完赛时自动切到名次最靠前的未完赛车（与实时客户端/观战逻辑一致）；拖动进度条回退到完赛前会重新显示。
 - 回放期间网络：只跑 `PumpTcp`，`OnSession` 重连不得触发 `SendJoinRoom`，否则会被拉回房间/收到比赛消息干扰回放；退出回放后恢复自动进房，若房间已开赛/满员按现有错误流程提示。
 - `replay` 服务：`save` 为同步调用（写盘在房间 `finish_race` 路径上，单文件 1–2MB 可接受）；`read_chunk` 每块 32KB 低于 `TcpGate` 1MiB 单帧上限；id 必须白名单校验防路径穿越。
 - 录制时机与 coast：`send_snapshot` 录制条件必须限定 `rec_active and state == "Racing"`，否则可能录进 coast 滑行帧导致 tick 不连续/首末不符。

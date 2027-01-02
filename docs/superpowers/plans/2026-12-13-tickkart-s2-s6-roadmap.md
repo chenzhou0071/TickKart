@@ -113,11 +113,11 @@
 
 | # | 任务 | 关键文件/接口 | 验收 |
 |---|---|---|---|
-| S5-1 | 回放文件格式 v1：Header（`TKR1`/版本/30Hz/人数/圈数/首帧 tick/赛道 hash(u64)/种子/超时/赛道 id/房间 key/名册[动物+昵称]）+ 30Hz 快照帧（原样复用 v4 快照 blob）+ 12B 事件表 + Footer（`TKRE`/帧数/事件数/末帧 tick）；C++/Lua/C# 三端同一黄金向量 | `shared/replay_format.md`、`simcore/include/simcore/replay.h`、`simcore/src/replay.cpp`、`server/service/rules/replay.lua`、`TickKart/Assets/Scripts/Replay/ReplayFile.cs` | 编解码往返 gtest + 三端黄金向量与损坏拒绝测试 |
-| S5-2 | room 录制钩子（进入 `Racing` 起逐 tick 录快照与事件，`finish_race` 止，滑行期不录）+ `replay` 服务落盘（`runtime-data/replays/<id>.tkr`，200MB 总量封顶自动删旧，列表 ≤50 条，启动扫描重建索引） | `server/service/room.lua`、`server/service/replay.lua`、`server/service/config.lua`、`server/service/main.lua` | 一局 3 分钟约 1MB，文件完整、超限删旧；Lua 测试通过 |
-| S5-3 | 回放列表与下载接口（`race_end` 带 `replay_id`；`agent.lua` 新增 `replay_list`/`replay_download`，按 32KB 分块 base64 推送 `replay_chunk`；`tcp_gate` 通用转发不改） | `server/service/agent.lua`、`TickKart/Assets/Scripts/Game/NetworkRunner.cs`、`TickKart/Assets/Scripts/Replay/ReplayFile.cs` | 客户端可列出、下载并校验；`dod_s5.py` 通过 |
-| S5-4 | Unity 回放播放器与大厅入口：大厅「下载回放」「播放回放」按钮与弹窗（服务端列表/本地列表）；播放复用 `SnapshotBuffer` 插值管线；进度条拖动/暂停/倍速 x1/x2/x4；左下角车辆列表（名次+昵称+道具名）点击切车、左键上一辆/右键下一辆；WASD 自由视角（W/S/A/D、空格升、Shift 降、鼠标直接转视角）、自由视角左右键都回原车且可点列表切车；赛道 hash 不匹配拒绝 | `TickKart/Assets/Scripts/Replay/*`、`TickKart/Assets/Scripts/Game/{NetworkRunner,LobbyPanel,UiModels}.cs` | 与实时画面一致（名次/位置/道具）；EditMode 测试与实机验收通过 |
-| S5-5 | 验收：名次/位置/道具核对与端到端 smoke（`dod_s5.py`：真实登录→完赛→列表→分块下载→校验）；原 S1 之前 bug 帧复现为可选 | `tools/smoke/dod_s5.py` | 报告 |
+| S5-1 | ✅ 已完成 — 回放文件格式 v1：Header（`TKR1`/版本/30Hz/人数/圈数/首帧 tick/赛道 hash(u64)/种子/超时/赛道 id/房间 key/名册[动物+昵称]）+ 30Hz 快照帧（原样复用 v4 快照 blob）+ 12B 事件表 + Footer（`TKRE`/帧数/事件数/末帧 tick）；C++/Lua/C# 三端同一黄金向量 | `shared/replay_format.md`、`simcore/include/simcore/replay.h`、`simcore/src/replay.cpp`、`server/service/rules/replay.lua`、`TickKart/Assets/Scripts/Replay/ReplayFile.cs` | 编解码往返 gtest + 三端黄金向量与损坏拒绝测试 |
+| S5-2 | ✅ 已完成 — room 录制钩子（进入 `Racing` 起逐 tick 录快照与事件，`finish_race` 止，滑行期不录）+ `replay` 服务落盘（`runtime-data/replays/<id>.tkr`，200MB 总量封顶自动删旧，列表 ≤50 条，启动扫描重建索引） | `server/service/room.lua`、`server/service/replay.lua`、`server/service/config.lua`、`server/service/main.lua` | 一局 3 分钟约 1MB，文件完整、超限删旧；Lua 测试通过 |
+| S5-3 | ✅ 已完成 — 回放列表与下载接口（`race_end` 带 `replay_id`；`agent.lua` 新增 `replay_list`/`replay_download`，按 32KB 分块 base64 推送 `replay_chunk`；`tcp_gate` 通用转发不改） | `server/service/agent.lua`、`TickKart/Assets/Scripts/Game/NetworkRunner.cs`、`TickKart/Assets/Scripts/Replay/ReplayFile.cs` | 客户端可列出、下载并校验；`dod_s5.py` 通过 |
+| S5-4 | ✅ 已完成 — Unity 回放播放器与大厅入口：大厅「下载回放」「播放回放」按钮与弹窗（服务端列表/本地列表）；播放复用 `SnapshotBuffer` 插值管线；进度条拖动/暂停/倍速 x1/x2/x4；左下角车辆列表（名次+昵称+道具名）点击切车、左键上一辆/右键下一辆；WASD 自由视角（W/S/A/D、空格升、Shift 降、鼠标直接转视角）、自由视角左右键都回原车且可点列表切车；赛道 hash 不匹配拒绝 | `TickKart/Assets/Scripts/Replay/*`、`TickKart/Assets/Scripts/Game/{NetworkRunner,LobbyPanel,UiModels}.cs` | 与实时画面一致（名次/位置/道具）；EditMode 测试与实机验收通过 |
+| S5-5 | ✅ 已完成 — 验收：名次/位置/道具核对与端到端 smoke（`dod_s5.py`：真实登录→完赛→列表→分块下载→校验）；原 S1 之前 bug 帧复现为可选 | `tools/smoke/dod_s5.py` | 报告 |
 
 ---
 
